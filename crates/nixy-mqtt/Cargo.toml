@@ -1,0 +1,19 @@
+[package]
+name = "nixy-mqtt"
+description = "MQTT client for real-time vehicle telemetry publishing in nixy-edge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+nixy-common = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+tokio       = { workspace = true }
+rumqttc     = { workspace = true }
+
+[lints]
+workspace = true
