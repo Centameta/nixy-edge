@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nixy-common",
+    "crates/nixy-canbus",
+    "crates/nixy-telemetry",
+    "crates/nixy-mqtt",
+    "crates/nixy-ota",
+    "crates/nixy-safety",
+    "crates/nixy-fleet",
+    "crates/nixy-edge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Centameta <dev@centameta.io>"]
+repository = "https://github.com/Centameta/nixy-edge"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging / tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# MQTT
+rumqttc = "0.24"
+
+# Timestamps
+chrono = { version = "0.4", features = ["serde"] }
+
+# IDs
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Cryptography (OTA package verification)
+sha2 = "0.10"
+hex = "0.4"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Bytes
+bytes = "1"
+
+# Internal crates
+nixy-common    = { path = "crates/nixy-common" }
+nixy-canbus    = { path = "crates/nixy-canbus" }
+nixy-telemetry = { path = "crates/nixy-telemetry" }
+nixy-mqtt      = { path = "crates/nixy-mqtt" }
+nixy-ota       = { path = "crates/nixy-ota" }
+nixy-safety    = { path = "crates/nixy-safety" }
+nixy-fleet     = { path = "crates/nixy-fleet" }
+
+[workspace.lints.rust]
+unsafe_code    = "deny"
+missing_docs   = "warn"

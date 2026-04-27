@@ -1,0 +1,33 @@
+[package]
+name = "nixy-edge"
+description = "nixy-edge: Automotive fleet management daemon for NixOS-based edge devices."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "nixy-edge"
+path = "src/main.rs"
+
+[dependencies]
+nixy-common    = { workspace = true }
+nixy-canbus    = { workspace = true }
+nixy-telemetry = { workspace = true }
+nixy-mqtt      = { workspace = true }
+nixy-ota       = { workspace = true }
+nixy-safety    = { workspace = true }
+nixy-fleet     = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+anyhow         = { workspace = true }
+thiserror      = { workspace = true }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio          = { workspace = true }
+clap           = { workspace = true }
+toml           = { workspace = true }
+chrono         = { workspace = true }
+
+[lints]
+workspace = true

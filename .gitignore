@@ -7,3 +7,15 @@ result-*
 
 # Ignore NixOS interactive test driver history
 **/.nixos-test-history
+
+# Rust build artifacts
+/target
+**/target
+Cargo.lock.bak
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
