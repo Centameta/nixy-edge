@@ -17,6 +17,14 @@ and **J1939**.  It competes feature-for-feature with proprietary platforms such 
 
 ---
 
+## Rust-first fleet architecture
+
+nixy-edge implements the edge-tier role in Centameta's [Unified Rust-First Fleet & AI Architectural Blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html). It keeps vehicle ingestion and the safety-critical runtime in Rust and NixOS, while exposing the fleet boundary through open MQTT and J1939/CAN interfaces.
+
+The primary architecture currently provided in this repository is Rust + NixOS + MQTT + CAN/J1939. Future layers may add a shared Rust data schema and Zenoh transport for integration with a Rust Axum server, telemetry database, ML inference worker, and dashboard.
+
+---
+
 ## Feature Matrix
 
 | Feature | nixy-edge | Sibros | Geotab | Samsara | Motive | Fleetio |
