@@ -12,12 +12,14 @@ path = "src/main.rs"
 required-features = ["browser"]
 
 [features]
-browser = ["dep:gloo-net", "dep:gloo-timers", "dep:leptos", "dep:wire-protocol"]
+browser = ["dep:gloo-net", "dep:gloo-timers", "dep:leptos", "dep:serde", "dep:web-sys", "dep:wire-protocol"]
 
 [dependencies]
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
 gloo-timers = { version = "0.3", features = ["futures"], optional = true }
 leptos = { version = "0.8.20", default-features = false, features = ["csr"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+web-sys = { version = "0.3", features = ["Location", "Window"], optional = true }
 wire-protocol = { workspace = true, optional = true }
 
 [lints]

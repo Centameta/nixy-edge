@@ -7,13 +7,15 @@ informs the roadmap.
 
 **Current status: local live-data bench.** The node simulator, edge gateway,
 and fleet server run locally. The Rust/WASM dashboard displays their live
-readings. Storage is in memory; offline replay and hardware deployment are
-still planned. Other Rust components are source placeholders, not packages.
+readings. A separate local simulator page can stop and restart the three
+bench processes. Storage is in memory; offline replay and hardware deployment
+are still planned. Other Rust components are source placeholders, not packages.
 
 ## Monorepo layout
 
 ```text
 apps/
+  bench-controller/          Local simulator page and process controls
   node-sim/src/main.rs       Simulated node (implemented)
   edge-gateway/src/main.rs   Zenoh relay (implemented); Pi storage and replay planned
   fleet-server/src/main.rs   HTTP readings API (implemented); durable ingestion planned

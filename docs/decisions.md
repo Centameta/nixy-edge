@@ -64,7 +64,9 @@ target acknowledges the revision.
 
 The simulator page controls local bench processes and test inputs. It stays
 available when the fleet server is off, and process state is separate from
-telemetry health. The dashboard can later request authorized fleet operations
-such as config changes and signed OTA, but it does not stop bench processes
-or write simulated registers. This keeps test controls out of the fleet API
+telemetry health. In the managed bench the controller owns the local Zenoh
+router, so switching the gateway process off does not disconnect the node and
+server from the routing fabric. The dashboard can later request authorized
+fleet operations such as config changes and signed OTA, but it does not stop
+bench processes or write simulated registers. This keeps test controls out of the fleet API
 and lets us test the real command path against simulated devices.

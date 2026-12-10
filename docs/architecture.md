@@ -65,16 +65,14 @@ Neither the codec nor source IDs provide authentication.
 
 ## Simulation and device management roadmap
 
-These are planned extensions to the working local bench.
+The first slice is implemented locally. Later slices are planned.
 
-1. **Process controls.** Add a separate browser simulator page with ON/OFF,
-   process status, and logs for the STM32 simulator, Pi gateway, and fleet
-   server. Serve it from a local controller independent of the fleet server
-   so the operator can turn the server back on. Verify each component can be
-   stopped and restarted without stopping the others. OFF terminates the
-   process abruptly; it is not electrical power-loss simulation. Keep uplink
-   disconnect as a separate fault and preserve on-disk state across restarts
-   once storage lands.
+1. **Process controls.** The [browser-controlled bench](development.md#running-the-browser-controlled-bench)
+   provides ON/OFF, process status, and logs for the STM32 simulator, Pi
+   gateway, and fleet server. The controller hosts the local Zenoh router
+   independently, so a gateway restart does not restart the routing fabric.
+   OFF terminates a process abruptly, not electrical power-loss simulation.
+   Uplink disconnect and on-disk recovery are separate future tests.
 2. **Customer setups.** Move from the fixed bench to versioned definitions
    of devices, software versions, links, and inputs. Give each run separate
    state and keep it isolated from real customer devices.
@@ -89,6 +87,27 @@ These are planned extensions to the working local bench.
    attached debug hardware. For the Pi, start with service logs and emulated
    GPIO/I/O, and use real hardware for behavior the emulator cannot model.
    Keep debug controls on the simulator side, not in the operator dashboard.
+
+### Future product-design and environment lab
+
+Let developers, designers, and agents propose changes to versioned circuit
+and mechanical designs. Start by integrating existing ECAD/MCAD tools rather
+than building editors. A setup should reference exact design revisions and
+declare the connections that matter to a scenario, such as a sensor pin,
+mounting location, or thermal contact. Keep design changes reviewable.
+
+Start environmental simulation with one repeatable thermal scenario, without
+waiting for full CAD integration. Give it a virtual clock, explicit units,
+initial conditions, and expected results. Change ambient room temperature,
+model how it reaches the sensor, feed the modeled sensor response into the
+node, and verify what the gateway, server, and dashboard receive. Start with
+a temperature step and a sensor at its limits; record the scenario inputs
+and outputs so failures can be replayed.
+
+Add coupled electrical, mechanical, or environmental models only when a
+specific product question needs them. Calibrate against bench measurements;
+a passing scenario verifies behavior under its model assumptions, not the
+real product under all conditions. This work does not block durable replay.
 
 ## Blueprint alignment
 

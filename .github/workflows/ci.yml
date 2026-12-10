@@ -27,4 +27,5 @@ jobs:
             cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
             (cd apps/dashboard && trunk build --locked)
             bash bench/check.sh --dashboard
+            bash bench/check-controller.sh
           '

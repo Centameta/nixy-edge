@@ -1,5 +1,7 @@
 //! Browser dashboard for the local fleet bench.
 
+mod simulator;
+
 use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
@@ -173,5 +175,14 @@ fn Dashboard() -> impl IntoView {
 }
 
 fn main() {
-    mount_to_body(Dashboard);
+    let path = web_sys::window()
+        .expect("dashboard runs in a browser")
+        .location()
+        .pathname()
+        .expect("browser location is available");
+    if path == "/simulator" {
+        mount_to_body(simulator::Simulator);
+    } else {
+        mount_to_body(Dashboard);
+    }
 }

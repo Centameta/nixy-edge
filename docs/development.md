@@ -16,6 +16,7 @@ cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
 cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/dashboard && trunk build --locked)
 bash bench/check.sh --dashboard
+bash bench/check-controller.sh
 ```
 
 The codec checks cover embedded and browser targets without building STM32
@@ -55,6 +56,28 @@ the manual bench above: the check uses a temporary HTTP port and stops its
 processes at exit. Rust binaries do not reload on source changes. Rebuild and
 restart the changed service; rebuild browser assets with Trunk and refresh
 the browser for dashboard changes.
+
+## Running the browser-controlled bench
+
+After building the native binaries and dashboard as above, run
+`./target/debug/bench-controller` from the repo root. Open
+[Simulator](http://127.0.0.1:8081/simulator). All three managed processes start
+OFF. Switch them ON and open the [managed dashboard](http://127.0.0.1:8081/dashboard).
+This link redirects to the fleet server on port `8082`, which must be ON.
+The manual bench still uses port `8080`; only the controller's own processes
+appear in the simulator.
+
+Try turning the fleet server OFF with the managed dashboard open. The
+dashboard reports that the API is unavailable; the simulator remains
+available. Turn the server ON and data resumes without restarting the other
+two components. Turning the STM32 or gateway OFF leaves the dashboard up,
+but telemetry becomes stale after five seconds. Status and logs refer to
+local processes, not hardware health. OFF is abrupt process termination;
+stopping the server clears in-memory readings.
+
+Use Ctrl+C in the controller terminal to stop the controller and its managed
+processes. `bash bench/check-controller.sh` uses the same managed ports
+(`8081`, `8082`, and `17448`); stop the controller before running that test.
 
 ## Adding a component
 

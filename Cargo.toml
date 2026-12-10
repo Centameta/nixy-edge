@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/bench-controller",
     "apps/dashboard",
     "apps/edge-gateway",
     "apps/fleet-server",

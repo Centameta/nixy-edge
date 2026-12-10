@@ -12,6 +12,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         eprintln!("Waiting for the edge gateway to subscribe");
         while !matching.recv_async().await?.matching() {}
     }
+    eprintln!("Publishing simulated STM32 readings once per second");
 
     let mut cadence = tokio::time::interval(Duration::from_secs(1));
     cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
