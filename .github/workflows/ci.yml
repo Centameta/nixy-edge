@@ -1,0 +1,27 @@
+name: Workspace
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Validate workspace and cross-target protocol
+        run: |
+          nix develop --no-update-lock-file -c bash -e -c '
+            cargo fmt --all --check
+            cargo clippy --workspace --locked --all-targets -- -D warnings
+            cargo test --workspace --locked
+            cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
+            cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
+          '
