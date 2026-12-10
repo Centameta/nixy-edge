@@ -18,7 +18,7 @@
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         in {
-          default = pkgs.mkShell { packages = [ rust ]; };
+          default = pkgs.mkShell { packages = [ rust pkgs.trunk ]; };
         });
     };
 }

@@ -12,6 +12,7 @@ result-*
 /target
 **/target
 Cargo.lock.bak
+/apps/dashboard/dist/
 
 # Editor files
 .vscode/

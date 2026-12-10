@@ -1,6 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/wire-protocol"]
+members = [
+    "apps/dashboard",
+    "apps/edge-gateway",
+    "apps/fleet-server",
+    "apps/node-sim",
+    "crates/wire-protocol",
+]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wire-protocol = { path = "crates/wire-protocol" }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }
 
 [workspace.package]
 version = "0.1.0"

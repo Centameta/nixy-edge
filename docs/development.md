@@ -1,0 +1,71 @@
+# Development guide
+
+From the repo root, enter the pinned environment with
+`nix develop --no-update-lock-file`, or use Rustup with the checked-in
+[`rust-toolchain.toml`](../rust-toolchain.toml) and install [Trunk](https://trunkrs.dev/)
+for the dashboard build.
+
+Run the same checks as [CI](../.github/workflows/ci.yml):
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
+cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
+cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
+(cd apps/dashboard && trunk build --locked)
+bash bench/check.sh --dashboard
+```
+
+The codec checks cover embedded and browser targets without building STM32
+firmware. Trunk builds the dashboard separately from the native bench.
+
+## Running the local bench
+
+`bash bench/check.sh` builds and launches all three processes, verifies the
+first two readings via HTTP using `curl`, then stops the processes. Pass
+`--dashboard` after building the dashboard to check that its HTML is served.
+Run one bench per machine at a time; the Zenoh router uses TCP port `17447`.
+
+Build from the repository root:
+
+```sh
+cargo build --locked --bins
+(cd apps/dashboard && trunk build --locked)
+```
+
+Then run these from the repository root in separate terminals:
+
+1. `ZENOH_CONFIG=bench/gateway.json5 ./target/debug/edge-gateway`
+2. `ZENOH_CONFIG=bench/client.json5 ./target/debug/fleet-server`
+3. `ZENOH_CONFIG=bench/client.json5 ./target/debug/node-sim`
+
+Open `http://127.0.0.1:8080/` for the live dashboard. Stop `node-sim` to
+see the stale warning after five seconds, then restart it to resume the
+live display. Use
+`curl --fail http://127.0.0.1:8080/readings` for the raw API, which returns the
+original 16-byte `node` and `record` IDs and `temperature_centi_c`. The
+simulator starts its sequence again when restarted; the server keeps only
+the latest 128 readings in memory. The bundled configurations bind to
+loopback and are for local testing, not deployment.
+
+If the browser refuses the connection after a successful smoke check, start
+the manual bench above: the check uses a temporary HTTP port and stops its
+processes at exit. Rust binaries do not reload on source changes. Rebuild and
+restart the changed service; rebuild browser assets with Trunk and refresh
+the browser for dashboard changes.
+
+## Adding a component
+
+1. Use the component directory in the [monorepo layout](../README.md#monorepo-layout).
+   Start with the first working behavior described in its README.
+2. Add a `Cargo.toml` and register the component in the
+   [root workspace](../Cargo.toml) when it has buildable code. Host definitions
+   and empty source placeholders stay outside Cargo.
+3. Keep target-specific dependencies in the packages that use them. Keep
+   native workspace checks passing and add package-specific target checks
+   when firmware or WASM packages land.
+
+After the live-data bench, add durable gateway and server storage. Use the
+[M1 acceptance criteria](architecture.md#milestones) to verify the whole path.

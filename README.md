@@ -5,21 +5,36 @@ depend on internet access. This clean-slate workspace replaces the unused
 automotive prototype. The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
 informs the roadmap.
 
-**Current status: foundation.** The workspace provides the versioned demo wire
-contract and build checks. The Zenoh gateway, simulators, cloud receiver, and
-dashboard are not implemented yet.
+**Current status: local live-data bench.** The node simulator, edge gateway,
+and fleet server run locally. The Rust/WASM dashboard displays their live
+readings. Storage is in memory; offline replay and hardware deployment are
+still planned. Other Rust components are source placeholders, not packages.
 
-## Development
+## Monorepo layout
 
-Enter the pinned environment with `nix develop`, or use Rustup with the
-repository's toolchain file. Run the same checks as CI:
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
-cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
-cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
+```text
+apps/
+  node-sim/src/main.rs       Simulated node (implemented)
+  edge-gateway/src/main.rs   Zenoh relay (implemented); Pi storage and replay planned
+  fleet-server/src/main.rs   HTTP readings API (implemented); durable ingestion planned
+  dashboard/src/main.rs      Rust/WASM live bench dashboard (implemented)
+  model-trainer/src/main.rs  Offline training and model export
+crates/
+  wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
+  storage/src/lib.rs         Rust database access and cloud SQL migrations
+  features/src/lib.rs        Shared feature extraction
+  inference/src/lib.rs       Model loading and scoring on edge or server
+firmware/
+  stm32-node/src/main.rs     Embassy firmware
+hosts/
+  rpi/                       Pi service and image definitions
+  ubuntu/                    Server and database deployment
+docs/                        Architecture, roadmap, and contributor guides
+bench/                       Local Zenoh configuration and live-data check
 ```
 
-See the [architecture and milestone roadmap](docs/architecture.md).
+## Documentation
+
+- [Development guide](docs/development.md): toolchains, checks, and adding a workspace member.
+- [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
+- [Architecture decision log](docs/decisions.md): why the layout and bench work this way, what we learned, and what to prove next.

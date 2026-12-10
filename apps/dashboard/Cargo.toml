@@ -1,0 +1,24 @@
+[package]
+name = "dashboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dashboard"
+path = "src/main.rs"
+required-features = ["browser"]
+
+[features]
+browser = ["dep:gloo-net", "dep:gloo-timers", "dep:leptos", "dep:wire-protocol"]
+
+[dependencies]
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
+gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+leptos = { version = "0.8.20", default-features = false, features = ["csr"], optional = true }
+wire-protocol = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, sans-serif;
+  background: #101822;
+  color: #eef4fa;
+}
+
+body { margin: 0; }
+main { max-width: 46rem; margin: auto; padding: 2rem 1rem; }
+h1 { margin: .25rem 0; }
+h2 { font-size: 1.1rem; margin: 0 0 1rem; }
+section { background: #182534; border: 1px solid #34475b; border-radius: .75rem; margin-top: 1rem; padding: 1rem; }
+.label { color: #77decf; margin: 0; font-size: .85rem; font-weight: 650; }
+.muted, .flow span { color: #b7c8da; }
+.flow, .flow-status { --flow-color: #b7c8da; }
+.flow.live, .flow-status.live { --flow-color: #77decf; }
+.flow.interrupted, .flow-status.interrupted { --flow-color: #ffce82; }
+.flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; padding: 0; list-style: none; margin: 0; }
+.flow li { border-left: 2px solid var(--flow-color); padding-left: .65rem; position: relative; }
+.flow li:not(:last-child)::after { content: "\2192"; color: var(--flow-color); position: absolute; right: 0; top: 0; }
+.flow.interrupted li { border-left-style: dashed; }
+.flow.interrupted li:not(:last-child)::after { content: "\00b7\00b7\00b7"; }
+.flow-status { color: var(--flow-color); margin: 1rem 0 0; }
+.flow span { display: block; font-size: .85rem; }
+.temperature { font-size: 2.5rem; font-weight: 650; margin: .25rem 0; }
+svg { display: block; width: 100%; background: #101822; border-radius: .5rem; color: #77decf; }
+.range { font-size: .9rem; margin-bottom: 0; }
+.error { color: #ffb6a5; }
+
+@media (max-width: 28rem) {
+  .flow { grid-template-columns: 1fr; }
+  .flow li:not(:last-child)::after { content: "\2193"; }
+}

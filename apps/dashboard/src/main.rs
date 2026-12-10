@@ -1,0 +1,177 @@
+//! Browser dashboard for the local fleet bench.
+
+use gloo_net::http::Request;
+use gloo_timers::future::TimeoutFuture;
+use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
+use wire_protocol::Reading;
+
+#[derive(Clone, Copy)]
+enum FlowStatus {
+    Loading,
+    Waiting,
+    Live,
+    Stale,
+    Unavailable,
+}
+
+impl FlowStatus {
+    fn style(self) -> &'static str {
+        match self {
+            Self::Loading | Self::Waiting => "",
+            Self::Live => "live",
+            Self::Stale | Self::Unavailable => "interrupted",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Loading => "Checking telemetry...",
+            Self::Waiting => {
+                "Waiting for the first reading. Check that the node simulator is running."
+            }
+            Self::Live => "Receiving telemetry.",
+            Self::Stale => {
+                "No recent telemetry. Check the node simulator and gateway. Showing last readings."
+            }
+            Self::Unavailable => "Telemetry status unavailable.",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    flow: FlowStatus,
+    readings: Vec<Reading>,
+}
+
+async fn load_readings() -> Result<Snapshot, String> {
+    let response = Request::get("/readings")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let flow =
+        match response.headers().get("x-telemetry-status").as_deref() {
+            Some("waiting") => FlowStatus::Waiting,
+            Some("live") => FlowStatus::Live,
+            Some("stale") => FlowStatus::Stale,
+            _ => return Err(
+                "Missing or invalid telemetry status. Check that the fleet server is up to date."
+                    .into(),
+            ),
+        };
+    let readings = response.json().await.map_err(|error| error.to_string())?;
+    Ok(Snapshot { flow, readings })
+}
+
+fn temperature(centi_c: i16) -> String {
+    format!("{:.2} °C", f64::from(centi_c) / 100.0)
+}
+
+fn chart_points(readings: &[Reading], low: i16, high: i16) -> String {
+    let width = readings.len().saturating_sub(1).max(1) as f64;
+    let span = (f64::from(high) - f64::from(low)).max(1.0);
+    readings
+        .iter()
+        .enumerate()
+        .map(|(index, reading)| {
+            let x = 8.0 + 624.0 * index as f64 / width;
+            let y = if low == high {
+                100.0
+            } else {
+                192.0 - 184.0 * (f64::from(reading.temperature_centi_c) - f64::from(low)) / span
+            };
+            format!("{x:.2},{y:.2}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn telemetry_view(readings: Vec<Reading>) -> impl IntoView {
+    let latest = readings.last().map(|reading| reading.temperature_centi_c);
+    let low = readings
+        .iter()
+        .map(|reading| reading.temperature_centi_c)
+        .min();
+    let high = readings
+        .iter()
+        .map(|reading| reading.temperature_centi_c)
+        .max();
+    let chart = low
+        .zip(high)
+        .map(|(low, high)| (chart_points(&readings, low, high), low, high));
+    view! {
+        <p class="label">"Latest temperature"</p>
+        <p class="temperature" id="latest-temperature">
+            {latest.map(temperature).unwrap_or_else(|| "--".into())}
+        </p>
+        <p class="muted">{format!("{} readings in server memory", readings.len())}</p>
+        {chart.map(|(points, low, high)| view! {
+            <svg viewBox="0 0 640 200" role="img" aria-label="Recent temperatures, oldest to newest">
+                <polyline points=points fill="none" stroke="currentColor"
+                    stroke-width="2" vector-effect="non-scaling-stroke" />
+            </svg>
+            <p class="muted range">
+                {format!("Low: {} · High: {}", temperature(low), temperature(high))}
+            </p>
+        })}
+    }
+}
+
+#[component]
+fn Dashboard() -> impl IntoView {
+    let readings = RwSignal::new(None);
+    spawn_local(async move {
+        loop {
+            readings.set(Some(load_readings().await));
+            TimeoutFuture::new(1_000).await;
+        }
+    });
+    let flow = move || {
+        readings.with(|result| match result {
+            None => FlowStatus::Loading,
+            Some(Ok(snapshot)) => snapshot.flow,
+            Some(Err(_)) => FlowStatus::Unavailable,
+        })
+    };
+
+    view! {
+        <main>
+            <header>
+                <p class="label">"Local bench"</p>
+                <h1>"Nixy Edge Dashboard"</h1>
+                <p class="muted">"Live telemetry from a simulated STM32. Readings are stored in memory."</p>
+            </header>
+            <section aria-labelledby="topology">
+                <h2 id="topology">"Data flow"</h2>
+                <ol class=move || format!("flow {}", flow().style())>
+                    <li><strong>"STM32"</strong><span>"Simulated node"</span></li>
+                    <li><strong>"Pi gateway"</strong><span>"Local Zenoh relay"</span></li>
+                    <li><strong>"Fleet server"</strong><span>"Local HTTP API"</span></li>
+                </ol>
+                <p role="status" class=move || format!("flow-status {}", flow().style())>
+                    {move || flow().message()}
+                </p>
+            </section>
+            <section aria-labelledby="telemetry">
+                <h2 id="telemetry">"Telemetry"</h2>
+                {move || match readings.get() {
+                    None => view! { <p role="status">"Loading readings..."</p> }.into_any(),
+                    Some(Err(error)) => view! {
+                        <p role="status" class="error">{format!("Could not load readings: {error}. Retrying.")}</p>
+                    }.into_any(),
+                    Some(Ok(snapshot)) if snapshot.readings.is_empty() => view! {
+                        <p class="muted">"No temperature readings yet."</p>
+                    }.into_any(),
+                    Some(Ok(snapshot)) => telemetry_view(snapshot.readings).into_any(),
+                }}
+            </section>
+        </main>
+    }
+}
+
+fn main() {
+    mount_to_body(Dashboard);
+}

@@ -5,6 +5,36 @@ Pi gateway on an existing Wi-Fi network. Zenoh is the intended transport from
 nodes to the Pi and from the Pi to the cloud. The phone may become a second
 gateway and a local service tool; the Pi can also become a source node.
 
+The [local bench](development.md#running-the-local-bench) proves the live path
+with one simulated node. It uses separate Zenoh keys for node and forwarded
+telemetry; the server subscribes only to forwarded telemetry. The browser
+dashboard reads the server's HTTP API, not Zenoh. All processes run on one
+machine and readings are not yet durable.
+
+See the [decision log](decisions.md) for why these boundaries and priorities
+were chosen.
+
+## Component boundaries
+
+The [repository layout](../README.md#monorepo-layout) separates runnable
+software, shared Rust libraries, board firmware, and host deployment. Use one
+Cargo workspace, but build native services, WASM, and Cortex-M packages for
+their own targets.
+
+- The Pi gateway owns local buffering and replay. It saves readings
+  independently of Zenoh and keeps them until the server acknowledges durable
+  storage. The server owns cloud ingestion, the operator API, and device
+  management; Ubuntu is its deployment target, not a second application.
+- Cloud SQL migrations and Rust database access belong together. Database
+  provisioning belongs in the Ubuntu deployment. Rust-first refers to the
+  application code, not to replacing PostgreSQL or writing migrations in Rust.
+- The trainer exports a versioned model artifact. The Pi or server can load
+  and score it without linking the training stack. Share feature definitions
+  so training and inference interpret telemetry the same way.
+- Before enabling remote management, define who may issue a configuration
+  and how the target is authenticated. OTA artifact verification is a
+  separate trust boundary.
+
 ## Foundation contract
 
 `wire-protocol` is a transport-independent, allocation-free Postcard codec.
@@ -28,14 +58,47 @@ Neither the codec nor source IDs provide authentication.
 | --- | --- |
 | M0. Foundation | Versioned contract, locked Rust/Nix development environment, and host and cross-target CI checks. |
 | M1. Bench to cloud | Collect from two simulators over Zenoh with WAN blocked. Read back the same records after restarting the Pi service. Restore WAN, replay into a cloud store without duplicate rows, and display them on a dashboard. Change one node's reporting interval remotely and show applied only after that node confirms. |
-| M2. Hardware and offline recovery | Exercise the Pi as a source, add a physical node, and test link loss, reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. |
+| M2. Hardware and offline recovery | Exercise the Pi as a source, add a reference STM32/Embassy telemetry node, and test link loss, reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. |
 | M3. Mobile gateway | Collect and plot data locally, upload it when connected, deduplicate across phone and Pi, and manage local configuration without silently overriding cloud changes. |
 | M4. Signed OTA | Prove verified installation, failed-update recovery and rollback, rollout status, and mobile-assisted delivery. Treat Pi OS and MCU firmware updates separately. |
-| M5. Firmware, scale, and analytics | Add a reference STM32/Embassy node, measure storage and ingestion needs, and introduce advisory analytics only when there's data to validate them. |
+| M5. Scale and analytics | Measure storage and ingestion needs. Train on collected telemetry, validate a model before deployment, and prove that edge or server inference can surface an advisory alert. |
 
-Build runnable components under `apps/`, shared libraries under `crates/`,
-firmware under `firmware/`, and deployment definitions under `hosts/` as each
-gains a working consumer. The gateway must save readings independently of
-Zenoh and keep them until the cloud acknowledges durable storage. Before
-remote management, define who may issue a config and how the target is
-authenticated; artifact verification for OTA is a separate trust boundary.
+## Simulation and device management roadmap
+
+These are planned extensions to the working local bench.
+
+1. **Process controls.** Add a separate browser simulator page with ON/OFF,
+   process status, and logs for the STM32 simulator, Pi gateway, and fleet
+   server. Serve it from a local controller independent of the fleet server
+   so the operator can turn the server back on. Verify each component can be
+   stopped and restarted without stopping the others. OFF terminates the
+   process abruptly; it is not electrical power-loss simulation. Keep uplink
+   disconnect as a separate fault and preserve on-disk state across restarts
+   once storage lands.
+2. **Customer setups.** Move from the fixed bench to versioned definitions
+   of devices, software versions, links, and inputs. Give each run separate
+   state and keep it isolated from real customer devices.
+3. **Dashboard commands.** Expose reporting-config changes through the fleet
+   server once command authorization and target authentication are in place.
+   Show requested separately from node-confirmed applied. Later, trigger
+   signed OTA rollouts from the dashboard, with installation status and
+   rollback visibility. Keep Pi OS and STM32 firmware updates separate.
+4. **Device and circuit debugging.** Start with repeatable sensor input and
+   fault injection. Add register inspection, peripheral inputs, and circuit
+   interactions for supported STM32 targets using a board emulator or
+   attached debug hardware. For the Pi, start with service logs and emulated
+   GPIO/I/O, and use real hardware for behavior the emulator cannot model.
+   Keep debug controls on the simulator side, not in the operator dashboard.
+
+## Blueprint alignment
+
+The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
+describes the target stack, not the current release. This repo proves offline
+collection and replay before signed OTA or AI.
+
+| Rust-first blog goal | Repo milestones and decisions |
+| --- | --- |
+| 1. Cargo/Nix monorepo and binary cache | M0 provides the pinned workspace and Postcard codec. Keep `rust-overlay` for now; Fenix/Crane, Attic, and Headscale/WireGuard are not configured here. Add stream framing such as COBS when a byte-stream transport needs it. |
+| 2. Cross-platform edge and offline OTA | M1/M2 prove the gateway and offline recovery; M4 covers signed updates and rollback. The 8 GB image and update-size budgets are targets to measure on hardware, not verified capabilities. |
+| 3. Cloud, dashboard, and AI | M1 proves ingestion and the dashboard before M5 adds analytics. Zenoh, Axum/SQLx, PostgreSQL/TimescaleDB, and Leptos are the blueprint's reference stack; Polars/Burn training and the inference runtime are not implemented. |
+| 4. Embassy on STM32 | M2 covers physical telemetry; M4 covers signed MCU firmware updates separately from Pi OS updates. Compiling the codec for Cortex-M does not validate STM32 firmware. |
