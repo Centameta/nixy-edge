@@ -1,0 +1,167 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: "esp32s3"
+arch: "xtensa-lx7"
+# Simulated core clock, Hz — see ChipDescriptor::cpu_hz. Self-timed devices
+# scale their datasheet microseconds by it; a slower board overrides it.
+# Matches the engine's S3 constants: esp32s3/gpspi.rs CPU_CLOCK_HZ and
+# esp32s3/usb_serial_jtag.rs ESP32S3_CPU_CLOCK_HZ are both 240 MHz.
+cpu_hz: 240_000_000
+# ESP32-S3 Series Datasheet v2.2, Table 5-4 (3.3 V, 25 C):
+# VIL(max) = 0.25 * VDD; VIH(min) = 0.75 * VDD.
+# https://www.espressif.com/sites/default/files/documentation/esp32-s3_datasheet_en.pdf
+io_voltage_v: 3.3
+gpio_input_thresholds: { vil: 0.25, vih: 0.75 }
+
+# SAR ADC1 inputs, as the ESP32-S3 Series Datasheet pin table ("Analog
+# Functions": ADC1_CH0..ADC1_CH9) lists them: ADC1_CHn is GPIO(n+1), so
+# GPIO1..GPIO10 are channels 0..9. The analog router reads this table, so a
+# deck that names only `board.analog.gpio4_volts` reaches the SENS SAR1
+# one-shot (the RTC controller ESP-IDF `adc_oneshot_read` drives) without
+# naming a channel. SENS and APB_SARADC share one physical ADC1 pad bank, so
+# the same level converts on either controller. The map is ADC1-only: the
+# model's SAR2 one-shot returns a fixed placeholder, so GPIO11..GPIO20
+# (ADC2_CH0..CH9) are not board analog pads yet.
+analog_pins:
+  GPIO1: { peripheral: "sens_s3", channel: 0 }
+  GPIO2: { peripheral: "sens_s3", channel: 1 }
+  GPIO3: { peripheral: "sens_s3", channel: 2 }
+  GPIO4: { peripheral: "sens_s3", channel: 3 }
+  GPIO5: { peripheral: "sens_s3", channel: 4 }
+  GPIO6: { peripheral: "sens_s3", channel: 5 }
+  GPIO7: { peripheral: "sens_s3", channel: 6 }
+  GPIO8: { peripheral: "sens_s3", channel: 7 }
+  GPIO9: { peripheral: "sens_s3", channel: 8 }
+  GPIO10: { peripheral: "sens_s3", channel: 9 }
+
+flash:
+  base: 0x42000000
+  # 16 MiB, written in KB on purpose: `parse_size` treats KB as binary (1024)
+  # but MB as decimal (1e6), so "16MB" is 16,000,000 bytes — 777,216 short of
+  # the real part. That shortfall is invisible until an image uses the top of
+  # flash: the JEDEC capacity byte then reports an 8 MiB chip and esp_flash
+  # aborts with "Detected size(8192k) smaller than the size in the binary image
+  # header(16384k)".
+  size: "16384KB"
+ram:
+  base: 0x3FC88000
+  size: "512KB"
+peripherals:
+  # --- Debugger register schemas. Matched by BASE ADDRESS against
+  # --- tests/fixtures/svd/esp32s3.svd (the vendored Espressif S3 SVD), NEVER by
+  # --- peripheral name and never borrowed from another part: at RTC_CNTL+0xB4
+  # --- the S3 has SWD_CONF where the classic ESP32 has STORE5 and the C3 has
+  # --- SW_CPU_STALL. `debug_schema` names registers only; it changes nothing
+  # --- the bus does, and a peripheral that describes itself still wins.
+  # The Espressif UART IP (peripherals/esp_uart.rs), NOT the vendor-neutral
+  # `uart` type: that resolves to the STM32 register map, so a FIFO write lands
+  # on a status register, STATUS (0x1C) reports no TX occupancy, and
+  # from_config publishes no matrix TX pad. This is the same type
+  # configure_xtensa_esp32s3 registers for `uart0_s3` (interrupt source 27).
+  - id: "uart0"
+    type: "esp32s3_uart"
+    base_address: 0x60000000
+    size: "512B"
+    config:
+      debug_schema: "../peripherals/esp32s3/uart0.yaml"
+  # The S3 GPIO matrix model that configure_xtensa_esp32s3 installs, so
+  # from_config routes I2C/SPI/UART/LEDC matrix signals to GPIO0..GPIO48 pads.
+  # gpio.yaml stays as the register-name schema.
+  - id: "gpio"
+    type: "esp32s3_gpio"
+    base_address: 0x60004000
+    size: "2KiB"
+    config:
+      debug_schema: "../peripherals/esp32s3/gpio.yaml"
+  - id: "timg0"
+    type: "declarative"
+    base_address: 0x6001F000
+    config:
+      path: "../peripherals/esp32s3/timg0.yaml"
+  - id: "interrupt_core0"
+    type: "declarative"
+    base_address: 0x600C2000
+    config:
+      path: "../peripherals/esp32s3/interrupt_core0.yaml"
+  # The entries below are address-map declarations only: on the Xtensa path
+  # the peripherals are registered programmatically by
+  # crates/core/src/system/xtensa.rs (configure_xtensa_esp32s3); base
+  # addresses mirror the model sources in crates/core/src/peripherals/esp32s3/.
+  - id: "systimer"
+    type: "systimer"
+    base_address: 0x60023000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32s3/systimer.yaml"
+  - id: "system"
+    type: "system_stub"
+    base_address: 0x600C0000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32s3/system.yaml"
+  - id: "gdma"
+    type: "gdma"
+    base_address: 0x6003F000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32s3/dma.yaml"
+  - id: "mcpwm0"
+    type: "mcpwm"
+    base_address: 0x6001E000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32s3/mcpwm0.yaml"
+  # I2C_EXT0 / I2C_EXT1 — the S3 command-list controller (Esp32s3I2c), the
+  # same model and interrupt sources (42/43) as ESP32S3_PERIPHERALS.
+  - id: "i2c0"
+    type: "esp32s3_i2c"
+    base_address: 0x60013000
+    size: "4KB"
+    irq: 42
+    config:
+      debug_schema: "../peripherals/esp32s3/i2c0.yaml"
+  - id: "i2c1"
+    type: "esp32s3_i2c"
+    base_address: 0x60027000
+    size: "4KB"
+    irq: 43
+  - id: "rmt"
+    type: "rmt"
+    base_address: 0x60016000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32s3/rmt.yaml"
+
+  # GP-SPI2 / FSPI — Arduino SPI / IDF spi_master (Esp32s3Spi model).
+  - id: "spi2"
+    type: "esp32s3_spi"
+    base_address: 0x60024000
+    size: "4KB"
+    irq: 21
+  - id: "spi3"
+    type: "esp32s3_spi"
+    base_address: 0x60025000
+    size: "4KB"
+    irq: 22
+
+  # APB SARADC + TWAI — registered programmatically by configure_xtensa_esp32s3
+  # (ESP32S3_PERIPHERALS). Declared here so chip map / matrix docs stay honest.
+  - id: "sens_s3"
+    type: "esp32s3_sens"
+    base_address: 0x60008800
+    size: "1KB"
+  - id: "sar_adc_s3"
+    type: "esp32s3_sar_adc"
+    base_address: 0x60040000
+    size: "4KB"
+    irq: 64
+  - id: "twai"
+    type: "esp32s3_twai"
+    base_address: 0x6002B000
+    size: "4KB"
+    irq: 37
+

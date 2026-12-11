@@ -1,0 +1,187 @@
+# Bosch BMP280 pressure + temperature sensor — declarative I²C register-pointer
+# device with byte-wise auto-increment.
+#
+# Migrated from `peripherals/components/bmp280.rs`, which is deleted with this
+# descriptor; `tests/device_parity/bmp280_migration_parity.rs` pins this one to
+# that model's transcripts.
+#
+# ── Stimulus: pressure and temperature, through Bosch's own compensation ──
+#
+# The BMP280 answers RAW ADC words; a driver turns them into °C and Pa with
+# Bosch's compensation polynomials (datasheet §3.11.3 / §8.2, the 32-bit
+# temperature and 64-bit pressure reference code) applied to the factory
+# calibration block. So a twin that is told "1013.25 hPa, 25 °C" has to answer
+# the raw words that COMPENSATE back to those values.
+#
+# `derived:` below is the same exact integer program and bounded inversion as
+# bme280.yaml (no humidity), with THIS part's calibration coefficients written
+# into it — the dig_T*/dig_P* words declared in the register map further down.
+# The inversion searches the 20-bit ADC range for the word whose compensated
+# value is the quantized target, so the firmware's own Bosch math recovers the
+# stimulus (to the 0.01 °C / 1/256 Pa resolution of the compensation output).
+#
+# History: until #3356 this descriptor was a byte-for-byte port of the deleted
+# hand model, whose ADC_T/ADC_P were the constant 0x80000 and which declared no
+# stimulus. The calibration block, chip id, control registers and soft reset
+# are unchanged; only the data registers now follow the two input channels.
+#
+# ── The register map, and the one address that is not what it reads ───────
+#
+#   0x88..0x9F  calibration, twelve 16-bit LITTLE-endian words (§3.11.2,
+#               Table 17). Declared by name so the block is reviewable against
+#               a datasheet instead of being 24 opaque bytes.
+#   0xA0, 0xA1  reserved; read 0x00, not the 0xFF an undeclared address gives.
+#   0xD0        CHIP_ID 0x58. Every Arduino BMP280 library refuses to begin()
+#               on any other value.
+#   0xE0        RESET. ⚠️ Writing 0xB6 soft-resets (§5.4.2); READING it gives
+#               0xFF, because the hand model had no read arm for the address
+#               and fell through to its open-bus default. `write_mask: 0x00`
+#               with `reset: 0xFF` is how a register accepts a write, acts on
+#               it through the rule below, and still answers open bus.
+#   0xF3        STATUS. Constant 0x00: neither `measuring` nor `im_update` is
+#               modelled, so a driver that polls for a conversion sees one that
+#               has always already finished.
+#   0xF4        CTRL_MEAS — storage. The oversampling and the mode it selects
+#               change NOTHING: there is no conversion time, no forced-mode
+#               one-shot, and no sleep.
+#   0xF5        CONFIG — storage. Standby, IIR filter and 3-wire SPI likewise.
+#   0xF7..0xF9  raw pressure, 20 bits left-justified in three big-endian bytes,
+#               the inverse of the 64-bit compensation at the `pressure` input.
+#   0xFA..0xFC  raw temperature, same shape, from the `temperature` input.
+#
+# Every other address reads 0xFF (the engine's default `unmapped_byte`) and
+# swallows writes, which is what the hand model's `_ => 0xFF` arm did.
+type: bmp280
+
+behavior:
+  primitive: i2c_device
+  # Bosch compensation with the coefficients declared below:
+  #   dig_T1 27504, dig_T2 26435, dig_T3 -1000,
+  #   dig_P1 36477, dig_P2 -10845, dig_P3 3024, dig_P4 2855, dig_P5 140,
+  #   dig_P6 -7, dig_P7 15500, dig_P8 -14600, dig_P9 6000.
+  # ⚠️ Change a coefficient in the register map and you must change it here:
+  # the parity test recomputes the compensation from the BYTES read off the
+  # bus, so a mismatch between the two shows up as a wrong reading.
+  derived:
+    - name: target_t
+      quantize: { expr: 'temperature * 100', rounding: nearest }
+    - name: adc_t
+      invert:
+        variable: x
+        over: [0, 1048575]
+        target: target_t
+        bindings:
+          - { name: a, expr: 'shr(x, 4) - 27504' }
+          - { name: v1, expr: 'shr((shr(x, 3) - shl(27504, 1)) * 26435, 11)' }
+          - { name: v2, expr: 'shr(shr(a * a, 12) * -1000, 14)' }
+          - { name: fine, expr: 'v1 + v2' }
+        of: 'shr(fine * 5 + 128, 8)'
+    - name: t_fine
+      integer:
+        bindings:
+          - { name: a, expr: 'shr(adc_t, 4) - 27504' }
+          - { name: v1, expr: 'shr((shr(adc_t, 3) - shl(27504, 1)) * 26435, 11)' }
+          - { name: v2, expr: 'shr(shr(a * a, 12) * -1000, 14)' }
+        of: 'v1 + v2'
+    # Pressure in Pa as Q24.8 (what bmp280_compensate_P_int64 returns). The
+    # compensation FALLS as the raw word rises, so the search runs on its
+    # negation, exactly as bme280.yaml does.
+    - name: target_p
+      quantize: { expr: 'pressure * 100 * 256', rounding: nearest }
+    - name: adc_p
+      invert:
+        variable: x
+        over: [0, 1048575]
+        target: '-target_p'
+        bindings:
+          - { name: a, expr: 't_fine - 128000' }
+          - { name: b0, expr: 'a * a * -7' }
+          - { name: b1, expr: 'b0 + shl(a * 140, 17)' }
+          - { name: b, expr: 'b1 + shl(2855, 35)' }
+          - { name: c0, expr: 'shr(a * a * 3024, 8) + shl(a * -10845, 12)' }
+          - { name: c, expr: 'shr((shl(1, 47) + c0) * 36477, 33)' }
+          - { name: p0, expr: '1048576 - x' }
+          - { name: p1, expr: '((shl(p0, 31) - b) * 3125) / c', when: 'c != 0' }
+          - { name: q1, expr: 'shr(6000 * shr(p1, 13) * shr(p1, 13), 25)', when: 'c != 0' }
+          - { name: q2, expr: 'shr(-14600 * p1, 19)', when: 'c != 0' }
+        when: 'c != 0'
+        of: '-min(max(shr(p1 + q1 + q2, 8) + shl(15500, 4), 0), 4294967295)'
+  i2c:
+    default_address: 0x76
+    # Every BMP280 library reads the 24-byte calibration block and the 6-byte
+    # data block in ONE burst each, so the pointer must walk bytes.
+    auto_increment: true
+    registers:
+      # ── Factory calibration (§3.11.2, Table 17) ─────────────────────────
+      # Bosch's own reference values, byte-identical to the `CALIB` array in
+      # the model this replaces. `dig_T1` and `dig_P1` are unsigned; the rest
+      # are two's complement. Stored, not computed — `signed:` is about how a
+      # value is ENCODED from a source, and these have none.
+      - { name: DIG_T1, addr: 0x88, width: 2, endian: le, access: r, reset: 27504 }
+      - { name: DIG_T2, addr: 0x8A, width: 2, endian: le, access: r, reset: 26435 }
+      - { name: DIG_T3, addr: 0x8C, width: 2, endian: le, access: r, reset: 0xFC18 } # -1000
+      - { name: DIG_P1, addr: 0x8E, width: 2, endian: le, access: r, reset: 36477 }
+      # ⚠️ -10845, not the -10685 the deleted model's comment claimed. The BYTES
+      # it shipped were 0xA3 0xD5 = 0xD5A3; the comment beside them was wrong, and
+      # bytes on a wire beat a comment. Pinned by value in the parity test.
+      - { name: DIG_P2, addr: 0x90, width: 2, endian: le, access: r, reset: 0xD5A3 } # -10845
+      - { name: DIG_P3, addr: 0x92, width: 2, endian: le, access: r, reset: 3024 }
+      - { name: DIG_P4, addr: 0x94, width: 2, endian: le, access: r, reset: 2855 }
+      - { name: DIG_P5, addr: 0x96, width: 2, endian: le, access: r, reset: 140 }
+      - { name: DIG_P6, addr: 0x98, width: 2, endian: le, access: r, reset: 0xFFF9 } # -7
+      - { name: DIG_P7, addr: 0x9A, width: 2, endian: le, access: r, reset: 15500 }
+      - { name: DIG_P8, addr: 0x9C, width: 2, endian: le, access: r, reset: 0xC6F8 } # -14600
+      - { name: DIG_P9, addr: 0x9E, width: 2, endian: le, access: r, reset: 6000 }
+      # Reserved. Declared because they read 0x00 and an undeclared address
+      # would read 0xFF — a driver that slurps 0x88..0xA1 in one burst sees
+      # the difference.
+      - { name: RESERVED_A0, addr: 0xA0, width: 1, endian: be, access: r, reset: 0x00 }
+      - { name: RESERVED_A1, addr: 0xA1, width: 1, endian: be, access: r, reset: 0x00 }
+
+      # ── Identity ────────────────────────────────────────────────────────
+      - { name: CHIP_ID, addr: 0xD0, width: 1, endian: be, access: r, reset: 0x58 }
+
+      # ── Soft reset ──────────────────────────────────────────────────────
+      # `write_mask: 0x00` keeps the stored word at its 0xFF reset value, so the
+      # address still READS open bus while a write is delivered to the rule
+      # below as `written`. Without the mask the register would read back 0xB6
+      # for ever, which the part does not do and the model this replaces did
+      # not do either.
+      - { name: RESET, addr: 0xE0, width: 1, endian: be, access: rw, reset: 0xFF, write_mask: 0x00 }
+
+      # ── Status and configuration ────────────────────────────────────────
+      - { name: STATUS, addr: 0xF3, width: 1, endian: be, access: r, reset: 0x00 }
+      - { name: CTRL_MEAS, addr: 0xF4, width: 1, endian: be, access: rw, reset: 0x00 }
+      - { name: CONFIG, addr: 0xF5, width: 1, endian: be, access: rw, reset: 0x00 }
+
+      # ── The raw conversions ─────────────────────────────────────────────
+      # 20 bits left-justified into 24: `press_msb/lsb/xlsb`, `temp_msb/lsb/xlsb`
+      # (§4.2). `scale: 16` is that left shift by four.
+      - { name: PRESS, addr: 0xF7, width: 3, endian: be, access: r, source: adc_p, encode: { scale: 16 } }
+      - { name: TEMP,  addr: 0xFA, width: 3, endian: be, access: r, source: adc_t, encode: { scale: 16 } }
+
+  # §5.4.2: "The soft reset is triggered by writing 0xB6 to the reset
+  # register." Any other value is ignored — which is the `when:` guard, not a
+  # comment. The three registers it clears are the three writable ones; the
+  # calibration block, the chip id and the data registers are silicon's and
+  # are `access: r` above.
+  rules:
+    - on: { write: RESET }
+      when: "written == 0xB6"
+      do:
+        - { write: { register: CTRL_MEAS, value: "0" } }
+        - { write: { register: CONFIG, value: "0" } }
+        - { write: { register: STATUS, value: "0" } }
+
+metadata:
+  label: "BMP280 Pressure"
+  summary: "Bosch BMP280 I²C pressure + temperature sensor (no humidity)."
+  detail: "Bosch BMP280 at 0x76 (0x77 with SDO high). Register map compatible with the common Arduino BMP280 libraries: CHIP_ID 0x58 at 0xD0, the Bosch reference calibration block at 0x88, CTRL_MEAS / CONFIG storage, and the 0xB6 soft reset. The raw pressure and temperature words are the exact inverse of Bosch's integer compensation at the pressure (hPa) and temperature (°C) stimulus, so firmware running the standard compensation reads the stimulus back. Defaults to 25 °C / 1013.25 hPa. Oversampling, the IIR filter, the measurement modes and the conversion time are not modelled."
+  category: i2c
+  config_keys:
+    - name: i2c_address
+      ty: int
+      doc: "7-bit slave address. Defaults to 0x76 (SDO low); 0x77 with SDO high."
+  inputs:
+    - { key: temperature, label: Temperature, unit: '°C', min: -40, max: 85, default: 25 }
+    - { key: pressure, label: Pressure, unit: hPa, min: 300, max: 1100, default: 1013.25 }

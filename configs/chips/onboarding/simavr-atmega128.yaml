@@ -1,0 +1,59 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: simavr-atmega128
+arch: avr
+core: avr8
+flash:
+  base: 0
+  size: 128KB
+ram:
+  base: 256
+  size: 4KB
+peripherals:
+  # This bounded smoke claims GPIOA, polled USART0 TX and the ADC inputs on
+  # Port F. Ports B-G as GPIO, timers, SPI, TWI, USART1 and interrupts remain
+  # outside this profile.
+  - id: porta
+    type: avr_gpio
+    base_address: 0x00010039
+    size: 3
+  # Host window of the CPU's USART0. ATmega128 UBRR0L/UCSR0B/UCSR0A/UDR0 sit
+  # at 0x29..0x2C; the AVR core translates them onto this 328P-layout window.
+  - id: usart0
+    type: uart
+    base_address: 0x000100C0
+    size: 8
+    config:
+      profile: avr
+  # ADC input side: millivolts on ADC0..ADC7, two bytes per channel, in the
+  # same 0x1_0200 window as the other classic megas.
+  - id: adc
+    type: avr_adc
+    base_address: 0x00010200
+    size: 16
+    config:
+      channels: 8
+provenance:
+  source: simavr
+  repo: https://github.com/buserror/simavr
+  commit: 5b08da60497f7564f50941f74a549fe2851db030
+  path: simavr/cores/sim_mega128.c
+  kind: core-model
+  license: GPL-3.0
+  retrieved: '2026-10-18'
+
+# ADC pads of the 64-pin ATmega128 (Microchip DS2467, "Pin Configurations"
+# and "Port F"): ADC0..7 on PF0..PF7.
+analog_pins:
+  PF0: { peripheral: adc, channel: 0 }
+  PF1: { peripheral: adc, channel: 1 }
+  PF2: { peripheral: adc, channel: 2 }
+  PF3: { peripheral: adc, channel: 3 }
+  PF4: { peripheral: adc, channel: 4 }
+  PF5: { peripheral: adc, channel: 5 }
+  PF6: { peripheral: adc, channel: 6 }
+  PF7: { peripheral: adc, channel: 7 }

@@ -1,0 +1,67 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+# SPDX-License-Identifier: MIT
+#
+# Narrowed profile for the imported S32K388EVB descriptor.
+#
+# The imported Renode peripheral list was mostly zero-answering windows. This
+# profile keeps the sourced CM7_0 core and memory map (configs/chips/s32k388.yaml)
+# and only the blocks the onboarding smoke exercises: the real SIUL2 GPIO and
+# LPUART2 models, SysTick, the SWT_0 watchdog (s32k3_swt: key lock/unlock,
+# service sequences, a SIRC-clocked counter that resets the core on time-out)
+# and MC_ME (s32k3_mc_me: the PCONF/PUPD/CTL_KEY handshake that moves
+# COFB clock enables into the status registers RTD polls). MC_ME reports the
+# clock gates but does not enforce them (an ungated peripheral still answers).
+# This profile claims no other S32K388 peripheral.
+name: "nxp-s32k388evb"
+arch: "arm"
+core: "cortex-m7"
+cpu_hz: 48_000_000
+
+flash:
+  base: 0x00400000
+  size: "8192KB"
+ram:
+  base: 0x20400000
+  size: "768KB"
+memory_regions:
+  - name: "itcm"
+    base: 0x00000000
+    size: "32KB"
+  - name: "dtcm"
+    base: 0x20000000
+    size: "64KB"
+flash_boot_alias: false
+reset_vector_offset: 0x1000
+pins:
+  PTA1: { gpio: "siul2", bit: 1 }
+  PTF17: { gpio: "siul2", bit: 177 }
+  PTF18: { gpio: "siul2", bit: 178 }
+  PTF19: { gpio: "siul2", bit: 179 }
+  PTF22: { gpio: "siul2", bit: 182 }
+  PTF23: { gpio: "siul2", bit: 183 }
+  PTF24: { gpio: "siul2", bit: 184 }
+peripherals:
+  - id: "swt0"
+    type: "s32k3_swt"
+    base_address: 0x40270000
+    size: "16KB"
+    irq: 42
+  - id: "siul2"
+    type: "s32k3_siul2"
+    base_address: 0x40290000
+    size: "16KB"
+  - id: "mc_me"
+    type: "s32k3_mc_me"
+    base_address: 0x402DC000
+    size: "16KB"
+  - id: "lpuart2"
+    type: "imxrt_lpuart"
+    base_address: 0x40330000
+    size: "16KB"
+    irq: 143
+    config: { clock_hz: 24000000 }
+  - id: "systick"
+    type: "systick"
+    base_address: 0xE000E010
+    size: 16

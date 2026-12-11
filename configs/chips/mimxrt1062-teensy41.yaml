@@ -1,0 +1,354 @@
+# PJRC Teensy 4.1 (SparkFun DEV-16771), MIMXRT1062DVJ6B board profile.
+#
+# Stock Teensyduino (PlatformIO `teensy@6.0.0`, board `teensy41`) boots the way it
+# does on silicon: the image is linked into the 8 MB FlexSPI NOR at
+# 0x6000_0000 with a FlexSPI configuration block at +0 and an Image Vector
+# Table at +0x1000; the boot ROM is not run, the simulator enters the IVT's
+# entry address directly (see `reset_vector_offset`). ResetHandler then
+# programs FlexRAM, copies .text.itcm/.data out of flash, sets VTOR, brings
+# up the PLLs/DCDC (set_arm_clock), SysTick on the 100 kHz reference, the
+# USB PLL and the USB1 device controller; `Serial` is USB CDC.
+#
+# Memory map: IMXRT1060RM Table 3-1 / Teensy imxrt1062_t41.ld. FlexRAM is
+# modelled as fixed 512 KB ITCM + 512 KB DTCM (silicon splits one 512 KB
+# array by IOMUXC_GPR17; the linker's split always fits inside this).
+# Register bases: MIMXRT1062 SVD / Teensy imxrt.h. IRQ numbers: RM Table 4-2.
+#
+# GPIO pulls: each port names IOMUXC (`pad_control`), so Teensyduino's pinMode
+# INPUT_PULLUP / INPUT_PULLDOWN (SW_PAD_CTL PKE|PUE|PUS) reach PSR and world nets.
+#
+# Modelled: CCM, CCM_ANALOG/PMU/TEMPMON (`imxrt_anadig`), DCDC, ADC1/2,
+# GPT1/2, PIT, LPUART1-8, LPI2C1, FlexSPI (NOR at 0x6000_0000), FlexSPI2 (no
+# PSRAM fitted), USB1 + USBPHY1 (device mode, scripted host that opens the
+# CDC port; GP timers), GPIO1-9, SysTick on the 100 kHz reference and the
+# Cortex-M7 L1 cache maintenance window.
+#
+# Declared stubs (reads 0, writes dropped): IOMUXC_GPR, IOMUXC_SNVS(_GPR),
+# FlexRAM, SNVS, OCOTP, SRC, GPC, QuadTimer1-4, eFlexPWM1-4 and the
+# CoreDebug block (DHCSR..DEMCR). Every other block is NOT mapped: firmware
+# that touches it faults.
+
+name: "mimxrt1062-teensy41"
+arch: "arm"
+core: "cortex-m7"
+cpu_hz: 600_000_000
+flash:
+  base: 0x60000000
+  size: "8192KB"
+ram:
+  base: 0x20000000
+  size: "512KB"
+# FlexSPI NOR boot: FCB at +0, IVT at +0x1000 (IMXRT1060RM §9.7.1).
+reset_vector_offset: 0x1000
+# ITCM lives at 0x0; there is no flash alias there.
+flash_boot_alias: false
+memory_regions:
+  - name: itcm
+    base: 0x00000000
+    size: 512KB
+  - name: ocram2
+    base: 0x20200000
+    size: 512KB
+
+pins:
+  D13: { gpio: "gpio7", bit: 3, functions: [{ type: gpio, peripheral: gpio7 }] }
+
+peripherals:
+  - id: "ccm"
+    type: "imxrt_ccm"
+    base_address: 0x400FC000
+    size: "16KB"
+  - id: "anadig"
+    type: "imxrt_anadig"
+    base_address: 0x400D8000
+    size: "4KB"
+  - id: "usbphy1"
+    type: "imxrt_usbphy"
+    base_address: 0x400D9000
+    size: "4KB"
+  - id: "dcdc"
+    type: "imxrt_dcdc"
+    base_address: 0x40080000
+    size: "16KB"
+  - id: "usb1"
+    type: "imxrt_usb"
+    base_address: 0x402E0000
+    size: "512B"
+    irq: 113
+    config:
+      # What a terminal does when it opens the CDC port (interface 0 in
+      # Teensyduino's USB_SERIAL descriptor): SET_LINE_CODING 115200 8N1,
+      # then SET_CONTROL_LINE_STATE DTR|RTS.
+      host_steps:
+        - control: "21 20 0000 0000 0007"
+          data: "00c2010000 0008"
+        - control: "21 22 0003 0000 0000"
+  - id: "flexspi"
+    type: "imxrt_flexspi"
+    base_address: 0x402A8000
+    size: "16KB"
+    config:
+      jedec_id: 0xEF4017
+      xip_base: 0x60000000
+      xip_size: 0x800000
+  # FlexSPI2 serves the two optional PSRAM pads under the board (EMC_22..29).
+  # The stock Teensy 4.1 ships with none fitted: the controller runs, but no
+  # device answers, so every data line reads high (RDID = FF FF FF) and
+  # Teensyduino's probe sizes external RAM at 0 MB. There is no array behind
+  # 0x7000_0000 (EXTMEM is unmapped, as on a bare board).
+  - id: "flexspi2"
+    type: "imxrt_flexspi"
+    base_address: 0x402A4000
+    size: "16KB"
+    config:
+      jedec_id: 0xFFFFFF
+      xip_base: 0x70000000
+      xip_size: 0x1000
+  - id: "adc1"
+    type: "imxrt_adc"
+    base_address: 0x400C4000
+    size: "16KB"
+    irq: 67
+  - id: "adc2"
+    type: "imxrt_adc"
+    base_address: 0x400C8000
+    size: "16KB"
+    irq: 68
+  - id: "gpt1"
+    type: "imxrt_gpt"
+    base_address: 0x401EC000
+    size: "16KB"
+    irq: 100
+  - id: "gpt2"
+    type: "imxrt_gpt"
+    base_address: 0x401F0000
+    size: "16KB"
+    irq: 101
+  - id: "lpuart1"
+    type: "imxrt_lpuart"
+    base_address: 0x40184000
+    size: "16KB"
+    irq: 20
+  - id: "lpuart2"
+    type: "imxrt_lpuart"
+    base_address: 0x40188000
+    size: "16KB"
+    irq: 21
+  - id: "lpuart3"
+    type: "imxrt_lpuart"
+    base_address: 0x4018C000
+    size: "16KB"
+    irq: 22
+  - id: "lpuart4"
+    type: "imxrt_lpuart"
+    base_address: 0x40190000
+    size: "16KB"
+    irq: 23
+  - id: "lpuart5"
+    type: "imxrt_lpuart"
+    base_address: 0x40194000
+    size: "16KB"
+    irq: 24
+  - id: "lpuart6"
+    type: "imxrt_lpuart"
+    base_address: 0x40198000
+    size: "16KB"
+    irq: 25
+  - id: "lpuart7"
+    type: "imxrt_lpuart"
+    base_address: 0x4019C000
+    size: "16KB"
+    irq: 26
+  - id: "lpuart8"
+    type: "imxrt_lpuart"
+    base_address: 0x401A0000
+    size: "16KB"
+    irq: 27
+  - id: "lpi2c1"
+    type: "imxrt_lpi2c"
+    base_address: 0x403F0000
+    size: "16KB"
+    irq: 28
+  - id: "gpio1"
+    type: "gpio"
+    base_address: 0x401B8000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x2AC }   # pulls: SW_PAD_CTL of GPIO_AD_B0_00..AD_B1_15
+  - id: "gpio2"
+    type: "gpio"
+    base_address: 0x401BC000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x32C }   # pulls: SW_PAD_CTL of GPIO_B0_00..B1_15
+  - id: "gpio3"
+    type: "gpio"
+    base_address: 0x401C0000
+    size: "16KB"
+    # pulls: GPIO3 pads are not contiguous in IOMUXC: IO00-11 GPIO_SD_B1_00..11,
+    # IO12-17 GPIO_SD_B0_00..05, IO18-27 GPIO_EMC_32..41 (Teensyduino imxrt.h offsets)
+    config:
+      profile: "imxrt"
+      pad_control: "iomuxc"
+      pad_control_offsets: [0x3C4, 0x3C8, 0x3CC, 0x3D0, 0x3D4, 0x3D8, 0x3DC, 0x3E0, 0x3E4, 0x3E8, 0x3EC, 0x3F0, 0x3AC, 0x3B0, 0x3B4, 0x3B8, 0x3BC, 0x3C0, 0x284, 0x288, 0x28C, 0x290, 0x294, 0x298, 0x29C, 0x2A0, 0x2A4, 0x2A8, null, null, null, null]
+  - id: "gpio4"
+    type: "gpio"
+    base_address: 0x401C4000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x204 }   # pulls: SW_PAD_CTL of GPIO_EMC_00..31
+  - id: "gpio5"
+    type: "gpio"
+    base_address: 0x400C0000
+    size: "16KB"
+    config: { profile: "imxrt" }
+  - id: "gpio6"
+    type: "gpio"
+    base_address: 0x42000000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x2AC }   # pulls: SW_PAD_CTL of GPIO_AD_B0_00..AD_B1_15 (fast alias of GPIO1)
+  - id: "gpio7"
+    type: "gpio"
+    base_address: 0x42004000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x32C }   # pulls: SW_PAD_CTL of GPIO_B0_00..B1_15 (fast alias of GPIO2)
+  - id: "gpio8"
+    type: "gpio"
+    base_address: 0x42008000
+    size: "16KB"
+    # pulls: GPIO8 (fast alias of GPIO3): its pads are not contiguous in IOMUXC: IO00-11 GPIO_SD_B1_00..11,
+    # IO12-17 GPIO_SD_B0_00..05, IO18-27 GPIO_EMC_32..41 (Teensyduino imxrt.h offsets)
+    config:
+      profile: "imxrt"
+      pad_control: "iomuxc"
+      pad_control_offsets: [0x3C4, 0x3C8, 0x3CC, 0x3D0, 0x3D4, 0x3D8, 0x3DC, 0x3E0, 0x3E4, 0x3E8, 0x3EC, 0x3F0, 0x3AC, 0x3B0, 0x3B4, 0x3B8, 0x3BC, 0x3C0, 0x284, 0x288, 0x28C, 0x290, 0x294, 0x298, 0x29C, 0x2A0, 0x2A4, 0x2A8, null, null, null, null]
+  - id: "gpio9"
+    type: "gpio"
+    base_address: 0x4200C000
+    size: "16KB"
+    config: { profile: "imxrt", pad_control: "iomuxc", pad_control_offset: 0x204 }   # pulls: SW_PAD_CTL of GPIO_EMC_00..31 (fast alias of GPIO4)
+  - id: "iomuxc"
+    type: "imx_iomuxc"
+    base_address: 0x401F8000
+    size: "16KB"
+  - id: "iomuxc_snvs_gpr"
+    type: "stub"
+    base_address: 0x400A4000
+    size: "16KB"
+  - id: "iomuxc_snvs"
+    type: "stub"
+    base_address: 0x400A8000
+    size: "16KB"
+  - id: "iomuxc_gpr"
+    type: "stub"
+    base_address: 0x400AC000
+    size: "16KB"
+  - id: "flexram"
+    type: "stub"
+    base_address: 0x400B0000
+    size: "16KB"
+  - id: "snvs"
+    type: "stub"
+    base_address: 0x400D4000
+    size: "16KB"
+  # PIT (IMXRT1060RM §53): 4 channels, one NVIC line (Teensy imxrt.h
+  # IRQ_PIT 122). Teensyduino clocks it from the 24 MHz oscillator (PERCLK)
+  # and IntervalTimer computes LDVAL from 24 MHz.
+  - id: "pit"
+    type: "imxrt_pit"
+    base_address: 0x40084000
+    size: "16KB"
+    irq: 122
+    config:
+      clock_hz: 24000000
+  - id: "ocotp"
+    type: "stub"
+    base_address: 0x401F4000
+    size: "16KB"
+  - id: "src"
+    type: "stub"
+    base_address: 0x400F8000
+    size: "16KB"
+  - id: "gpc"
+    type: "stub"
+    base_address: 0x400F4000
+    size: "16KB"
+  - id: "tmr1"
+    type: "stub"
+    base_address: 0x401DC000
+    size: "16KB"
+  - id: "tmr2"
+    type: "stub"
+    base_address: 0x401E0000
+    size: "16KB"
+  - id: "tmr3"
+    type: "stub"
+    base_address: 0x401E4000
+    size: "16KB"
+  - id: "tmr4"
+    type: "stub"
+    base_address: 0x401E8000
+    size: "16KB"
+  - id: "pwm1"
+    type: "stub"
+    base_address: 0x403DC000
+    size: "16KB"
+  - id: "pwm2"
+    type: "stub"
+    base_address: 0x403E0000
+    size: "16KB"
+  - id: "pwm3"
+    type: "stub"
+    base_address: 0x403E4000
+    size: "16KB"
+  - id: "pwm4"
+    type: "stub"
+    base_address: 0x403E8000
+    size: "16KB"
+  # CoreDebug: Teensyduino's ResetHandler2 writes DEMCR.TRCENA before enabling
+  # DWT CYCCNT for micros(). `configure_cortex_m` maps the real DEMCR
+  # (0xE000EDFC, inactive debug state) on every Cortex-M machine and replaces
+  # any `scs_debug` window by name, so this descriptor declares none; an SWD
+  # attachment (`attach_swd_dp`) still maps the full block.
+  # Cortex-M7 L1 cache geometry + maintenance window (32 KB I + 32 KB D,
+  # IMXRT1060 datasheet §1). No cache contents: simulated memory is coherent,
+  # so ICIALLU / DCCIMVAC & co. are accepted as no-ops.
+  - id: "l1_cache"
+    type: "cortex_m7_cache"
+    base_address: 0xE000EF50
+    size: 48
+    config:
+      icache_kb: 32
+      dcache_kb: 32
+  # SysTick's CLKSOURCE = 0 reference is the 100 kHz clock (IMXRT1060RM
+  # clock tree; Teensyduino startup.c SYSTICK_EXT_FREQ). Its 1 ms
+  # millis() tick runs on it (RVR = 99).
+  - id: "systick"
+    type: "systick"
+    base_address: 0xE000E010
+    size: 16
+    config:
+      external_ref_hz: 100000
+
+# RT1062 analog pads -> ADC input for the 18 Teensy 4.1 analog header pins
+# (A0..A17). Inputs from the Teensyduino core's `pin_to_channel[]`
+# (cores/teensy4/analog.c, ARDUINO_TEENSY41): entries without the 0x80 flag
+# convert on ADC1 (pads wired to both converters are read on ADC1, as
+# analogRead() does), flagged ones are ADC2-only. Kept at the end of the
+# file because validation/ cites line numbers above.
+analog_pins:
+  GPIO_AD_B1_02: { peripheral: adc1, channel: 7 }   # A0, pin 14
+  GPIO_AD_B1_03: { peripheral: adc1, channel: 8 }   # A1, pin 15
+  GPIO_AD_B1_07: { peripheral: adc1, channel: 12 }  # A2, pin 16
+  GPIO_AD_B1_06: { peripheral: adc1, channel: 11 }  # A3, pin 17
+  GPIO_AD_B1_01: { peripheral: adc1, channel: 6 }   # A4, pin 18
+  GPIO_AD_B1_00: { peripheral: adc1, channel: 5 }   # A5, pin 19
+  GPIO_AD_B1_10: { peripheral: adc1, channel: 15 }  # A6, pin 20
+  GPIO_AD_B1_11: { peripheral: adc1, channel: 0 }   # A7, pin 21
+  GPIO_AD_B1_08: { peripheral: adc1, channel: 13 }  # A8, pin 22
+  GPIO_AD_B1_09: { peripheral: adc1, channel: 14 }  # A9, pin 23
+  GPIO_AD_B0_12: { peripheral: adc1, channel: 1 }   # A10, pin 24
+  GPIO_AD_B0_13: { peripheral: adc1, channel: 2 }   # A11, pin 25
+  GPIO_AD_B1_14: { peripheral: adc2, channel: 3 }   # A12, pin 26
+  GPIO_AD_B1_15: { peripheral: adc2, channel: 4 }   # A13, pin 27
+  GPIO_AD_B1_12: { peripheral: adc2, channel: 1 }   # A14, pin 38
+  GPIO_AD_B1_13: { peripheral: adc2, channel: 2 }   # A15, pin 39
+  GPIO_AD_B1_04: { peripheral: adc1, channel: 9 }   # A16, pin 40
+  GPIO_AD_B1_05: { peripheral: adc1, channel: 10 }  # A17, pin 41

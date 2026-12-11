@@ -1,0 +1,109 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+#
+# Teensy 4.1 silicon is MIMXRT1062; this model is the RT1064-class cousin
+# (GPIO/LPUART/CCM class). Do not claim 4MB SiP flash or FlexSPI. SIM-DERIVED.
+# SRAM/DTCM linked only — no FlexSPI XIP @ 0x60000000 for smoke.
+# Pin labels follow PJRC Teensy 4.1 (GPIO2_IO03 = pin 13 LED; LPUART6 = Serial1).
+
+name: "imxrt1064"
+arch: "arm"
+core: "cortex-m7"
+cpu_hz: 600_000_000
+# Image linked into DTCM (XIP skipped). Split so cortex-m-rt FLASH/RAM do not overlap.
+flash:
+  base: 0x20000000
+  size: "64KB"
+ram:
+  base: 0x20010000
+  size: "64KB"
+memory_regions:
+  # Optional OCRAM window (IMXRT1060RM / MIMXRT1062.h).
+  - name: "ocram"
+    base: 0x20200000
+    size: "512KB"
+pins:
+  # D13 / LED — GPIO_B0_03 → GPIO2_IO03 (PJRC Teensy 4.1).
+  D13: { gpio: gpio2, bit: 3, functions: [{ type: gpio, peripheral: gpio2 }] }
+peripherals:
+  # CCM @ 0x400FC000 — CCGR ungating + COSC_READY (IMXRT1060RM / MIMXRT1062.h).
+  - id: "ccm"
+    type: "imx_ccm"
+    base_address: 0x400FC000
+    size: "4KB"
+  # IOMUXC sticky stub @ 0x401F8000 (no mux side effects).
+  - id: "iomuxc"
+    type: "imx_iomuxc"
+    base_address: 0x401F8000
+    size: "16KB"
+  # GPIO2 @ 0x401BC000 — DR/GDIR + DR_TOGGLE@0x8C (IMXRT1060RM §12).
+  # Pulls: IOMUXC SW_PAD_CTL_PAD_GPIO_B0_00..B1_15 (0x32C + 4*n) carry
+  # GPIO2_IO00..31's PKE/PUE/PUS (`pad_control`).
+  - id: "gpio2"
+    type: "gpio"
+    base_address: 0x401BC000
+    size: "256B"
+    config:
+      profile: "imxrt"
+      pad_control: "iomuxc"
+      pad_control_offset: 0x32C
+  # LPUART6 @ 0x40198000 — Teensy Serial1 (MIMXRT1062.h LPUART6_BASE).
+  # DATA @ +0x0C (Kinetis / nxp_lpuart layout). IRQ 25 = LPUART6_IRQn
+  # (MIMXRT1064.h, Renode imxrt1064.repl); 21 is LPUART2's line.
+  - id: "lpuart6"
+    type: "nxp_lpuart"
+    base_address: 0x40198000
+    size: "4KB"
+    irq: 25
+  - id: "systick"
+    type: "systick"
+    base_address: 0xE000E010
+  # FlexSPI stub only — no XIP model / no 4MB SiP flash claim.
+  - id: "flexspi"
+    type: "stub"
+    base_address: 0x402A8000
+    size: "4KB"
+  # ADC1/ADC2 @ 0x400C4000 / 0x400C8000 — 12-bit SAR converters (IMXRT1060RM
+  # §66; IRQ 67 = ADC1_IRQn, 68 = ADC2_IRQn, MIMXRT1062.h). Software-triggered
+  # conversions and the GC.CAL sequence; no hardware trigger, compare or DMA.
+  # The model does not gate on CCM CCGR1 or on the IOMUXC pad mux.
+  - id: "adc1"
+    type: "imxrt_adc"
+    base_address: 0x400C4000
+    size: "16KB"
+    irq: 67
+  - id: "adc2"
+    type: "imxrt_adc"
+    base_address: 0x400C8000
+    size: "16KB"
+    irq: 68
+
+# RT1062 analog pads -> ADC input for the 18 Teensy 4.1 analog header pins
+# (A0..A17). Inputs from the Teensyduino core's `pin_to_channel[]`
+# (cores/teensy4/analog.c, ARDUINO_TEENSY41): entries without the 0x80 flag
+# convert on ADC1 (pads wired to both converters are read on ADC1, as
+# analogRead() does), flagged ones are ADC2-only. Same map as
+# `mimxrt1062-teensy41.yaml`. Kept at the end of the file because validation/
+# cites line numbers above.
+analog_pins:
+  GPIO_AD_B1_02: { peripheral: adc1, channel: 7 }   # A0, pin 14
+  GPIO_AD_B1_03: { peripheral: adc1, channel: 8 }   # A1, pin 15
+  GPIO_AD_B1_07: { peripheral: adc1, channel: 12 }  # A2, pin 16
+  GPIO_AD_B1_06: { peripheral: adc1, channel: 11 }  # A3, pin 17
+  GPIO_AD_B1_01: { peripheral: adc1, channel: 6 }   # A4, pin 18
+  GPIO_AD_B1_00: { peripheral: adc1, channel: 5 }   # A5, pin 19
+  GPIO_AD_B1_10: { peripheral: adc1, channel: 15 }  # A6, pin 20
+  GPIO_AD_B1_11: { peripheral: adc1, channel: 0 }   # A7, pin 21
+  GPIO_AD_B1_08: { peripheral: adc1, channel: 13 }  # A8, pin 22
+  GPIO_AD_B1_09: { peripheral: adc1, channel: 14 }  # A9, pin 23
+  GPIO_AD_B0_12: { peripheral: adc1, channel: 1 }   # A10, pin 24
+  GPIO_AD_B0_13: { peripheral: adc1, channel: 2 }   # A11, pin 25
+  GPIO_AD_B1_14: { peripheral: adc2, channel: 3 }   # A12, pin 26
+  GPIO_AD_B1_15: { peripheral: adc2, channel: 4 }   # A13, pin 27
+  GPIO_AD_B1_12: { peripheral: adc2, channel: 1 }   # A14, pin 38
+  GPIO_AD_B1_13: { peripheral: adc2, channel: 2 }   # A15, pin 39
+  GPIO_AD_B1_04: { peripheral: adc1, channel: 9 }   # A16, pin 40
+  GPIO_AD_B1_05: { peripheral: adc1, channel: 10 }  # A17, pin 41

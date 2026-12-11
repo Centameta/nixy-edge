@@ -1,0 +1,5 @@
+name: "f103-fidelity-bench-nogate"
+# Same board, with the clock-gating-stripped chip.
+chip: "./stm32f103-nogate.yaml"
+external_devices: []
+board_io: []

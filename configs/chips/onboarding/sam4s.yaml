@@ -1,0 +1,127 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+# SAM4S family row for Renode's generic sam4s.repl, at the smallest
+# 100-pin part's geometry (ATSAM4S2C: 128 KiB flash, 64 KiB SRAM). Larger
+# family members are their own rows (sam4s16c, sam4s8b).
+#
+# Declared: the blocks this engine models out of Renode's
+# platforms/cpus/sam4s.repl — PMC, UART0/1 and USART0/1 (`sam_usart`),
+# UART0/UART1 IRQs 8/9,
+# PIOA-C (input change interrupt on NVIC 11-13), both SAM_TC blocks
+# (`sam4s_tc`), and the system controller's
+# WDT, RSTC and EEFC (`sam4s_wdt`/`sam4s_rstc`/`sam4s_eefc`, see
+# crates/core/src/peripherals/sam/sysc4s.rs for what each refuses).
+# Renode's DACC, CRCCU, SPI and TWI0/1 have no model here and are not
+# declared. USART0 uses NVIC IRQ 14. cpu_hz is the 4 MHz fast-RC clock the
+# part resets on.
+# Sources: Atmel-11100 SAM4S datasheet (memory map, peripheral identifiers,
+# configuration summary); Renode platforms/cpus/sam4s.repl.
+name: sam4s
+arch: arm
+core: cortex-m4
+cpu_hz: 4000000
+flash:
+  base: 0x00400000
+  size: 128KB
+ram:
+  base: 0x20000000
+  size: 64KB
+peripherals:
+# SysTick: architectural on every ARMv7-M/ARMv7E-M core (DDI 0403E, B3.3),
+# and Renode's NVIC models it internally. Declared so the core's system
+# reset (SYST_CSR := 0) and firmware SysTick code land on a real model.
+- id: systick
+  type: systick
+  base_address: 0xE000E010
+  size: 16B
+- id: tc0_1_2
+  type: sam4s_tc
+  base_address: 0x40010000
+  size: 256
+  irq: 23
+- id: tc3_4_5
+  type: sam4s_tc
+  base_address: 0x40014000
+  size: 256
+  irq: 26
+- id: usart0
+  type: sam_usart
+  base_address: 0x40024000
+  irq: 14
+- id: usart1
+  type: sam_usart
+  base_address: 0x40028000
+  irq: 15
+- id: pmc
+  type: sam4s_pmc
+  base_address: 0x400E0400
+  size: 512
+- id: uart0
+  type: sam_usart
+  base_address: 0x400E0600
+  size: 512B
+  irq: 8
+- id: uart1
+  type: sam_usart
+  base_address: 0x400E0800
+  size: 512B
+  irq: 9
+- id: eefc
+  type: sam4s_eefc
+  base_address: 0x400E0A00
+  size: 512
+  config:
+    flash_bytes: 131072
+- id: pioA
+  type: sam4s_pio
+  base_address: 0x400E0E00
+  size: 512B
+  irq: 11
+- id: pioB
+  type: sam4s_pio
+  base_address: 0x400E1000
+  size: 512B
+  irq: 12
+- id: pioC
+  type: sam4s_pio
+  base_address: 0x400E1200
+  size: 512B
+  irq: 13
+- id: rstc
+  type: sam4s_rstc
+  base_address: 0x400E1400
+  size: 16
+- id: wdt
+  type: sam4s_wdt
+  base_address: 0x400E1450
+  size: 16
+  irq: 4
+# 12-bit ADC (peripheral id 29): software-triggered single-ended conversions
+# against ADVREF (`sam4s_adc`, crates/core/src/peripherals/sam/adc4s.rs).
+- id: adc
+  type: sam4s_adc
+  base_address: 0x40038000
+  size: 1024
+  irq: 29
+# ADC pads of the 100-pin package (CMSIS pio/sam4s16c.h PIO_PxnnX1_ADn).
+# AD15 is the temperature sensor and has no pad.
+analog_pins:
+  PA17: { peripheral: adc, channel: 0 }
+  PA18: { peripheral: adc, channel: 1 }
+  PA19: { peripheral: adc, channel: 2 }
+  PA20: { peripheral: adc, channel: 3 }
+  PB0: { peripheral: adc, channel: 4 }
+  PB1: { peripheral: adc, channel: 5 }
+  PB2: { peripheral: adc, channel: 6 }
+  PB3: { peripheral: adc, channel: 7 }
+  PA21: { peripheral: adc, channel: 8 }
+  PA22: { peripheral: adc, channel: 9 }
+  PC13: { peripheral: adc, channel: 10 }
+  PC15: { peripheral: adc, channel: 11 }
+  PC12: { peripheral: adc, channel: 12 }
+  PC29: { peripheral: adc, channel: 13 }
+  PC30: { peripheral: adc, channel: 14 }

@@ -1,0 +1,19 @@
+name: x86
+# Renode models this as an IA-32 (x86) platform. The engine has no core for it,
+# so the chip is refused rather than run as a Cortex-M.
+arch: unknown
+flash:
+  base: 536870912
+  size: 1048576
+ram:
+  base: 16777216
+  size: 536870912B
+peripherals:
+- id: uart
+  type: ns16550
+  bus: sysbus
+  base_address: 3758097400
+- id: hpet
+  type: hpet
+  bus: sysbus
+  base_address: 4275044352

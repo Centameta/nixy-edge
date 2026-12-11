@@ -1,0 +1,33 @@
+# What scripts/ci/part_coverage.py cannot derive about configs/devices/.
+#
+# A part is exercised when an example lab attaches it or an integration test
+# under crates/*/tests/ names its `type:` — that is derived, and a derived part
+# must NOT be listed here (the gate rejects it). This file holds the rest:
+#
+#   kind: tested       a test exercises it through a path the derivation does
+#                      not read; `tests:` names the files, and each must exist
+#                      and mention the part.
+#   kind: device-only  nothing exercises it today; `reason:` says why.
+#
+# Both counts are ratchets and must EQUAL today's numbers: `max_device_only`
+# only falls, `min_lab_exercised` (parts an example lab attaches — the
+# Playground claim) only rises.
+max_device_only: 1
+min_lab_exercised: 52
+
+parts:
+  segment_display_mux:
+    kind: device-only
+    reason: >-
+      Not exercised outside the model: the multiplexing, persistence and font
+      behaviour is unit-tested in declarative_segment_display.rs, but no lab
+      and no integration test attaches the descriptor through a manifest.
+  mcp9700:
+    kind: tested
+    reason: >-
+      Attached as a flex analog-source model (`device_type: mcp9700`, not a
+      `type:` manifest row), so the derivation does not see it. The flex test
+      runner loads the pinned HeyPCB ESP32-S3 fixture and asserts the
+      500 mV + 10 mV/degC output trace.
+    tests:
+      - crates/cli/tests/flex_test_runner.rs

@@ -1,0 +1,203 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: "stm32f401cdu6"
+arch: "arm"
+registers_count: 150
+flash:
+  base: 0x08000000
+  size: "384KB"
+ram:
+  base: 0x20000000
+  size: "96KB"
+peripherals:
+  - id: "tim2"
+    type: "timer"
+    base_address: 0x40000000
+    size: "1KB"
+    irq: 28
+  - id: "tim3"
+    type: "timer"
+    base_address: 0x40000400
+    size: "1KB"
+    irq: 29
+  - id: "tim4"
+    type: "timer"
+    base_address: 0x40000800
+    size: "1KB"
+    irq: 30
+  - id: "tim5"
+    type: "timer"
+    base_address: 0x40000C00
+    size: "1KB"
+    irq: 50
+  - id: "spi2"
+    type: "spi"
+    base_address: 0x40003800
+    size: "1KB"
+    irq: 36
+  - id: "spi3"
+    type: "spi"
+    base_address: 0x40003C00
+    size: "1KB"
+    irq: 51
+  - id: "usart2"
+    type: "uart"
+    base_address: 0x40004400
+    size: "1KB"
+    irq: 38
+  - id: "i2c1"
+    type: "stm32f1_i2c"
+    base_address: 0x40005400
+    size: "1KB"
+    irq: 31
+    config:
+      # F1I2c's separate error output is routed through this explicit vector.
+      irq_error: 32
+  - id: "i2c2"
+    type: "stm32f1_i2c"
+    base_address: 0x40005800
+    size: "1KB"
+    irq: 33
+    config:
+      irq_error: 34
+  - id: "i2c3"
+    type: "stm32f1_i2c"
+    base_address: 0x40005C00
+    size: "1KB"
+    irq: 72
+  - id: "tim1"
+    type: "timer"
+    base_address: 0x40010000
+    size: "1KB"
+    # TIM1_UP_TIM10 = 25; CC1..4 on TIM1_CC = 27 (RM0368/RM0383 vector
+    # table; Renode stm32f4.repl). BRK (24) and TRG/COM (26) route BIF and TIF/COMIF.
+    irq: 25
+    config:
+      capture_compare_irq: 27
+      trigger_com_irq: 26
+      break_irq: 24
+      advanced: true
+  - id: "usart1"
+    type: "uart"
+    base_address: 0x40011000
+    size: "1KB"
+    irq: 37
+  - id: "usart6"
+    type: "uart"
+    base_address: 0x40011400
+    size: "1KB"
+    irq: 71
+  - id: "adc1"
+    type: "adc"
+    base_address: 0x40012000
+    size: "1KB"
+    irq: 18
+    config:
+      profile: "stm32f4"
+  - id: "spi1"
+    type: "spi"
+    base_address: 0x40013000
+    size: "1KB"
+    irq: 35
+  - id: "spi4"
+    type: "spi"
+    base_address: 0x40013400
+    size: "1KB"
+    irq: 84
+  - id: "exti"
+    type: "exti"
+    base_address: 0x40013C00
+    size: "1KB"
+  - id: "tim9"
+    type: "timer"
+    base_address: 0x40014000
+    size: "1KB"
+    # TIM1_BRK_TIM9 = 24, shared with TIM1 break.
+    irq: 24
+  - id: "tim10"
+    type: "timer"
+    base_address: 0x40014400
+    size: "1KB"
+    # TIM1_UP_TIM10 = 25, shared with TIM1 update.
+    irq: 25
+  - id: "tim11"
+    type: "timer"
+    base_address: 0x40014800
+    size: "1KB"
+    # TIM1_TRG_COM_TIM11 = 26, shared with TIM1 trigger/commutation.
+    irq: 26
+  - id: "rcc"
+    type: "rcc"
+    base_address: 0x40023800
+    size: "1KB"
+    config:
+      profile: "stm32f4"
+  - id: "gpioa"
+    type: "gpio"
+    base_address: 0x40020000
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "gpiob"
+    type: "gpio"
+    base_address: 0x40020400
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "gpioc"
+    type: "gpio"
+    base_address: 0x40020800
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "gpiod"
+    type: "gpio"
+    base_address: 0x40020C00
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "gpioe"
+    type: "gpio"
+    base_address: 0x40021000
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "gpioh"
+    type: "gpio"
+    base_address: 0x40021C00
+    size: "1KB"
+    config:
+      profile: "stm32v2"
+  - id: "systick"
+    type: "systick"
+    base_address: 0xE000E010
+    size: "16B"
+  - id: "fpu"
+    type: "cortex_m_fpu"
+    base_address: 0xE000EF30
+    size: "28B"
+    # Arm Cortex-M4F TRM DDI 0439B, Table 7-4. The F401 implements the
+    # single-precision FPv4 register set; MVFR2 is not implemented.
+    config:
+      mvfr0: 0x10110021
+      mvfr1: 0x11000011
+      mvfr2: 0x00000000
+
+# Regular ADC inputs by pad, from the STM32F401xD/xE datasheet (DS10086), UFQFPN48 pinout: ADC1_IN0..IN9.
+# UFQFPN48 (CD) bonds out no PC0..PC5, so ADC inputs 10..15 have no pad on this part.
+# Consumed by co-simulation `board.analog.<pad>_volts`; pads not listed are refused.
+analog_pins:
+  PA0: { peripheral: "adc1", channel: 0 }
+  PA1: { peripheral: "adc1", channel: 1 }
+  PA2: { peripheral: "adc1", channel: 2 }
+  PA3: { peripheral: "adc1", channel: 3 }
+  PA4: { peripheral: "adc1", channel: 4 }
+  PA5: { peripheral: "adc1", channel: 5 }
+  PA6: { peripheral: "adc1", channel: 6 }
+  PA7: { peripheral: "adc1", channel: 7 }
+  PB0: { peripheral: "adc1", channel: 8 }
+  PB1: { peripheral: "adc1", channel: 9 }

@@ -1,0 +1,23 @@
+name: msp430f2619
+description: 'Texas Instruments MSP430F2619 Ultra-Low-Power 16-bit Microcontroller.
+  Architecture: MSP430 (16-bit).'
+family: MSP430
+url: https://www.ti.com/product/MSP430F2619
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+verified: false
+system: systems/onboarding/msp430f2619.yaml
+validation:
+  method: capability-scope
+  reason: The MSP430X core runs the onboarding smoke; the modelled scope is in docs/boards/msp430f2619.md.
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    flash_base_present: true
+    ram_base_present: true
+    msp430_cpu_supported: true
+  timestamp_utc: '2026-11-19T21:00:00+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/msp430f2619.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

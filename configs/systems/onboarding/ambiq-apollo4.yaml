@@ -1,0 +1,39 @@
+# Imported Ambiq Apollo4 target, bounded to the supported Apollo4 Plus EVB
+# CPU, memory, UART0, GPIO and power-control profile. Other board devices,
+# the secure bootloader and unmodelled peripherals are not claimed here.
+
+name: ambiq-apollo4
+chip: ../../chips/onboarding/ambiq-apollo4.yaml
+cpu_hz: 96000000
+external_devices: []
+board_io:
+  - id: led0
+    kind: led
+    peripheral: gpio
+    pin: 30
+    signal: output
+    active_high: false
+  - id: led1
+    kind: led
+    peripheral: gpio
+    pin: 90
+    signal: output
+    active_high: false
+  - id: led2
+    kind: led
+    peripheral: gpio
+    pin: 97
+    signal: output
+    active_high: false
+  - id: btn0
+    kind: button
+    peripheral: gpio
+    pin: 18
+    signal: input
+    active_high: false
+  - id: btn1
+    kind: button
+    peripheral: gpio
+    pin: 19
+    signal: input
+    active_high: false

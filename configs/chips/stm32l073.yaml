@@ -1,0 +1,500 @@
+# LabWired - STM32L073RZ chip configuration
+#
+# Source references:
+# - RM0367 (STM32L0x3 reference manual): memory map, RCC layout, peripheral
+#   register offsets.
+# - DS10685 (STM32L073x8/xB/xZ datasheet): memory boundaries (192KB flash,
+#   20KB RAM, 6KB data EEPROM).
+# - UM1724 (STM32 Nucleo-64 user manual): board-level wiring (see the system
+#   manifest, not here).
+# - SILICON PROBE (2026-06-03): values below confirmed by reading a physical
+#   NUCLEO-L073RZ over SWD with an on-board ST-LINK V2 (serial 066CFF55...).
+#   st-info: chipid 0x447, flash 196608 (192KB, 128B pages), sram 20480,
+#   dev-type STM32L0xxx_Cat_5. DBGMCU_IDCODE @0x40015800 = 0x20086447
+#   (DEV_ID 0x447, REV_ID 0x2008). Core: Cortex-M0+ r0p1. Flash-size reg
+#   @0x1FF8007C = 0x00C0 (192). See examples/nucleo-l073rz/VALIDATION.md.
+#
+# Tier: hardware-validated (smoke). Memory map + device identity confirmed
+# against physical silicon; the boot + USART2 byte stream matches between
+# simulator and the real board. Peripherals beyond the GPIO/USART smoke path
+# (RCC clock tree, I2C/SPI/ADC) are still family-model approximations not yet
+# diffed against silicon — see VALIDATION.md "Known fidelity limits".
+#
+# Core: Cortex-M0+ (ARMv6-M / Thumb subset). The engine's `arch` field has no
+# M0+ token, so this uses the generic `arm` core. CAVEAT: the simulator does
+# NOT enforce the ARMv6-M instruction subset (it will happily execute Thumb-2
+# instructions a real M0+ would fault on) and it leaves SRAM/peripheral
+# bit-banding enabled even though Cortex-M0+ has no bit-band region. Firmware
+# is therefore built for `thumbv6m-none-eabi` so the *toolchain* enforces the
+# correct ISA up front. See VALIDATION.md "Known fidelity limits".
+
+name: "stm32l073rz"
+arch: "arm"
+core: "cortex-m0+"
+registers_count: 200
+# Simulated core clock, Hz — see ChipDescriptor::cpu_hz. Self-timed devices
+# scale their datasheet microseconds by it; a slower board overrides it.
+# STM32L073RZ maximum core clock, 32 MHz.
+cpu_hz: 32_000_000
+
+flash:
+  base: 0x08000000
+  size: "192KB"
+ram:
+  base: 0x20000000
+  size: "20KB"
+
+# ADC1 inputs of the LQFP64 package (NUCLEO-L073RZ), from the LQFP64 column
+# of ST DS10685 Table 16: PA0-PA7 =
+# IN0-IN7, PB0/PB1 = IN8/IN9, PC0-PC5 = IN10-IN15. Each channel is a `CHSELR`
+# bit of the `stm32l0` converter already instantiated as `adc1`. Consumed by
+# co-simulation `board.analog.<pad>_volts`; pads not listed are refused
+# instead of guessing a channel.
+analog_pins:
+  PA0: { peripheral: "adc1", channel: 0 }
+  PA1: { peripheral: "adc1", channel: 1 }
+  PA2: { peripheral: "adc1", channel: 2 }
+  PA3: { peripheral: "adc1", channel: 3 }
+  PA4: { peripheral: "adc1", channel: 4 }
+  PA5: { peripheral: "adc1", channel: 5 }
+  PA6: { peripheral: "adc1", channel: 6 }
+  PA7: { peripheral: "adc1", channel: 7 }
+  PB0: { peripheral: "adc1", channel: 8 }
+  PB1: { peripheral: "adc1", channel: 9 }
+  PC0: { peripheral: "adc1", channel: 10 }
+  PC1: { peripheral: "adc1", channel: 11 }
+  PC2: { peripheral: "adc1", channel: 12 }
+  PC3: { peripheral: "adc1", channel: 13 }
+  PC4: { peripheral: "adc1", channel: 14 }
+  PC5: { peripheral: "adc1", channel: 15 }
+
+peripherals:
+  # --- Clock / power / system ---------------------------------------------
+  # RCC — STM32L0 RCC (RM0367 §7). Uses the dedicated `stm32l0` layout:
+  # CRRCR (HSI48) at 0x08 pushes CFGR to 0x0C, CR ready bits are L0-specific
+  # (HSI16RDY=bit2, MSI=bit8/9), AHBENR=0x30 / APB2ENR=0x34 / APB1ENR=0x38.
+  # Offsets, CR reset (0x300 = MSION+MSIRDY), and the SW->SWS clock-switch
+  # readback are validated against NUCLEO-L073RZ silicon over SWD.
+  - id: "rcc"
+    type: "rcc"
+    base_address: 0x40021000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/rcc.yaml"
+      profile: "stm32l0"
+
+  - id: "pwr"
+    type: "pwr"
+    base_address: 0x40007000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/pwr.yaml"
+      profile: "stm32l0"
+
+  - id: "flash"
+    type: "flash"
+    base_address: 0x40022000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/flash.yaml"
+
+  - id: "systick"
+    type: "systick"
+    base_address: 0xE000E010
+    config:
+      debug_schema: "../peripherals/stm32l073/stk.yaml"
+
+  # --- GPIO (IOPORT bus @ 0x50000000 — distinct from L4's 0x48000000) -------
+  - id: "gpioa"
+    type: "gpio"
+    base_address: 0x50000000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpioa.yaml"
+      profile: "stm32v2"
+      # Silicon-verified cold reset (NUCLEO-L073RZ SWD, 2026-06-11): PA13/PA14
+      # power up in SWD alternate-function mode, so MODER/OSPEEDR/PUPDR are
+      # non-zero out of reset. Other ports stay clock-gated (read 0) at reset.
+      reset_moder: 0xEBFFFCFF
+      reset_ospeedr: 0x0C000000
+      reset_pupdr: 0x24000000
+
+  - id: "gpiob"
+    type: "gpio"
+    base_address: 0x50000400
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpiob.yaml"
+      profile: "stm32v2"
+
+  - id: "gpioc"
+    type: "gpio"
+    base_address: 0x50000800
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpioc.yaml"
+      profile: "stm32v2"
+
+  - id: "gpiod"
+    type: "gpio"
+    base_address: 0x50000C00
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpiod.yaml"
+      profile: "stm32v2"
+
+  - id: "gpioe"
+    type: "gpio"
+    base_address: 0x50001000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpioe.yaml"
+      profile: "stm32v2"
+
+  - id: "gpioh"
+    type: "gpio"
+    base_address: 0x50001C00
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/gpioh.yaml"
+      profile: "stm32v2"
+
+  # --- USART / LPUART (modern stm32v2 register layout: ISR 0x1C, TDR 0x28) --
+  - id: "uart2"
+    type: "uart"
+    base_address: 0x40004400
+    size: "1KB"
+    irq: 28
+    config:
+      debug_schema: "../peripherals/stm32l073/usart2.yaml"
+      profile: "stm32v2"
+
+  - id: "uart1"
+    type: "uart"
+    base_address: 0x40013800
+    size: "1KB"
+    irq: 27
+    config:
+      debug_schema: "../peripherals/stm32l073/usart1.yaml"
+      profile: "stm32v2"
+
+  - id: "uart4"
+    type: "uart"
+    base_address: 0x40004C00
+    size: "1KB"
+    irq: 14
+    config:
+      debug_schema: "../peripherals/stm32l073/usart4.yaml"
+      profile: "stm32v2"
+
+  - id: "uart5"
+    type: "uart"
+    base_address: 0x40005000
+    size: "1KB"
+    irq: 14
+    config:
+      debug_schema: "../peripherals/stm32l073/usart5.yaml"
+      profile: "stm32v2"
+
+  # LPUART1 — same USART register layout as the modern (stm32v2) USART.
+  - id: "lpuart1"
+    type: "uart"
+    base_address: 0x40004800
+    size: "1KB"
+    irq: 29
+    config:
+      debug_schema: "../peripherals/stm32l073/lpusart1.yaml"
+      profile: "stm32v2"
+
+  # --- SPI (L0 has the CLASSIC SPI: no CR2.DS field, CR2 reset 0x0000) -------
+  # Verified against classic-SPI silicon (STM32F103, same IP family) over SWD:
+  # CR2 reset = 0x0000 (NOT the L4/FIFO 0x0700). Hence the `stm32` profile.
+  - id: "spi1"
+    type: "spi"
+    base_address: 0x40013000
+    size: "1KB"
+    irq: 25
+    config:
+      debug_schema: "../peripherals/stm32l073/spi1.yaml"
+      profile: "stm32"
+      # L0 AF pinout (SPI1 on AF0), not the F4 AF5 one.
+      pad_map: "stm32l0"
+    # SPI1 is clocked from RCC_APB2ENR.SPI1EN (bit 12). Unclocked out of reset
+    # (RM0367 §7.3.13) — SR.TXE never asserts until the clock is enabled.
+    clock: { reg: "apb2enr", bit: 12 }
+
+  - id: "spi2"
+    type: "spi"
+    base_address: 0x40003800
+    size: "1KB"
+    irq: 26
+    config:
+      debug_schema: "../peripherals/stm32l073/spi2.yaml"
+      profile: "stm32"
+      # L0 AF pinout (SPI1 on AF0), not the F4 AF5 one.
+      pad_map: "stm32l0"
+
+  # --- I2C (v2 TIMINGR-based controller, shared with L4/F7/G0) ---------------
+  - id: "i2c1"
+    type: "i2c"
+    base_address: 0x40005400
+    size: "1KB"
+    irq: 23
+    config:
+      debug_schema: "../peripherals/stm32l073/i2c1.yaml"
+      profile: "stm32l4"
+    # I2C1 is clocked from RCC_APB1ENR.I2C1EN (bit 21). Unclocked out of reset
+    # (RM0367 §7.3.12) — registers read 0 / drop writes until the clock is on.
+    clock: { reg: "apb1enr", bit: 21 }
+
+  - id: "i2c2"
+    type: "i2c"
+    base_address: 0x40005800
+    size: "1KB"
+    irq: 24
+    config:
+      debug_schema: "../peripherals/stm32l073/i2c2.yaml"
+      profile: "stm32l4"
+
+  - id: "i2c3"
+    type: "i2c"
+    base_address: 0x40007800
+    size: "1KB"
+    irq: 21
+    config:
+      debug_schema: "../peripherals/stm32l073/i2c3.yaml"
+      profile: "stm32l4"
+
+  # --- ADC (12-bit SAR; L0 CHSELR model, stm32f0_adc.rs) -------------------
+  - id: "adc1"
+    type: "adc"
+    base_address: 0x40012400
+    size: "1KB"
+    irq: 12
+    config:
+      debug_schema: "../peripherals/stm32l073/adc.yaml"
+      profile: "stm32l0"
+    # ADC1 is clocked from RCC_APB2ENR.ADCEN (bit 9). Unclocked out of reset
+    # (RM0367 §7.3.13) — the converter is dead until the clock is enabled.
+    clock: { reg: "apb2enr", bit: 9 }
+
+  - id: "dac"
+    type: "dac"
+    base_address: 0x40007400
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/dac.yaml"
+
+  # --- DMA (single controller, 7 channels on L0) ----------------------------
+  - id: "dma1"
+    type: "dma"
+    base_address: 0x40020000
+    size: "1KB"
+    irq: 9
+    # DMA1 is clocked from RCC_AHBENR.DMA1EN (bit 0). Unclocked out of reset
+    # (RM0367 §7.3.10) — channel registers read 0 / drop writes until enabled.
+    clock: { reg: "ahbenr", bit: 0 }
+    config:
+      debug_schema: "../peripherals/stm32l073/dma1.yaml"
+
+  # --- Timers ---------------------------------------------------------------
+  # TIM2 — 16-bit general-purpose timer. (RM0367: on STM32L0, TIM2/TIM3 are
+  # 16-bit — unlike L4/F4 where TIM2 is 32-bit. Silicon-confirmed 2026-06-17:
+  # ARR top 16 bits read 0.)
+  - id: "tim2"
+    type: "timer"
+    base_address: 0x40000000
+    size: "1KB"
+    irq: 15
+    config:
+      # Channel outputs reach the pads through the L0 AF table
+      # (bus/attach.rs STM32L0_TIMER_PADS, from stm32duino PinMap_TIM).
+      pad_map: "stm32l0"
+      debug_schema: "../peripherals/stm32l073/tim2.yaml"
+      width: 16
+    # TIM2 is clocked from RCC_APB1ENR.TIM2EN (bit 0). Unclocked out of reset
+    # (RM0367 §7.3.12) — ARR reads its 0xFFFF reset only once the clock is on.
+    clock: { reg: "apb1enr", bit: 0 }
+
+  # TIM3 — 16-bit general-purpose timer.
+  - id: "tim3"
+    type: "timer"
+    base_address: 0x40000400
+    size: "1KB"
+    irq: 16
+    config:
+      # Channel outputs reach the pads through the L0 AF table
+      # (bus/attach.rs STM32L0_TIMER_PADS, from stm32duino PinMap_TIM).
+      pad_map: "stm32l0"
+      debug_schema: "../peripherals/stm32l073/tim3.yaml"
+
+  # TIM6 / TIM7 — 16-bit basic timers (HAL time-base candidates).
+  # `basic: true` → counter + UIF only, no capture/compare channels.
+  - id: "tim6"
+    type: "timer"
+    base_address: 0x40001000
+    size: "1KB"
+    irq: 17
+    config:
+      debug_schema: "../peripherals/stm32l073/tim6.yaml"
+      basic: true
+
+  - id: "tim7"
+    type: "timer"
+    base_address: 0x40001400
+    size: "1KB"
+    irq: 18
+    config:
+      debug_schema: "../peripherals/stm32l073/tim7.yaml"
+      basic: true
+
+  # TIM21 / TIM22 — 16-bit general-purpose timers.
+  - id: "tim21"
+    type: "timer"
+    base_address: 0x40010800
+    size: "1KB"
+    irq: 20
+    config:
+      debug_schema: "../peripherals/stm32l073/tim21.yaml"
+
+  - id: "tim22"
+    type: "timer"
+    base_address: 0x40011400
+    size: "1KB"
+    irq: 22
+    config:
+      debug_schema: "../peripherals/stm32l073/tim22.yaml"
+
+  # LPTIM1 — low-power timer.
+  - id: "lptim1"
+    type: "lptim"
+    base_address: 0x40007C00
+    size: "1KB"
+    irq: 13
+    config:
+      debug_schema: "../peripherals/stm32l073/lptim.yaml"
+
+  # --- Watchdogs / RTC ------------------------------------------------------
+  - id: "rtc"
+    type: "rtc"
+    base_address: 0x40002800
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/rtc.yaml"
+
+  - id: "iwdg"
+    type: "iwdg"
+    base_address: 0x40003000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/iwdg.yaml"
+
+  - id: "wwdg"
+    type: "wwdg"
+    base_address: 0x40002C00
+    size: "1KB"
+    irq: 0
+    config:
+      debug_schema: "../peripherals/stm32l073/wwdg.yaml"
+
+  # --- CRC / RNG ------------------------------------------------------------
+  - id: "crc"
+    type: "crc"
+    base_address: 0x40023000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/crc.yaml"
+      idr_width: 8  # STM32L0 CRC_IDR is 8-bit (RM0367 §14)
+
+  - id: "rng"
+    type: "rng"
+    base_address: 0x40025000
+    size: "1KB"
+    # STM32L0 RNG shares AES_RNG_LPUART1_IRQn = 29 (SVD); 20 is TIM21.
+    irq: 29
+    # The RNG needs BOTH clocks, and silicon gives it neither by default:
+    #   - AHBENR.RNGEN (bit 20) — the bus clock (stm32l073.svd RCC.AHBENR@0x30).
+    #   - CRRCR.HSI48RDY (bit 1) — the RC48 KERNEL clock actually running
+    #     (stm32l073.svd RCC.CRRCR@0x08, HSI48ON bit0 -> HSI48RDY bit1).
+    #     RM0367 §7.2.4: the RNG is clocked from HSI48; RDY (not ON) is the bit
+    #     that says the oscillator has started.
+    # Sourced from a silicon capture, not from the model: on NUCLEO-L073RZ the
+    # demo firmware enabled HSI48 at the wrong offset, the real RNG's DRDY never
+    # asserted and DR read 0, while the simulator returned 0xCAFEBABE from
+    # CR.RNGEN alone (examples/nucleo-l073rz/VALIDATION.md). That is a false
+    # pass, which is what these two bits close.
+    clock:
+      - { reg: "ahbenr", bit: 20 }
+      - { reg: "crrcr", bit: 1 }
+    config:
+      debug_schema: "../peripherals/stm32l073/rng.yaml"
+
+  # --- EXTI (single-bank, <32 lines on L0 → F1-style register file) --------
+  # The register file is the F1 one (IMR/EMR/RTSR/FTSR/SWIER/PR at 0x00..0x14,
+  # port mux in SYSCFG_EXTICRx); the vectors are the Cortex-M0+ groups:
+  # EXTI0_1 = IRQ 5, EXTI2_3 = 6, EXTI4_15 = 7 (RM0367 vector table).
+  - id: "exti"
+    type: "exti"
+    base_address: 0x40010400
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/exti.yaml"
+      profile: "stm32l0"
+
+  # SYSCFG + COMP window (RM0367 §10). SYSCFG_EXTICR1..4 pick the GPIO port of
+  # each EXTI line, so external edges reach EXTI only through this block.
+  # Clocked by RCC_APB2ENR.SYSCFGEN.
+  - id: "syscfg"
+    type: "syscfg"
+    base_address: 0x40010000
+    size: "1KB"
+    clock: { reg: "apb2enr", bit: 0 }
+    config:
+      debug_schema: "../peripherals/stm32l073/syscfg_comp.yaml"
+      profile: "stm32l0"
+
+  # --- USB FS device (not modeled — stub so reads/writes don't fault) -------
+  - id: "usb_fs"
+    type: "stub"
+    base_address: 0x40005C00
+    size: "1KB"
+    irq: 31
+    config:
+      debug_schema: "../peripherals/stm32l073/usb_fs.yaml"
+
+  # LCD glass controller (the L073 superset feature vs L072) — stub.
+  - id: "lcd"
+    type: "stub"
+    base_address: 0x40002400
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/lcd.yaml"
+
+  # --- Core debug / interrupt blocks ---------------------------------------
+  - id: "scb"
+    type: "scb"
+    base_address: 0xE000ED00
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/scb.yaml"
+
+  - id: "nvic"
+    type: "nvic"
+    base_address: 0xE000E100
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/nvic.yaml"
+
+  # DBGMCU — on Cortex-M0+ this is an APB peripheral at 0x40015800 (RM0367
+  # §27.4), NOT the 0xE0042000 location used by Cortex-M3/M4 parts (e.g. L4).
+  # DBGMCU_IDCODE = 0x20086447, READ FROM REAL SILICON over SWD (2026-06-03):
+  # DEV_ID=0x447 (STM32L0x3 Cat.5), REV_ID=0x2008. This is the value firmware
+  # reads back as the "hardware oracle" device identity, and it matches the
+  # physical board byte-for-byte.
+  - id: "dbgmcu"
+    type: "dbgmcu"
+    base_address: 0x40015800
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/stm32l073/dbgmcu.yaml"
+      idcode: "0x20086447"

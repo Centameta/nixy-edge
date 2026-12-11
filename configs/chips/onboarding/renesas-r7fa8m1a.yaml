@@ -1,0 +1,89 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+# Narrow execution profile for the imported Renode R7FA8M1A system.
+# The CPU, memory windows and register addresses match Renode's
+# renesas-r7fa8m1a.repl and the model-backed RA8M1 profile in
+# configs/chips/r7fa8m1ah.yaml. This profile claims only the surfaces the
+# smoke exercises: the SYSTEM SCICKCR switch handshake (Renode's
+# SYSC_SCICKCR Python peripheral), the MSTP register file, SCI0 on the
+# SCI_B model (polled TX), PORT6 plus PFS on the RA port model, and ADC0
+# (AN000 on P004, polled).
+# ICU, GPT/GPT_NS, AGT0/1, SCI1-4/9, IIC0/1, ports 0-5 and 7-B, the
+# factory flash, standby SRAM and option-setting memory are not mapped.
+# Helium/MVE and TrustZone are not claimed.
+# Source: https://github.com/renode/renode/blob/master/platforms/cpus/renesas-r7fa8m1a.repl
+name: renesas-r7fa8m1a
+arch: arm
+core: cortex-m85
+cpu_hz: 8000000
+flash:
+  base: 0x02000000
+  size: 2048KB
+ram:
+  base: 0x22000000
+  size: 896KB
+memory_regions:
+  - name: itcm
+    base: 0x00000000
+    size: 64KB
+  - name: dtcm
+    base: 0x20000000
+    size: 64KB
+  - name: data_flash
+    base: 0x27000000
+    size: 12KB
+    erased: true
+# AN000 on P004 (FSP `ra8m1` pin data, the same pad the full r7fa8m1ah
+# descriptor publishes). Only this pad is published; `analog_pins:` is
+# consumed by `board.analog.<pad>_volts`.
+analog_pins:
+  P004: { peripheral: adc0, channel: 0 }
+peripherals:
+  # R_SYSTEM: SCICKDIVCR/SCICKCR with the CKSREQ/CKSRDY switch handshake.
+  - id: ra_sysc
+    type: ra8_sysc
+    base_address: 0x4001E000
+    size: 4KB
+  # R_MSTP: MSTPCRA-E register file from the R7FA8M1AH SVD (reset values,
+  # readback). No module is gated by it.
+  - id: mstp
+    type: declarative
+    base_address: 0x40203000
+    size: 64B
+    config:
+      path: ../../peripherals/r7fa8m1ah/mstp.yaml
+  # PORT6 @ 0x40400000 + 6*0x20: PCNTR1 (PDR/PODR) and PCNTR3 (POSR/PORR).
+  - id: port6
+    type: gpio
+    base_address: 0x404000C0
+    size: 32B
+    config: { profile: ra_port, pad_control: pfs, pad_control_port: 6 }
+  - id: pfs
+    type: ra8_pfs
+    base_address: 0x40400800
+    size: 1536B
+  # SCI0 (SCI_B, Renode RenesasRA8M1_SCI @ 0x40358000, frequency 8 MHz).
+  - id: sci0
+    type: uart
+    base_address: 0x40358000
+    size: 256B
+    config:
+      profile: sci_b
+      clock_hz: 8000000
+      baud: 9600
+  # ADC0 (ra_adc12, R_ADC0_Type; FSP ra8m1 R_ADC0_BASE 0x40332000), as in
+  # configs/chips/r7fa8m1ah.yaml but clocked at this profile's 8 MHz. The ICU
+  # is not mapped here, so the scan-end event (0x1AE) raises no interrupt;
+  # firmware must poll. ADC1 is not mapped.
+  - id: adc0
+    type: ra_adc12
+    base_address: 0x40332000
+    size: 512B
+    config:
+      elc_event: 430
+      clock_hz: 8000000
+      vref_mv: 3300

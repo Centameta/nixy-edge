@@ -1,0 +1,9 @@
+schema_version: "1.0"
+# rambug: BENCH_RAM_OK prints from the fault handler when the store is past 20 KB.
+inputs:
+  system: "./system.yaml"
+  firmware: "./firmware/build/rambug.elf"
+limits:
+  max_steps: 200000
+assertions:
+  - uart_contains: "BENCH_RAM_OK"

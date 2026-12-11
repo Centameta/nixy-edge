@@ -1,0 +1,16 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: stm32h7
+chip: ../../chips/onboarding/stm32h7.yaml
+# External potentiometer is a smoke fixture for ADC1_INP16 on PA0, not a
+# component mounted on a specific H7 board.
+external_devices:
+  - id: pot_adc1_inp16
+    type: potentiometer
+    connection: adc
+    config:
+      channel: 16

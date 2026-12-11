@@ -1,0 +1,307 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+# SPDX-License-Identifier: MIT
+#
+# ESP32 (classic, dual-core Xtensa LX6) chip descriptor.
+#
+# This YAML is documentation of the memory map; the simulator's
+# `crate::system::xtensa::configure_xtensa_esp32` function is the
+# authoritative wiring code.  The YAML is loaded by the CLI to
+# validate that --chip references a known chip.
+#
+# Reference: ESP32 Technical Reference Manual v4.6 §1.3 (Memory Map),
+# Table 1-2.  Probed against a real ESP32-WROOM-32 module reporting
+# chip type esp32 revision v1.0 (24:6f:28:a9:f6:30, 4 MiB flash,
+# WiFi/BT/dual-core, 240 MHz, 40 MHz crystal — Espressif's standard
+# Wi-Fi/BT module).
+#
+# Differences from ESP32-S3 (Xtensa LX7):
+#   - IRAM   at 0x4008_0000 (S3: 0x4037_0000)
+#   - DRAM   at 0x3FFB_0000 (S3: 0x3FC8_8000)
+#   - Flash  at 0x400D_0000 (I-cache, S3: 0x4200_0000)
+#   - Flash  at 0x3F40_0000 (D-cache, S3: 0x3C00_0000)
+#   - ROM    at 0x4000_0000 (448 KiB on classic, S3: 384 KiB)
+#   - UART0  at 0x3FF4_0000 (peripheral block, S3: 0x6000_0000)
+#   - No USB-Serial-JTAG (introduced on S3)
+#   - LX6 cores have no FPU (S3 LX7 has FPU)
+
+name: "esp32"
+arch: "xtensa-lx6"
+# Simulated core clock, Hz — see ChipDescriptor::cpu_hz. Self-timed devices
+# scale their datasheet microseconds by it; a slower board overrides it.
+# Matches the engine's own ESP32 constants: peripherals/esp32/uart.rs and
+# esp32/spi.rs both derive their dividers from CPU_CLOCK_HZ = 240 MHz.
+cpu_hz: 240_000_000
+# GPIO pad supply and input thresholds (ratios of io_voltage_v).
+# Espressif ESP32 Series Datasheet v5.3, section 5.2 Table 5-2: typical VDD 3.3 V;
+# section 5.3 Table 5-3: VIL max 0.25*VDD, VIH min 0.75*VDD.
+# https://documentation.espressif.com/esp32_datasheet_en.html
+io_voltage_v: 3.3
+gpio_input_thresholds:
+  vil: 0.25
+  vih: 0.75
+# SAR ADC1 inputs, as the ESP32 Series Datasheet v5.3 §4.1 and TRM v4.6 §29.4
+# list them: ADC1_CH0..CH3 are GPIO36..GPIO39, CH4/CH5 are GPIO32/GPIO33 and
+# CH6/CH7 are GPIO34/GPIO35. The analog router reads this table, so a deck that
+# names only `board.analog.gpio34_volts` reaches SENS SAR1 without naming a
+# channel. This map is deliberately ADC1-only: the Wi-Fi driver owns ADC2, so
+# firmware cannot use ADC2 while Wi-Fi is enabled (Espressif ADC FAQ). The
+# classic ESP32 model still exposes every SAR channel through the explicit
+# `adc.sens_sar_adc.<channel>_volts` fixture route; only the board pad map is
+# restricted to ADC1.
+analog_pins:
+  GPIO36: { peripheral: "sens_sar_adc", channel: 0 }
+  GPIO37: { peripheral: "sens_sar_adc", channel: 1 }
+  GPIO38: { peripheral: "sens_sar_adc", channel: 2 }
+  GPIO39: { peripheral: "sens_sar_adc", channel: 3 }
+  GPIO32: { peripheral: "sens_sar_adc", channel: 4 }
+  GPIO33: { peripheral: "sens_sar_adc", channel: 5 }
+  GPIO34: { peripheral: "sens_sar_adc", channel: 6 }
+  GPIO35: { peripheral: "sens_sar_adc", channel: 7 }
+
+flash:
+  base: 0x400D0000
+  size: "4MiB"
+ram:
+  base: 0x3FFB0000
+  size: "192KiB"        # SRAM2 (128KiB) + tail of SRAM1 we expose
+peripherals:
+  - id: "iram"
+    type: "ram"
+    base_address: 0x40080000
+    size: "128KiB"      # SRAM0 — instruction-fetch view
+  - id: "dram"
+    type: "ram"
+    base_address: 0x3FFB0000
+    size: "192KiB"      # SRAM2 data view
+  - id: "rom"
+    type: "ram"
+    base_address: 0x40000000
+    size: "448KiB"      # Internal ROM0 (Espressif boot ROM)
+  - id: "flash_icache"
+    type: "ram"
+    base_address: 0x400D0000
+    size: "4MiB"        # Flash XIP, instruction window
+  - id: "flash_dcache"
+    type: "ram"
+    base_address: 0x3F400000
+    size: "4MiB"        # Flash XIP, data window (cache alias)
+  - id: "uart0"
+    type: "uart"
+    base_address: 0x3FF40000
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/uart0.yaml"
+  # Declared for the Tier-1 matrix class derivation (wiring stays programmatic
+  # in configure_xtensa_esp32 — see header note). Bases match the model files.
+  - id: "gpio"
+    # Canonical factory type is esp32_gpio (see peripherals/esp32/factory.rs).
+    # gpio_esp32 remains accepted as an alias in bus::profiles.
+    type: "esp32_gpio"
+    base_address: 0x3FF44000
+    # 4KB, not 1KB: GPIO_FUNC0..39_OUT_SEL_CFG — the output matrix the pad
+    # routing resolves against — lives at 0x530..0x5CC, which a 1KB window ends
+    # 304 bytes short of. The programmatic bank in system/xtensa/esp32.rs has
+    # always mapped 0x1000 and is what real classic-ESP32 labs get, so this was
+    # inert until `from_config` gained a `wire_esp32_i2c_pads()` call; on that
+    # path the matrix writes would have landed nowhere and the bus stayed
+    # invisible with nothing to report it. Next peripheral up is rtc_cntl at
+    # 0x3FF48000, so there is no collision.
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/gpio.yaml"
+  - id: "timg0"
+    type: "timer_group"
+    base_address: 0x3FF5F000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/timg0.yaml"
+  - id: "rtc_cntl"
+    type: "rtc_cntl_stub"
+    base_address: 0x3FF48000
+    size: "1KB"
+    config:
+      debug_schema: "../peripherals/esp32/rtc_cntl.yaml"
+  # DPORT (TRM §5) — the interrupt matrix lives in this block. Registered by
+  # configure_xtensa_esp32 as `dport`; the id must match that name or nothing
+  # keyed on it (debug_schema, peek_peripheral) can ever reach it. The
+  # `intmatrix_stub` type is kept: it is what declares this chip's `irq`
+  # Tier-1 class.
+  - id: "dport"
+    type: "intmatrix_stub"
+    base_address: 0x3FF00000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/dport.yaml"
+  # SPI3 / VSPI (TRM §7). Real Esp32Spi model wired by configure_xtensa_esp32;
+  # base matches ESP32_PERIPHERALS (spi3 = 0x3FF6_5000).
+  - id: "spi3"
+    type: "esp32_spi"
+    base_address: 0x3FF65000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/spi3.yaml"
+  # I2C0 / I2C_EXT0 (TRM §11). Real Esp32I2c command-list engine wired by
+  # configure_xtensa_esp32; base matches ESP32_PERIPHERALS (i2c0 = 0x3FF5_3000).
+  - id: "i2c0"
+    type: "esp32_i2c"
+    base_address: 0x3FF53000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/i2c0.yaml"
+  # SENS SAR-ADC one-shot engine (TRM §29.4). Real Esp32SarAdc model wired by
+  # configure_xtensa_esp32 at the SENS block base 0x3FF4_8800; backs the adc
+  # matrix class. ADC1 (adc1_get_raw) + ADC2 (adc2_get_raw) one-shot reads.
+  # Registered by configure_xtensa_esp32 as `sens_sar_adc`, not `sar_adc` —
+  # and the bus DOES carry a different peripheral called `sar_adc`, a
+  # round-trip stub at 0x3FF4_C000 (which the SVD says is UHCI1). Wiring the
+  # SENS register map under the old id would have painted SENS names onto that
+  # stub. 0x3FF4_8800 = SVD SENS, so the descriptor here is `sens.yaml`.
+  - id: "sens_sar_adc"
+    type: "esp32_sar_adc"
+    base_address: 0x3FF48800
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/sens.yaml"
+  # LEDC — LED PWM controller (TRM §14). Real Ledc model; base matches
+  # ESP32_PERIPHERALS (ledc = 0x3FF5_9000). Backs the pwm matrix class
+  # (the matrix aliases ledc -> pwm).
+  - id: "ledc"
+    type: "esp32_ledc"
+    base_address: 0x3FF59000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/ledc.yaml"
+  # --- The rest of the bank configure_xtensa_esp32 actually registers.
+  # ---
+  # Everything below was already on the bus at runtime but undeclared here, so
+  # nothing could hang a `debug_schema` on it and all of it inspected as
+  # `registers: []`. Each id is the name the Rust wiring registers
+  # (ESP32_PERIPHERALS / the catch-all stub table in
+  # crates/core/src/system/xtensa/esp32.rs); each base was matched against
+  # tests/fixtures/real_world/esp32.svd BY ADDRESS, never by name — ESP32,
+  # ESP32-C3 and ESP32-S3 share Rust models but not register maps, and the
+  # classic part's TIMG0 0x70..0x8C is LACT*, where the C3 has
+  # INT_ENA/INT_ST/INT_CLR_TIMERS.
+  #
+  # These add no behaviour: the peripherals already exist, and the Xtensa
+  # builder ignores this list when wiring the bus (see the header note).
+  - id: "io_mux"
+    type: "esp32_io_mux"
+    base_address: 0x3FF49000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/io_mux.yaml"
+  - id: "uart1"
+    type: "esp32_uart"
+    base_address: 0x3FF50000
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/uart1.yaml"
+  - id: "uart2"
+    type: "esp32_uart"
+    base_address: 0x3FF6E000
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/uart2.yaml"
+  - id: "spi0"
+    type: "esp32_spi"
+    base_address: 0x3FF43000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/spi0.yaml"
+  - id: "spi1"
+    type: "esp32_spi"
+    base_address: 0x3FF42000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/spi1.yaml"
+  - id: "sha"
+    type: "esp32_sha"
+    base_address: 0x3FF03000
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/sha.yaml"
+  - id: "timg1"
+    type: "esp32_timg"
+    base_address: 0x3FF60000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/timg1.yaml"
+  - id: "efuse"
+    type: "esp32_efuse"
+    base_address: 0x3FF5A000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/efuse.yaml"
+  # SVD spells the CAN controller TWAI0; the model registers as `twai`.
+  - id: "twai"
+    type: "esp32_twai"
+    base_address: 0x3FF6B000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/twai0.yaml"
+  - id: "mcpwm0"
+    type: "esp32_mcpwm"
+    base_address: 0x3FF5E000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/mcpwm0.yaml"
+  # 0x3FF5_8000 is SVD SLC. The bus calls it `host_slc`; the peripheral it
+  # calls `slc` is a stub at 0x3FF4_B000, which the SVD says is HINF — so the
+  # descriptor here follows the ADDRESS, not either name.
+  - id: "host_slc"
+    type: "esp32_sdio"
+    base_address: 0x3FF58000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/slc.yaml"
+  # SYSCON and APB_CTRL are one block on classic ESP32 (0x3FF6_6000); the SVD
+  # names it APB_CTRL. The separate `apb_ctrl` peripheral the bus registers at
+  # 0x3FF6_6100 is an overlay with no SVD block of its own and is left unwired.
+  - id: "syscon"
+    type: "esp32_syscon"
+    base_address: 0x3FF66000
+    size: "256B"
+    config:
+      debug_schema: "../peripherals/esp32/apb_ctrl.yaml"
+  # RTC IO MUX + RTC GPIO: the EspRtcIo model (`esp32_rtc_io`). Declared 4 KB
+  # as the bus registers it: the block is 0xCC bytes, the rest of the window
+  # is the round-trip tail the old stub answered with (see ESP32_PERIPHERALS).
+  - id: "rtcio"
+    type: "esp32_rtc_io"
+    base_address: 0x3FF48400
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/rtc_io.yaml"
+  - id: "i2s0"
+    type: "system_stub"
+    base_address: 0x3FF4F000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/i2s0.yaml"
+  - id: "i2s1"
+    type: "system_stub"
+    base_address: 0x3FF6D000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/i2s1.yaml"
+  - id: "uhci0"
+    type: "system_stub"
+    base_address: 0x3FF54000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/uhci0.yaml"
+  - id: "rmt"
+    type: "esp32_rmt"
+    base_address: 0x3FF56000
+    size: "4KB"
+    irq: 47
+    config:
+      debug_schema: "../peripherals/esp32/rmt.yaml"
+  - id: "pcnt"
+    type: "esp32_pcnt"
+    base_address: 0x3FF57000
+    size: "4KB"
+    config:
+      debug_schema: "../peripherals/esp32/pcnt.yaml"

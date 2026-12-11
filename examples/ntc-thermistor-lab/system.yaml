@@ -1,0 +1,9 @@
+name: "ntc-thermistor-lab"
+chip: "../../configs/chips/stm32f103.yaml"
+external_devices:
+  - id: "thermistor"
+    type: "ntc-thermistor"
+    connection: "adc1"
+    config:
+      channel: 0
+board_io: []

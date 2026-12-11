@@ -1,0 +1,24 @@
+name: a20
+description: 'Imported Allwinner A20 profile. The measured subset runs one Cortex-A7 PE from a
+  64 KiB DDR aperture and exercises polled TX on UART0. The boot ROM, full DDR size,
+  internal SRAM, second PE, interrupt controller, timers, MMC, USB, and other UARTs
+  are not modeled.'
+url: https://linux-sunxi.org/A20
+family: Allwinner
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 100
+verified: true
+system: systems/onboarding/a20.yaml
+validation:
+  method: ci-arm-fixture-simulation
+  reason: simulation-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    simulation: true
+  timestamp_utc: '2026-11-06T19:16:10+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/a20.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

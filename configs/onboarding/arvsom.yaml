@@ -1,0 +1,25 @@
+name: arvsom
+description: 'Aries Embedded ARV-SOM System on Module based on Microchip PolarFire
+  SoC. Architecture: RISC-V RV64GC.'
+url: https://www.aries-embedded.com/system-on-module/risc-v/polarfire-soc-fpga
+family: Microchip PolarFire
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 100
+verified: false
+system: systems/onboarding/arvsom.yaml
+validation:
+  method: ci-structural
+  reason: structural-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    flash_base_present: true
+    ram_base_present: true
+  timestamp_utc: '2026-10-18T14:39:50.531404+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/arvsom.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py
+  parse_fallbacks:
+  - flash=ddr

@@ -1,0 +1,9 @@
+schema_version: "1.0"
+# gpiobug: BENCH_GPIO_OK prints only when a gated GPIOA drops the ODR write.
+inputs:
+  system: "./system.yaml"
+  firmware: "./firmware/build/gpiobug.elf"
+limits:
+  max_steps: 200000
+assertions:
+  - uart_contains: "BENCH_GPIO_OK"

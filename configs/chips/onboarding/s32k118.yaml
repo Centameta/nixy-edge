@@ -1,0 +1,62 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: s32k118
+arch: arm
+core: cortex-m0+
+cpu_hz: 48000000
+flash:
+  base: 0x00000000
+  size: 256KB
+ram:
+  base: 0x20000000
+  size: 0x5800
+# The generated import mapped the flash to 0x08000000 and exposed zero-answer
+# stubs. This profile follows Renode's s32k118.repl
+# (https://github.com/renode/renode/blob/master/platforms/cpus/s32k118.repl):
+#   - LPUART0 @ 0x4006A000: Renode `NXP_LPUART`. The S32K1 LPUART carries
+#     VERID/PARAM/GLOBAL/PINCFG ahead of BAUD/STAT/CTRL/DATA (0x10..0x1C),
+#     VERID 0x04010003 and 4-entry FIFOs (PARAM 0x0202), which is the i.MX RT
+#     LPUART model's map. The clock is the 48 MHz FIRC. Polled TX only: no irq
+#     is declared, and DMA, RX timing and LIN are not claimed.
+#   - PTA..PTE GPIO data blocks @ 0x400FF000 + n*0x40 (Renode `NXPGPIOPort`
+#     "gpio" region): PDOR/PSOR/PCOR/PTOR/PDIR/PDDR. PIDR (0x18) is not
+#     modelled. The PORT pin-mux/interrupt blocks at 0x40049000.. are not
+#     mapped, so pin-change interrupts and PCR pull-ups are not claimed.
+#   - ADC0 @ 0x4003B000, ADC0_IRQn 28 (NXP S32K118.h, S32K1 SDK RTM 4.0.2):
+#     `kinetis_adc16` with the S32K1 register map. Software trigger on SC1A
+#     only; VREFH is taken as 3.3 V (the EVB supply option is not modelled).
+# Not mapped: PCC clock gating (Renode tags PCC_LPUART0 as a constant; no gate
+# is enforced here), SCG, LPSPI0/1, LPIT, LPTMR, FlexCAN, FTM, flexnvm,
+# flexram and the lower SRAM.
+peripherals:
+  - { id: lpuart0, type: imxrt_lpuart, base_address: 0x4006A000, size: 4KB, config: { clock_hz: 48000000 } }
+  - { id: pta, type: gpio, base_address: 0x400FF000, size: 64B, config: { profile: kinetis } }
+  - { id: ptb, type: gpio, base_address: 0x400FF040, size: 64B, config: { profile: kinetis } }
+  - { id: ptc, type: gpio, base_address: 0x400FF080, size: 64B, config: { profile: kinetis } }
+  - { id: ptd, type: gpio, base_address: 0x400FF0C0, size: 64B, config: { profile: kinetis } }
+  - { id: pte, type: gpio, base_address: 0x400FF100, size: 64B, config: { profile: kinetis } }
+  - { id: adc0, type: kinetis_adc16, base_address: 0x4003B000, size: 4KB, irq: 28, config: { layout: s32k1, cpu_hz: 48000000 } }
+# ADC0 pads of the LQFP64 package (Zephyr hal_nxp S32K118_LQFP64-pinctrl.h:
+# the S32K146_LQFP64 ADC0_SEn signals minus its #undef list). The LQFP48
+# drops SE2 (PTA6), SE8 (PTC0) and SE15 (PTC17).
+analog_pins:
+  PTA0: { peripheral: adc0, channel: 0 }
+  PTA1: { peripheral: adc0, channel: 1 }
+  PTA6: { peripheral: adc0, channel: 2 }
+  PTA7: { peripheral: adc0, channel: 3 }
+  PTB0: { peripheral: adc0, channel: 4 }
+  PTB1: { peripheral: adc0, channel: 5 }
+  PTB2: { peripheral: adc0, channel: 6 }
+  PTB3: { peripheral: adc0, channel: 7 }
+  PTC0: { peripheral: adc0, channel: 8 }
+  PTC1: { peripheral: adc0, channel: 9 }
+  PTC2: { peripheral: adc0, channel: 10 }
+  PTC3: { peripheral: adc0, channel: 11 }
+  PTC14: { peripheral: adc0, channel: 12 }
+  PTC15: { peripheral: adc0, channel: 13 }
+  PTC16: { peripheral: adc0, channel: 14 }
+  PTC17: { peripheral: adc0, channel: 15 }

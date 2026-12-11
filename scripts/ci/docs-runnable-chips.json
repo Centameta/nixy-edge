@@ -1,0 +1,744 @@
+{
+  "_comment": [
+    "Every chip this repo documents, and how a person with nothing but the",
+    "installed CLI can run it. Read scripts/ci/docs-runnable-chips.sh for the",
+    "rules; the short version is that each chip must be in exactly one bucket,",
+    "and 'blocked' entries are re-run too so that a fix cannot sit unnoticed.",
+    "",
+    "Firmware comes from the firmware-demos release: prebuilt ELFs, pinned by",
+    "tag AND sha256, so nothing here needs a cross toolchain and a re-uploaded",
+    "asset cannot silently change what the gate proves.",
+    "",
+    "`expect` is a line the firmware itself prints. It is deliberately not an",
+    "exit code: `labwired run` treats a simulation error as a non-fatal end of",
+    "run and still exits 0, so exit status alone proves nothing here."
+  ],
+  "firmware_release": "firmware-demos-v3",
+  "chips": {
+    "at32f421g8u7": {
+      "how": "needs-build",
+      "why": "Exact AT32F421G8U7 descriptor added after the current released CLI. Its committed Artery SDK smoke (examples/at32f421g8u7/io-smoke.yaml) is validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "ch32l103c8t6": {
+      "how": "needs-build",
+      "why": "New CH32L103 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
+    },
+    "ch32v003f4p6": {
+      "how": "committed",
+      "firmware": "tests/fixtures/ch32v003f4p6-uart-hello.elf",
+      "expect": "Hello from CH32V003",
+      "note": "The CH32V003/RV32E support from #1698 is included in v0.26.0. The candidate runs this committed RV32EC UART fixture without a cross toolchain. This entry proves polled USART1 output, not full CH32V003 peripheral coverage."
+    },
+    "ch32v003f4u6": {
+      "how": "needs-build",
+      "why": "Package variant of ch32v003f4p6 (same die); requires the same unreleased CH32V003/RV32E core support, which the installed LabWired CLI v0.25.0 cannot run yet."
+    },
+    "ch32v003a4m6": {
+      "how": "needs-build",
+      "why": "Package variant of ch32v003f4p6 (same die); requires the same unreleased CH32V003/RV32E core support, which the installed LabWired CLI v0.25.0 cannot run yet."
+    },
+    "ch32v003j4m6": {
+      "how": "needs-build",
+      "why": "Package variant of ch32v003f4p6 (same die); requires the same unreleased CH32V003/RV32E core support, which the installed LabWired CLI v0.25.0 cannot run yet."
+    },
+    "ch32v005f6p6": {
+      "how": "needs-build",
+      "why": "New CH32V005 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
+    },
+    "ch32x035c8t6": {
+      "how": "needs-build",
+      "why": "New CH32X035 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
+    },
+    "ch32v006k8u6": {
+      "how": "needs-build",
+      "why": "New CH32V006 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
+    },
+    "ch32v203c8t6": {
+      "how": "needs-build",
+      "why": "New CH32V203 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
+    },
+    "ch32v307vct6": {
+      "how": "needs-build",
+      "why": "New CH32V307 descriptor and RV32F core support on this branch; the installed LabWired CLI does not ship them yet. Committed ELFs under examples/ch32v307vct6/ch32fun run with a source build."
+    },
+    "dspic33fj32mc204": {
+      "how": "committed",
+      "firmware": "examples/dspic33fj32mc204/firmware/dspic33fj32mc204-uart-smoke.elf",
+      "expect": "UART: H"
+    },
+    "rv1103": {
+      "how": "needs-build",
+      "why": "Optional source-built qemu-arm-system reduced Linux direct boot and joint I2C3/UART4 basket acceptance exist at functional 24MHz; default/released CLI cannot run this board. Vendor BSP/SD/ROM boot, complete RV1103 and physical qualification remain unavailable; this is not an installed CLI command"
+    },
+    "esp32": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "esp32-devkitc-32e-gpio-smoke": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32.elf",
+      "expect": "TIER1 clock PASS",
+      "note": "Narrow DevKitC-32E onboarding profile of the same LX6 SoC as `esp32`. Runs the committed classic-ESP32 TIER1 image (docs-runnable expect matches parent `esp32`). The PlatformIO deep/light-sleep sketches under docs/receipts/2026-11-09-esp32-deep-sleep/sketch are not committed ELFs."
+    },
+    "esp32-devkitc-32e-uart1": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32.elf",
+      "expect": "TIER1 clock PASS",
+      "note": "Narrow DevKitC-32E UART1-TX onboarding profile of the same LX6 SoC as `esp32`. Runs the committed classic-ESP32 TIER1 image (docs-runnable expect matches parent `esp32`). The PlatformIO UART1 sketch under examples/esp32-devkitc-32e-uart1/firmware is not a committed ELF."
+    },
+    "esp32s3": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32s3.elf",
+      "expect": "TIER1"
+    },
+    "esp32c3": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32c3.elf",
+      "expect": "TIER1 gpio PASS"
+    },
+    "esp32c2": {
+      "how": "needs-build",
+      "why": "ESP32-C2/ESP8684 descriptor and UART/GPIO adapters are newer than the installed CLI this gate checks. The source-tree board smoke passes in examples/esp8684-devkitm-1-h4x; switch this row after a release carries C2 support."
+    },
+    "esp32c6": {
+      "how": "committed",
+      "firmware": "tests/fixtures/esp32c6-demo.elf",
+      "expect": "OK",
+      "note": "ESP32-C6-DevKitC-1 L1 smoke. Bare-metal RV32IMAC HP-core image ungates UART0 through the C6's own PCR clock/reset block, routes GPIO16/U0TXD via IO_MUX, and prints OK. The LP core, ROM bootloader/flash-image path, interrupt delivery, radios and every non-UART peripheral window are out of scope at L1."
+    },
+    "esp32h2": {
+      "how": "needs-build",
+      "why": "ESP32-H2 descriptor and UART0 model are newer than the installed CLI this gate checks. The source-tree firmware and simulator smoke pass in examples/esp32h2-devkitm-1-n4s; switch this row after a release carries H2 support."
+    },
+    "esp32c5": {
+      "how": "needs-build",
+      "why": "ESP32-C5 descriptor and UART0 model are newer than the installed CLI this gate checks. The source-tree firmware and simulator smoke pass in examples/esp32c5-devkitc-1-n8r8; switch this row after a release carries C5 support."
+    },
+    "esp32c61": {
+      "how": "needs-build",
+      "why": "ESP32-C61 descriptor, UART0 model and narrow GPIO4 output model are newer than the installed CLI this gate checks. The source-tree firmware and simulator smoke pass in examples/esp32c61-devkitc-1-n8r2; switch this row after a release carries C61 support."
+    },
+    "esp32p4": {
+      "how": "needs-build",
+      "why": "ESP32-P4 descriptor and UART0 model are newer than the installed CLI this gate checks. The source-tree firmware and simulator smoke pass in examples/esp32p4x-c5-function-ev-board; switch this row after a release carries P4 support."
+    },
+    "esp32c6fh4": {
+      "how": "needs-build",
+      "why": "The esp32c6fh4 descriptor (XIAO ESP32-C6 package variant) is newer than the installed CLI this gate checks. Its GPIO15 LED smoke passes from source in examples/xiao-esp32c6-blinky; switch this row after a release carries the esp32c6fh4 descriptor."
+    },
+    "esp32s2": {
+      "how": "needs-build",
+      "why": "ESP32-S2 descriptor and LX7 direct-ELF boot path are newer than the installed CLI this gate checks. The committed fixture smoke passes in examples/esp32s2-devkitc-1-n8r2; switch this row after a release carries S2 support."
+    },
+    "esp32s2-arduino": {
+      "how": "needs-build",
+      "why": "ESP32-S2 stock Arduino-ESP32 profile (genuine mask ROM, external flash through the S2 MMU) is newer than the installed CLI this gate checks. Its nine Arduino matrix sketches pass from source (validation/arduino-matrix/boards/esp32s2.yaml); they are PlatformIO builds, not committed ELFs. Switch this row after a release carries the profile."
+    },
+    "stm32h723zg": {
+      "how": "needs-build",
+      "why": "The STM32H723ZG NUCLEO-H723ZG slice is newer than the installed CLI this gate checks. Its LD1 + USART3 smoke passes from source in examples/nucleo-h723zg; switch this row after a release carries the H723ZG descriptor."
+    },
+    "stm32h753zi": {
+      "how": "needs-build",
+      "why": "The STM32H753ZI NUCLEO-H753ZI descriptor is newer than the installed CLI this gate checks. Its stock stm32duino Arduino matrix sketches pass from source (validation/arduino-matrix/boards/nucleo-h753zi.yaml); they are PlatformIO builds, not committed ELFs. Switch this row after a release carries the descriptor."
+    },
+    "rp2350-feather": {
+      "how": "needs-build",
+      "why": "The rp2350-feather descriptor is newer than the installed CLI this gate checks. The Feather RP2350 D13/GPIO7 + UART0 smoke passes from source in examples/adafruit-feather-rp2350; switch this row after a release carries the Feather variant."
+    },
+    "rp2040-feather": {
+      "how": "needs-build",
+      "why": "The rp2040-feather descriptor is newer than the installed CLI this gate checks. The Feather BME280 smoke passes from source in examples/adafruit-feather-rp2040; switch this row after a release carries the Feather variant."
+    },
+    "nrf52840": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/nrf52840.elf",
+      "expect": "TIER1 gpio PASS"
+    },
+    "nrf54l05": {
+      "how": "committed",
+      "firmware": "tests/fixtures/board-smoke/nrf54l05.elf",
+      "expect": "NRF54L05_OK",
+      "note": "Executable nRF54L05 application-core subset, UART20 EasyDMA and GPIO P2.09; sibling common IP only. Tested with synthetic wiring, not physical board or full radio stack."
+    },
+    "nrf54l10": {
+      "how": "committed",
+      "firmware": "tests/fixtures/board-smoke/nrf54l10.elf",
+      "expect": "NRF54L10_OK",
+      "note": "Executable nRF54L10 application-core subset, UART20 EasyDMA and GPIO P2.09; sibling common IP only. Tested with synthetic wiring, not physical board or full radio stack."
+    },
+    "nrf54l15": {
+      "how": "example",
+      "script": "examples/nrf54l15-dk/io-smoke.yaml",
+      "expect": "nRF54L15 boot OK",
+      "note": "The README quickstart. Firmware is committed, so a clone is enough."
+    },
+    "nrf54lm20a": {
+      "how": "example",
+      "script": "examples/nrf54lm20a-snake/io-smoke.yaml",
+      "expect": "map rram=ffffffff ram=54120000 p3cnf=00000003",
+      "note": "Snake on an RM67162 AMOLED over SPIM22. Firmware is committed (tests/fixtures/nrf54lm20a-snake.elf), so a clone plus the CLI is the whole prerequisite. The expected map is read back from the model: each value reaches memory or GPIO3 outside the nRF54L15 sibling's map."
+    },
+    "mspm0g3507": {
+      "how": "needs-build",
+      "why": "The LP-MSPM0G3507 UART0 smoke is built from crates/firmware-lp-mspm0g3507-smoke; its passing source-tree evidence is under examples/lp-mspm0g3507-launchpad/evidence/. No firmware ELF is committed for a clean install, so this chip is not yet a released-CLI runnable entry."
+    },
+    "rp2040": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/rp2040.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32f103": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f103.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32f103c4": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103c6": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103r4": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103r4h": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103r6": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103r6h": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103rb": {
+      "how": "needs-build",
+      "why": "Exact STM32F103RBT6 descriptor added after the current released CLI. Its NUCLEO-F103RB firmware smoke is validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32f103rb-nucleo-bme280-smoke": {
+      "how": "needs-build",
+      "why": "NUCLEO-F103RB + BME280 onboarding smoke is built from crates/firmware-nucleo-f103rb-bme280-smoke, not a committed ELF. Committed evidence under examples/nucleo-f103rb-bme280/evidence shows onboarding-smoke.yaml passed (NUCLEO_F103RB_BME280_OK ID=0x60 I2C1=PB8/PB9 and >=32 LD2 edges on PA5)."
+    },
+    "stm32f103r8": {
+      "how": "needs-build",
+      "why": "Exact STM32F103R8T6 descriptor added after the current released CLI. Its boot proof (examples/stm32f103r8-smoke) is validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32f103t4": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f103t6": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared medium-density STM32F103 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f103 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f401.elf",
+      "expect": "TIER1 clock PASS",
+      "note": "Restored for v0.26.0 after #1222 added the STM32F4 ADC register layout. The v0.26.0 candidate runs this committed fixture with the expected transcript and no TIER1 FAIL lines."
+    },
+    "stm32f401cb": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401cc": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401cd": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401ce": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401rb": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401rc": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401rd": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401re": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401vb": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401vc": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401vd": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f401ve": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F401 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f401 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f446re": {
+      "how": "committed",
+      "firmware": "tests/fixtures/board-smoke/stm32f446re.elf",
+      "expect": "STM32F446RE_OK",
+      "note": "Small real-register RCC/GPIOA/USART2 boot and LED test; this simulator evidence is not physical silicon validation. Stock STM32duino requires the newer source model for the PWR over-drive and PLLI2S ready handshake."
+    },
+    "stm32f411re": {
+      "how": "needs-build",
+      "why": "Exact STM32F411RET6 (NUCLEO-F411RE) descriptor added after the current released CLI. Its raw-register smoke (examples/nucleo-f411re) and stock stm32duino Arduino matrix row are validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32f411ceu6": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f411.elf",
+      "expect": "TIER1 clock PASS",
+      "note": "Restored for v0.26.0 after #1222 added the STM32F4 ADC register layout. The v0.26.0 candidate runs this committed fixture with the expected transcript and no TIER1 FAIL lines."
+    },
+    "stm32h533re": {
+      "how": "needs-build",
+      "why": "NUCLEO-H533RE descriptor and USART2/GPIOA model are newer than the installed CLI this gate checks. The committed source-tree smoke boots and prints NUCLEO_H533RE_OK in examples/nucleo-h533re; clean-install release support starts with a release containing this chip model."
+    },
+    "stm32h563": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32h563.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32h735": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32h735.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32l476": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32l476.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "mkw41z4": {
+      "how": "committed",
+      "firmware": "tests/fixtures/kw41z-smoke.elf",
+      "expect": "KW41Z_SMOKE_OK"
+    },
+    "efr32mg26": {
+      "how": "committed",
+      "firmware": "tests/fixtures/mg26-smoke.elf",
+      "expect": "MG26 OK",
+      "note": "Bare-metal uart-smoke image for BRD2709A. Same ELF the example builds."
+    },
+    "nrf52832": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/nrf52832.elf",
+      "expect": "TIER1 gpio PASS"
+    },
+    "nrf51822": {
+      "how": "committed",
+      "firmware": "tests/fixtures/microbit-v1-smoke.elf",
+      "expect": "OK",
+      "note": "BBC micro:bit V1 legacy-UART smoke at the S110 application base (no SoftDevice). Same ELF `cargo build -p firmware-nrf51822-demo --release --target thumbv6m-none-eabi` produces; runs through the chip config, not an example script."
+    },
+    "nrf52833": {
+      "how": "committed",
+      "firmware": "tests/fixtures/microbit-v2-smoke.elf",
+      "expect": "OK",
+      "note": "BBC micro:bit v2 UARTE0 EasyDMA smoke. Same ELF `cargo build -p firmware-nrf52833-demo --release --target thumbv7em-none-eabi` produces; runs through the chip config, not an example script."
+    },
+    "nrf5340": {
+      "how": "committed",
+      "firmware": "tests/fixtures/nrf5340-zephyr-hello.elf",
+      "expect": "Booting Zephyr OS",
+      "note": "Unmodified upstream Zephyr on the application core."
+    },
+    "rp2350": {
+      "how": "asset",
+      "release": "firmware-demos-v4",
+      "firmware": "demo-rp2350-smoke.elf",
+      "sha256": "b2d4fb48ec3585334760d03bf941bf8bc9a448e8d941b9017922643e0035fff5",
+      "expect": "RP2350_SMOKE_OK"
+    },
+    "esp32s3-devkitc-1-n16r8-adc": {
+      "how": "needs-build",
+      "why": "The ESP32-S3-DevKitC-1 N16R8 ADC1_CH3 profile is newer than the installed CLI this gate checks. The GPIO4 potentiometer smoke passes from source in examples/esp32-s3-devkitc-1-n16r8 (built by the onboarding smoke workflow); switch this row after a release carries the descriptor."
+    },
+    "esp32s3-zero": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/esp32s3.elf",
+      "expect": "TIER1",
+      "note": "Board variant of esp32s3; runs the same TIER1 image."
+    },
+    "esp32s3-feather-4m": {
+      "how": "example",
+      "script": "examples/adafruit-feather-esp32s3/rgb-smoke.yaml",
+      "expect": "1/1 checks",
+      "note": "Adafruit ESP32-S3 Feather product 5477 (4 MB flash / 2 MB PSRAM). The committed firmware smoke asserts RMT0 completion; the onboarding verifier separately checks the decoded red WS2812 frame."
+    },
+    "stm32f401cdu6": {
+      "how": "committed",
+      "firmware": "tests/fixtures/stm32f401cdu6-blackpill-demo.elf",
+      "expect": "OK",
+      "note": "Dedicated Black Pill UART smoke, verified with the v0.26.0 candidate. This proves installed-CLI execution and UART output only. The shared stm32f401 TIER1 fixture still reports timer-gated, spi-gated, adc-gated, wdt-unprotected, rtc-dr-reset, dma-ndtr and pwm-gated failures on this descriptor; it is not full peripheral qualification."
+    },
+    "stm32f405": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f405.elf",
+      "expect": "TIER1 i2c PASS",
+      "note": "Restored for v0.26.0 after #1222 added the STM32F4 ADC register layout. The v0.26.0 candidate runs this committed fixture with the expected transcript and no TIER1 FAIL lines."
+    },
+    "stm32f407": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f407.elf",
+      "expect": "TIER1 clock PASS",
+      "note": "Restored for v0.26.0 after #1222 added the STM32F4 ADC register layout. The v0.26.0 candidate runs this committed fixture with the expected transcript and no TIER1 FAIL lines."
+    },
+    "stm32f407ie": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f407ig": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f407ve": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f407vg": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f407ze": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f407zg": {
+      "how": "needs-build",
+      "why": "Exact orderable geometry slice on the shared STM32F407 engine; no per-orderable firmware fixture is committed. Family firmware evidence is recorded under stm32f407 and exact geometry is checked by stm32_variant_geometry."
+    },
+    "stm32f767": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32f767.elf",
+      "expect": "TIER1 i2c PASS",
+      "note": "Restored for v0.26.0 after #1222 added the STM32F4 ADC register layout. The v0.26.0 candidate runs this committed fixture with the expected transcript and no TIER1 FAIL lines."
+    },
+    "stm32g474re": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32g474re.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32g431rb": {
+      "how": "needs-build",
+      "why": "Exact STM32G431RBT6 descriptor added after the current released CLI. Its tier-1 fixture smoke (examples/stm32g431rb) is validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32l031k6": {
+      "how": "needs-build",
+      "why": "Exact STM32L031K6 (NUCLEO-L031K6) descriptor added after the current released CLI. Its raw-register smoke (examples/nucleo-l031k6) is validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32l432kc": {
+      "how": "needs-build",
+      "why": "Exact STM32L432KCU6 (NUCLEO-L432KC) descriptor added after the current released CLI. Its raw-register smoke (examples/nucleo-l432kc) and stock stm32duino Arduino matrix row are validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
+    },
+    "stm32l073": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32l073.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32wb55": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32wb55.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32wba52": {
+      "how": "committed",
+      "firmware": "tests/fixtures/tier1/stm32wba52.elf",
+      "expect": "TIER1 clock PASS"
+    },
+    "stm32u575": {
+      "how": "needs-build",
+      "why": "First U5 part. The io-smoke firmware is built from source (examples/nucleo-u575zi/io-smoke.yaml expects target/thumbv8m.main-none-eabi/release/firmware-stm32u575-demo); no firmware-demos release asset exists yet"
+    },
+    "stm32u5a5zj": {
+      "how": "needs-build",
+      "why": "The U5A5 Nucleo model and source UART smoke are in this repository, but the smoke firmware is built from source (examples/nucleo-u5a5zj/io-smoke.yaml); there is no committed ELF or firmware-demos release asset for an installed CLI"
+    },
+    "stm32u545": {
+      "how": "committed",
+      "firmware": "tests/fixtures/nucleo-u545re-blinky.elf",
+      "expect": "OK"
+    },
+    "atmega1281": {
+      "how": "example",
+      "script": "examples/atmega1281-io/io-smoke.yaml",
+      "expect": "1/1 checks",
+      "note": "The 64-pin target uses its AVR-GCC reset image. The CLI smoke asserts the USART0 banner and the PB5 status LED; the Playground uses this same compiled ELF."
+    },
+    "atmega2561": {
+      "how": "example",
+      "script": "examples/atmega2561-io/io-smoke.yaml",
+      "expect": "1/1 checks",
+      "note": "64-pin ATmega2561 on the shared public AVR core. The committed tiny ELF prints `2561 OK` through USART0 and drives PB5; the script verdict is asserted because `labwired test` does not echo the AVR console."
+    },
+    "atmega32u4": {
+      "how": "needs-build",
+      "why": "The ATmega32U4 profile (Arduino Leonardo) prints over native USB CDC on the CPU's USB device model with a scripted host, which is newer than the installed v0.25.0 CLI this gate checks. The arduino-matrix arduino-leonardo row (L0-L7) passes from source; switch this row after a release carries the atmega32u4 descriptor."
+    },
+    "atmega2560": {
+      "how": "example",
+      "script": "examples/arduino-mega-2560-io/io-smoke.yaml",
+      "expect": "2/2 checks",
+      "note": "AVR runs through a system manifest, not `labwired run`, and `labwired test` does not echo the AVR console, so the expectation is the script verdict line: it asserts the USART0 banner and a report line with A8/A9 read through ADCSRB.MUX5."
+    },
+    "atmega328p": {
+      "how": "example",
+      "script": "examples/arduino-nano-blinky/io-smoke.yaml",
+      "expect": null,
+      "note": "AVR runs through a system manifest, not `labwired run`. The script asserts the sketch's `nano-ok` banner on USART0 and that it then executes its whole step budget without faulting."
+    },
+    "atmega4809": {
+      "how": "needs-build",
+      "why": "The ATmega4809 (Arduino Nano Every) model and its AVRxt core are newer than the installed v0.25.0 CLI this gate checks. The arduino-matrix arduino-nano-every row (L0/L1/L2/L3/L4/L5/L7) passes from source on stock ArduinoCore-megaavr; switch this row after a release carries the atmega4809 descriptor."
+    },
+    "atmega328pb": {
+      "how": "needs-build",
+      "why": "The ATmega328PB USART1 model is being added to core; the released clean-install CLI does not contain it yet. Promote to a runnable smoke after a release includes this model."
+    },
+    "atsamd21g18a": {
+      "how": "committed",
+      "firmware": "tests/fixtures/samd21-smoke.elf",
+      "expect": "samd21 sercom0 up",
+      "note": "Bare-metal SERCOM0 bring-up for the Arduino Zero / Feather M0 class. Same ELF `cargo build -p firmware-samd21-demo --release` produces from crates/firmware-samd21-demo (build from that directory, not the workspace root: its -Tlink.x comes from its own .cargo/config.toml, and a root build links entry 0x0 and boots nowhere while succeeding). Committed so a clone plus the CLI is the whole prerequisite. The expected line is the SECOND the firmware prints, so a model that sets INTFLAG.DRE once and forgets emits only the first and fails here."
+    },
+    "atsamd21e15a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21e16a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21e17a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21e18a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21g15a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21g16a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21g17a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21j15a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21j16a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21j17a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21j18a": {
+      "how": "needs-build",
+      "why": "Geometry-only A-orderable on the atsamd21g18a engine; no per-orderable firmware run is claimed. Family-wide GPIO labels are not package bond-outs."
+    },
+    "atsamd21": {
+      "how": "committed",
+      "firmware": "tests/fixtures/atsamd21-nano33-smoke.elf",
+      "expect": "OK",
+      "note": "Arduino Nano 33 IoT UART/LED smoke. Serial1 is SERCOM5."
+    },
+    "atsamd51": {
+      "how": "committed",
+      "firmware": "tests/fixtures/atsamd51-metro-m4-smoke.elf",
+      "expect": "OK",
+      "note": "Adafruit Metro M4 UART/LED smoke. Serial1 is SERCOM3."
+    },
+    "atsamd51-pybadge": {
+      "how": "needs-build",
+      "why": "Adafruit PyBadge application layout (atsamd51 with reset_vector_offset 0x4000, UF2 bootloader resident below). No PyBadge application image linked at 0x4000 is committed or published as a firmware-demos release asset yet; crates/core/tests/samd/pybadge_config.rs proves the 0x4000 boot contract with an in-test stub only"
+    },
+    "ra4m1": {
+      "how": "committed",
+      "firmware": "tests/fixtures/ra4m1-uno-r4-smoke.elf",
+      "expect": "OK",
+      "note": "Arduino Uno R4 Minima UART/LED smoke. Header Serial is SCI2."
+    },
+    "imxrt1064": {
+      "how": "committed",
+      "firmware": "tests/fixtures/imxrt1064-teensy41-smoke.elf",
+      "expect": "OK",
+      "note": "Teensy 4.1 UART/LED smoke. Serial1 is LPUART6. Image is DTCM-linked."
+    },
+    "mimxrt1062-teensy41": {
+      "how": "needs-build",
+      "why": "The Teensy 4.1 profile boots stock Teensyduino from the FlexSPI NOR IVT and prints over a USB CDC scripted host; both are newer than the installed v0.25.0 CLI this gate checks. The arduino-matrix teensy41 row (L0-L3, L5, L7) passes from source; switch this row after a release carries the mimxrt1062-teensy41 descriptor."
+    },
+    "stm32f746": {
+      "how": "committed",
+      "firmware": "tests/fixtures/stm32f746-discovery-smoke.elf",
+      "expect": "OK",
+      "note": "STM32F746G-DISCO UART/LED smoke. ST-LINK VCP is USART1."
+    },
+    "stm32g071": {
+      "how": "committed",
+      "firmware": "tests/fixtures/nucleo-g071rb-smoke.elf",
+      "expect": "OK",
+      "note": "NUCLEO-G071RB UART/LED smoke. USART2 is the ST-LINK VCP console; RCC uses the dedicated stm32g0 layout."
+    },
+    "stm32g0b1re": {
+      "how": "example",
+      "script": "examples/stm32g0b1re/io-smoke.yaml",
+      "expect": "exti0 port=B falling imr=1",
+      "note": "In-repo USART1 PA9 AF1, TIM2 PSC, and G0 EXTI examples. The customer IO-Link ELF is still built by iolinki-reference.yml; see docs/iolinki-g0-prerequisites.md."
+    },
+    "stm32c031c6": {
+      "how": "needs-build",
+      "why": "New in this PR: the STM32C0 RCC profile (`stm32c0`) and the C0 timer pad table are newer than the released CLI this gate installs. The stock-stm32duino Arduino matrix row stm32c031c6 runs it on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "litex-vexriscv": {
+      "how": "needs-build",
+      "why": "The LiteX VexRiscv model (RV32IM profile, LiteX UART and timer) is newer than the released CLI this gate installs. The committed smoke tests/fixtures/litex-vexriscv-smoke.elf prints 'LITEX VEXRISCV SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "mpfs095t": {
+      "how": "needs-build",
+      "why": "The RV64 core and its run path are newer than the released CLI this gate installs. The committed tests/fixtures/mpfs-zephyr-hello.elf prints 'Hello World! mpfs_icicle/polarfire/u54' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "r5f52618bgfp": {
+      "how": "needs-build",
+      "why": "The RX core and its run path are newer than the released CLI this gate installs. The committed tests/fixtures/ek-rx261-zephyr-hello.elf prints 'Hello World! ek_rx261/r5f52618bgfp' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "am6234": {
+      "how": "needs-build",
+      "why": "The AArch64 core and its run path are newer than the released CLI this gate installs. The committed tests/fixtures/sk-am62-zephyr-hello.elf prints 'Hello World! sk_am62/am6234/a53' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "pic32mz2048efm144": {
+      "how": "needs-build",
+      "why": "The MIPS core and its run path are newer than the released CLI this gate installs. The committed tests/fixtures/curiosity-pic32mz-ef-nuttx-nsh.elf prints 'NuttShell (NSH)' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "vegaboard-ri5cy": {
+      "how": "needs-build",
+      "why": "The RI5CY/Vega board model is newer than the released CLI this gate installs. The committed smoke tests/fixtures/vegaboard-ri5cy-smoke.elf prints 'VEGABOARD RI5CY SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "arty-litex-vexriscv": {
+      "how": "needs-build",
+      "why": "The LiteX VexRiscv SoC and Control-and-Status model are newer than the released CLI this gate installs. The committed smoke tests/fixtures/arty-litex-smoke.elf prints 'ARTY LITEX SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "dspic33fj32mc202": {
+      "how": "committed",
+      "firmware": "examples/dspic33fj32mc202/firmware/dspic33fj32mc202-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic16f1829": {
+      "how": "needs-build",
+      "why": "The PIC16 enhanced mid-range core is newer than the released CLI this gate installs. The committed examples/pic16f1829/firmware/pic16f1829-sdcc-uart-smoke.elf prints 'PIC16F1829 OK' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "pic16f877a": {
+      "how": "needs-build",
+      "why": "The PIC16 core and its run path are newer than the released CLI this gate installs. The committed examples/pic16f877a/firmware/pic16f877a-sdcc-uart-smoke.elf prints 'PIC16F877A OK' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "pic18f4520": {
+      "how": "needs-build",
+      "why": "The PIC18 EUSART/PORT model, the completed PIC18 instruction set and the PIC18 run path are newer than the released CLI this gate installs. The committed examples/pic18f4520/firmware/pic18f4520-sdcc-uart-smoke.elf prints 'PIC18F4520 OK' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "pic24f04ka200": {
+      "how": "committed",
+      "firmware": "examples/pic24f04ka200/firmware/pic24f04ka200-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic24f04ka201": {
+      "how": "committed",
+      "firmware": "examples/pic24f04ka201/firmware/pic24f04ka201-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic24f08ka101": {
+      "how": "committed",
+      "firmware": "examples/pic24f08ka101/firmware/pic24f08ka101-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic24f08ka102": {
+      "how": "committed",
+      "firmware": "examples/pic24f08ka102/firmware/pic24f08ka102-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic24f16ka101": {
+      "how": "committed",
+      "firmware": "examples/pic24f16ka101/firmware/pic24f16ka101-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "pic24f16ka102": {
+      "how": "committed",
+      "firmware": "examples/pic24f16ka102/firmware/pic24f16ka102-xc16-uart-smoke.elf",
+      "expect": "UART: HI"
+    },
+    "stm32f072": {
+      "how": "needs-build",
+      "why": "The STM32F0 part is newer than the released CLI this gate installs. The committed smoke tests/fixtures/stm32f072b-disco-smoke.elf prints 'STM32F072B-DISCO SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "sam4s16c": {
+      "how": "needs-build",
+      "why": "The SAM4S part (and the sam4s_pio/sam4s_pmc models) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/sam4s-xplained-smoke.elf prints 'SAM4S XPLAINED SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "s32k388": {
+      "how": "needs-build",
+      "why": "The S32K388 part (and the s32k3_siul2 model) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/s32k388-evb-smoke.elf prints 'S32K388 EVB SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "mimxrt595s": {
+      "how": "needs-build",
+      "why": "The MIMXRT595S part (and the lpc_flexcomm_usart/lpc_gpio/rt5xx_ctl models) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/mimxrt595-evk-smoke.elf prints 'MIMXRT595 EVK SMOKE' on a source-built CLI; switch to `committed` once a release carries the models"
+    },
+    "same70q21b": {
+      "how": "needs-build",
+      "why": "The ATSAME70Q21B descriptor is newer than the released CLI this gate installs and has not been run against a release. The committed smoke tests/fixtures/sam-e70-xplained-smoke.elf prints 'SAM E70 XPLAINED SMOKE' on a source-built CLI; switch to `committed` once a release is verified to run it"
+    },
+    "amap42kp": {
+      "how": "needs-build",
+      "why": "The AMAP42KP part (and the apollo4_gpio/apollo4_pwrctrl models) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/apollo4p-evb-smoke.elf prints 'APOLLO4P EVB SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "cc2538sf53": {
+      "how": "needs-build",
+      "why": "The CC2538SF53 part (and the cc2538_pl061_gpio/cc2538_sys_ctrl models) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/cc2538dk-smoke.elf prints 'CC2538DK SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "r7fa6m5bh": {
+      "how": "needs-build",
+      "why": "The R7FA6M5BH descriptor is newer than the released CLI this gate installs and has not been run against a release. The committed smoke tests/fixtures/ek-ra6m5-smoke.elf prints 'EK-RA6M5 SMOKE' on a source-built CLI; switch to `committed` once a release is verified to run it"
+    },
+    "r7fa8m1ah": {
+      "how": "needs-build",
+      "why": "The R7FA8M1AH descriptor and its sci_b/ra8_pfs/ra8_sysc models are newer than the released CLI this gate installs. The committed smoke tests/fixtures/ek-ra8m1-smoke.elf prints 'EK-RA8M1 SMOKE' on a source-built CLI; switch to `committed` once a release carries the models"
+    },
+    "stm32l552": {
+      "how": "needs-build",
+      "why": "The STM32L5 part (and the new stm32l5 RCC profile) are newer than the released CLI this gate installs. The committed smoke tests/fixtures/nucleo-l552ze-q-smoke.elf prints 'NUCLEO-L552ZE-Q SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "mk64f12": {
+      "how": "needs-build",
+      "why": "The MK64F12 descriptor is newer than the released CLI this gate installs. The committed smoke tests/fixtures/frdm-k64f-smoke.elf prints 'FRDM-K64F SMOKE' on a source-built CLI; switch to `committed` once a release carries the model"
+    },
+    "xck26-rpu": {
+      "how": "needs-build",
+      "why": "The Cortex-R5F core runs only in a source build with --features qemu-arm-system, which the released CLI this gate installs does not carry. The committed tests/fixtures/kv260-r5-zephyr-hello.elf prints 'Hello World! kv260_r5' on such a build (examples/kv260-r5/ci/test.sh); switch to `committed` once a release ships the model"
+    }
+  }
+}
