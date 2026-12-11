@@ -71,9 +71,13 @@ Try turning the fleet server OFF with the managed dashboard open. The
 dashboard reports that the API is unavailable; the simulator remains
 available. Turn the server ON and data resumes without restarting the other
 two components. Turning the STM32 or gateway OFF leaves the dashboard up,
-but telemetry becomes stale after five seconds. Status and logs refer to
-local processes, not hardware health. OFF is abrupt process termination;
+but telemetry becomes stale after five seconds without readings. The
+dashboard reports telemetry freshness and API reachability; the simulator
+reports local process state, not hardware health. OFF is abrupt process termination;
 stopping the server clears in-memory readings.
+
+The loopback bench tests Zenoh forwarding, not hardware interfaces or radio
+behavior. It cannot validate BLE, Zigbee, LoRa, or wired bus support.
 
 Use Ctrl+C in the controller terminal to stop the controller and its managed
 processes. `bash bench/check-controller.sh` uses the same managed ports
@@ -92,3 +96,26 @@ processes. `bash bench/check-controller.sh` uses the same managed ports
 
 After the live-data bench, add durable gateway and server storage. Use the
 [M1 acceptance criteria](architecture.md#milestones) to verify the whole path.
+
+## Adding a sensor or gateway link
+
+Follow the [link boundaries](architecture.md#sensor-links-and-gateway-uplinks).
+For the first supported device on a new link:
+
+1. Document the link's role, required hardware, framing and identity mapping,
+   authentication or commissioning, and supported commands. Record limits
+   that affect behavior, such as packet size, link rate, or sleep cycles.
+2. Keep decoding in the adapter. Test known frames, malformed input, and
+   retries or reconnects using captured non-sensitive frames or fixtures.
+3. Keep the existing Zenoh bench passing. On hardware, cut the sensor link
+   and gateway uplink separately: sensor-link loss stops new input; uplink
+   loss should still allow collection and, once durable buffering lands,
+   replay after recovery. Record which behavior was simulated and which
+   was verified on the device.
+
+## Preparing a field deployment
+
+Complete the [deployment profile and evidence review](deployment-profiles.md#release-evidence)
+before a field pilot or release. Record environmental limits, sensor workload
+budgets, intended use, applicable requirements, and how each claim will be
+verified. Do not treat bench or simulator results as hardware qualification.

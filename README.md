@@ -39,4 +39,5 @@ bench/                       Local Zenoh configuration and live-data check
 
 - [Development guide](docs/development.md): toolchains, checks, and adding a workspace member.
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
+- [Deployment profiles](docs/deployment-profiles.md): field environments, sensor workloads, and safety, security, and qualification evidence.
 - [Architecture decision log](docs/decisions.md): why the layout and bench work this way, what we learned, and what to prove next.

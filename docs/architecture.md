@@ -1,9 +1,10 @@
 # Architecture and roadmap
 
 The first deployment is an internal bench: two simulated nodes and a Raspberry
-Pi gateway on an existing Wi-Fi network. Zenoh is the intended transport from
-nodes to the Pi and from the Pi to the cloud. The phone may become a second
-gateway and a local service tool; the Pi can also become a source node.
+Pi gateway on an existing Wi-Fi network. The reference bench uses Zenoh on
+both legs, but future sensor links need not carry Zenoh. The phone may
+become a second gateway and a local service tool; the Pi can also become a
+source node.
 
 The [local bench](development.md#running-the-local-bench) proves the live path
 with one simulated node. It uses separate Zenoh keys for node and forwarded
@@ -35,6 +36,40 @@ their own targets.
   and how the target is authenticated. OTA artifact verification is a
   separate trust boundary.
 
+## Sensor links and gateway uplinks
+
+A deployment chooses its **sensor-to-gateway link** independently from its
+**gateway-to-server uplink**. These are candidate combinations, not a support
+matrix:
+
+| Layer | Examples | Boundary |
+| --- | --- | --- |
+| Sensor input on a device | GPIO, I2C, SPI, analog input | A sensor may be wired to an STM32 or gateway rather than be a network node. |
+| Device-to-gateway link | UART/RS-485, CAN bus, BLE, Zigbee, LoRa or LoRaWAN, IP | Decode and validate link-specific input in a device or gateway adapter. An existing device does not need to speak Zenoh or Postcard. |
+| Gateway-to-server uplink | IP over Ethernet or Wi-Fi with Zenoh | Choose independently of sensor links. For example, a gateway can collect BLE and CAN readings and forward both over Ethernet. |
+
+List gateway interfaces by role in each setup. A gateway's LoRa radio or CAN
+controller can be a field interface without being its server uplink. Raw LoRa
+and LoRaWAN are distinct choices; a LoRaWAN deployment must account for its
+network server and where readings and commands are translated.
+
+Adapters map incoming data to a transport-independent reading model with
+source identity, measurement type, and units. Transport addresses and gateway
+IDs are not substitutes for source identity. Preserve a source-provided
+record ID when available; for legacy devices without one, define and test
+what can be deduplicated across receivers before promising duplicate-free
+replay. Document whether each link supports only telemetry or also supports
+configuration and OTA. The bench's fixed temperature message does not yet
+define the general reading model.
+
+## Deployment profiles
+
+Field variants can differ in enclosure, installation, sensor workload, and
+assurance requirements without changing the role of the gateway. Use the
+[deployment profiles guide](deployment-profiles.md) to scope environmental,
+safety, security, and quality requirements. High-rate camera, lidar, and radar
+streams need explicit processing, storage, and uplink budgets.
+
 ## Foundation contract
 
 `wire-protocol` is a transport-independent, allocation-free Postcard codec.
@@ -58,7 +93,7 @@ Neither the codec nor source IDs provide authentication.
 | --- | --- |
 | M0. Foundation | Versioned contract, locked Rust/Nix development environment, and host and cross-target CI checks. |
 | M1. Bench to cloud | Collect from two simulators over Zenoh with WAN blocked. Read back the same records after restarting the Pi service. Restore WAN, replay into a cloud store without duplicate rows, and display them on a dashboard. Change one node's reporting interval remotely and show applied only after that node confirms. |
-| M2. Hardware and offline recovery | Exercise the Pi as a source, add a reference STM32/Embassy telemetry node, and test link loss, reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. |
+| M2. Hardware and offline recovery | Exercise the Pi as a source, add a reference STM32/Embassy telemetry node, and prove one additional field link with a real device. Test field-link loss separately from uplink loss, plus reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. |
 | M3. Mobile gateway | Collect and plot data locally, upload it when connected, deduplicate across phone and Pi, and manage local configuration without silently overriding cloud changes. |
 | M4. Signed OTA | Prove verified installation, failed-update recovery and rollback, rollout status, and mobile-assisted delivery. Treat Pi OS and MCU firmware updates separately. |
 | M5. Scale and analytics | Measure storage and ingestion needs. Train on collected telemetry, validate a model before deployment, and prove that edge or server inference can surface an advisory alert. |
@@ -74,8 +109,12 @@ The first slice is implemented locally. Later slices are planned.
    OFF terminates a process abruptly, not electrical power-loss simulation.
    Uplink disconnect and on-disk recovery are separate future tests.
 2. **Customer setups.** Move from the fixed bench to versioned definitions
-   of devices, software versions, links, and inputs. Give each run separate
-   state and keep it isolated from real customer devices.
+   of devices, software versions, inputs, and explicit field links and
+   uplinks. Give each run separate state and keep it isolated from real
+   customer devices. Reference the target deployment profile and model only
+   the conditions needed for the scenario. If a gateway is the only upstream
+   path, losing it makes the attached devices unreachable to the server, not
+   proven off.
 3. **Dashboard commands.** Expose reporting-config changes through the fleet
    server once command authorization and target authentication are in place.
    Show requested separately from node-confirmed applied. Later, trigger

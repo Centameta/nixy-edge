@@ -28,13 +28,9 @@ impl FlowStatus {
     fn message(self) -> &'static str {
         match self {
             Self::Loading => "Checking telemetry...",
-            Self::Waiting => {
-                "Waiting for the first reading. Check that the node simulator is running."
-            }
+            Self::Waiting => "Waiting for the first reading through the gateway.",
             Self::Live => "Receiving telemetry.",
-            Self::Stale => {
-                "No recent telemetry. Check the node simulator and gateway. Showing last readings."
-            }
+            Self::Stale => "No recent telemetry. Showing last readings.",
             Self::Unavailable => "Telemetry status unavailable.",
         }
     }
@@ -149,9 +145,13 @@ fn Dashboard() -> impl IntoView {
             <section aria-labelledby="topology">
                 <h2 id="topology">"Data flow"</h2>
                 <ol class=move || format!("flow {}", flow().style())>
-                    <li><strong>"STM32"</strong><span>"Simulated node"</span></li>
-                    <li><strong>"Pi gateway"</strong><span>"Local Zenoh relay"</span></li>
-                    <li><strong>"Fleet server"</strong><span>"Local HTTP API"</span></li>
+                    <li><strong>"STM32"</strong><span>"Telemetry source"</span></li>
+                    <li><strong>"Pi gateway"</strong><span>"Forwards telemetry"</span></li>
+                    <li><strong>"Fleet server"</strong><span>{move || match flow() {
+                        FlowStatus::Loading => "Checking API...",
+                        FlowStatus::Unavailable => "API unavailable",
+                        _ => "API reachable",
+                    }}</span></li>
                 </ol>
                 <p role="status" class=move || format!("flow-status {}", flow().style())>
                     {move || flow().message()}
