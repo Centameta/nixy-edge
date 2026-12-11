@@ -1,0 +1,9 @@
+name: nixy-edge-stm32-node
+chip: stm32f103rb
+debug_uart: uart2
+external_devices:
+  - id: bme280
+    type: bme280
+    connection: i2c1
+    config:
+      i2c_address: 0x77

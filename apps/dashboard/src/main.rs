@@ -146,7 +146,7 @@ fn Dashboard() -> impl IntoView {
                 <h2 id="topology">"Data flow"</h2>
                 <ol class=move || format!("flow {}", flow().style())>
                     <li><strong>"STM32"</strong><span>"Telemetry source"</span></li>
-                    <li><strong>"Pi gateway"</strong><span>"Forwards telemetry"</span></li>
+                    <li><strong>"Gateway"</strong><span>"Forwards telemetry"</span></li>
                     <li><strong>"Fleet server"</strong><span>{move || match flow() {
                         FlowStatus::Loading => "Checking API...",
                         FlowStatus::Unavailable => "API unavailable",

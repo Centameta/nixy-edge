@@ -42,8 +42,8 @@ simulator currently reuses its record sequence after restart. Neither is
 proof that replay works.
 
 The next bench slice is durable gateway buffering and idempotent server
-ingestion. Start with SQLite on the gateway and PostgreSQL on the server;
-these are planned, not deployed. Preserve source record identity, make the
+ingestion. Use embedded Turso for the gateway spool; fleet storage is
+still open (see decision 7). Preserve source record identity, make the
 server acknowledge only after a committed write, and remove buffered records
 only after that acknowledgment. Verify an outage by cutting the upstream
 path while collection continues, restarting the gateway, then checking that
@@ -85,3 +85,47 @@ adapter boundary and keep buffering, replay, and the fleet API independent
 of the input radio or bus. For example, a BLE sensor can report through an
 Ethernet-connected gateway without either the sensor or the dashboard
 knowing which uplink was used.
+
+## 7. Select Rust components by milestone
+
+Reuse maintained open-source components. Write Nixy Edge application logic
+in Rust and prefer Rust implementations for new runtime components,
+including storage. Configuration, web assets, and development tooling can
+use their native formats. Review native libraries and external system
+services when a deployment requires them. A selection below is not a
+dependency install or a claim that the component is already integrated.
+
+| Status | Selection | Role and boundary |
+| --- | --- | --- |
+| In use | [Tokio](https://tokio.rs/), [Zenoh](https://github.com/eclipse-zenoh/zenoh), [Axum](https://github.com/tokio-rs/axum), [Leptos](https://github.com/leptos-rs/leptos) | Keep the native async runtime and transport, fleet and bench HTTP services, and browser WASM UI. Keep browser controls and fleet operations separate. |
+| In use | [Serde](https://serde.rs/) and [Postcard](https://github.com/jamesmunns/postcard) | Keep the versioned bench codec allocation-free and `no_std`. Field adapters can use different wire formats. |
+| Selected for gateway spool (M1) | [Turso Database](https://github.com/tursodatabase/turso) | Use the `turso` crate for the embedded Rust engine, not `libsql` or the standard SQLx SQLite driver. Verify transactions and restart durability on the Pi before relying on the spool. Fleet storage remains open; do not assume Turso's experimental PostgreSQL frontend is a drop-in replacement. Nixy Edge owns source identity, spool limits, idempotent writes, and acknowledgment after commit. |
+| Selected for M2 | [Embassy](https://github.com/embassy-rs/embassy), [probe-rs](https://probe.rs/), and [Centameta's LabWired fork](https://github.com/Centameta/labwired) | Use Embassy on the [NUCLEO-F103RB with BME280](../firmware/stm32-node/README.md), probe-rs for physical debugging, and LabWired as a pinned development CLI for firmware tests, not a Cargo dependency. Keep the gateway native in the local bench and use a physical Raspberry Pi for hardware validation. |
+| Selected when diagnostics need export | [tracing](https://github.com/tokio-rs/tracing) and [OpenTelemetry Rust](https://opentelemetry.io/docs/languages/rust/) | Instrument native services with tracing; add OpenTelemetry export when an operating environment needs collection across processes or hosts. Keep diagnostics separate from product telemetry. |
+
+Keep the remaining Rust options conditional rather than adding dependencies
+in advance:
+
+- **Field adapters:** use [socketcan-rs](https://github.com/socketcan-rs/socketcan-rs)
+  over Linux SocketCAN for a CAN deployment, or [BlueR](https://github.com/bluez/bluer)
+  over BlueZ for a BLE deployment. Evaluate [ChirpStack](https://github.com/chirpstack/chirpstack)
+  as a separate network service when a profile needs LoRaWAN, not raw LoRa.
+- **High-rate sensors:** use [GStreamer's Rust bindings](https://github.com/GStreamer/gstreamer-rs)
+  when the selected camera pipeline needs them. The multimedia engine and
+  plugins are separate dependencies; review their target support and licenses.
+- **STM32 OTA (M4):** evaluate [Embassy Boot](https://github.com/embassy-rs/embassy/tree/main/embassy-boot)
+  first. Verify signing, flash layout, interrupted updates, and rollback on
+  the target before committing. Pi OS OTA is a separate choice.
+- **Analytics (M5):** start with a simple baseline. Evaluate
+  [Polars](https://github.com/pola-rs/polars) for feature preparation and
+  [Burn](https://github.com/tracel-ai/burn) for Rust training when real data
+  warrants them. Select inference separately using model compatibility,
+  latency, and memory measurements on the Pi.
+
+Before adding or shipping a dependency, confirm the exact release, license
+and redistribution obligations, platform support, and maintenance status.
+The first integration remains durable replay. Unlike the live bench's
+subscriber readiness chain, the gateway must accept field telemetry before
+the fleet server subscribes and while the uplink is down. Cut only the uplink,
+restart the gateway, and verify one stored row per source record, including
+retry after a committed write whose acknowledgment was lost.

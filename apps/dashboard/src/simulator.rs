@@ -135,13 +135,13 @@ pub(super) fn Simulator() -> impl IntoView {
                 <p class="muted">"OFF stops a local process. It does not simulate electrical power loss."</p>
                 <p><a href="/dashboard" target="_blank" rel="noopener">"Open managed dashboard"</a></p>
             </header>
-            <p aria-label="Bench topology">"STM32 → Pi gateway → Fleet server"</p>
+            <p aria-label="Bench topology">"STM32 → Gateway → Fleet server"</p>
             {move || states.get().err().map(|message| view! {
                 <p class="error" role="alert">{format!("Could not load process status: {message}. Retrying.")}</p>
             })}
             <div class="devices">
                 <DeviceCard device="node" name="STM32" states=states />
-                <DeviceCard device="gateway" name="Pi gateway" states=states />
+                <DeviceCard device="gateway" name="Gateway" states=states />
                 <DeviceCard device="server" name="Fleet server" states=states />
             </div>
         </main>

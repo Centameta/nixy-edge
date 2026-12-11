@@ -1,0 +1,29 @@
+[package]
+name = "stm32-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stm32-node"
+path = "src/main.rs"
+required-features = ["firmware"]
+test = false
+bench = false
+
+[features]
+firmware = []
+
+[target.thumbv7m-none-eabi.dependencies]
+bme280 = "0.5.1"
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+embassy-stm32 = { version = "0.6", features = ["stm32f103rb"] }
+embedded-hal = "1"
+panic-halt = "1"
+wire-protocol.workspace = true
+
+[lints]
+workspace = true

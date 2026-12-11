@@ -8,8 +8,9 @@ informs the roadmap.
 **Current status: local live-data bench.** The node simulator, edge gateway,
 and fleet server run locally. The Rust/WASM dashboard displays their live
 readings. A separate local simulator page can stop and restart the three
-bench processes. Storage is in memory; offline replay and hardware deployment
-are still planned. Other Rust components are source placeholders, not packages.
+bench processes. A separate STM32 firmware smoke test reads a modeled BME280
+in LabWired. Storage is in memory; offline replay and hardware deployment
+are still planned.
 
 ## Monorepo layout
 
@@ -27,7 +28,7 @@ crates/
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server
 firmware/
-  stm32-node/src/main.rs     Embassy firmware
+  stm32-node/src/main.rs     Embassy firmware (one-shot LabWired smoke)
 hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment

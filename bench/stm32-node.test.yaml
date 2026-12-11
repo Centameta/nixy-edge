@@ -1,0 +1,14 @@
+schema_version: "1.2"
+inputs:
+  firmware: ../target/thumbv7m-none-eabi/release/stm32-node
+  system: stm32-node.system.yaml
+limits:
+  max_steps: 1000000
+stimuli:
+  - target: { channel: temperature }
+    trigger: at_start
+    value: 31.5
+assertions:
+  # Wire v1: telemetry, node [2; 16], record 1, and 3150 centi-degrees.
+  - uart_contains: "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000019c31"
+  - expected_stop_reason: max_steps

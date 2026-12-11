@@ -6,7 +6,9 @@ members = [
     "apps/edge-gateway",
     "apps/fleet-server",
     "apps/node-sim",
+    "bench/circuit-lab",
     "crates/wire-protocol",
+    "firmware/stm32-node",
 ]
 
 [workspace.dependencies]

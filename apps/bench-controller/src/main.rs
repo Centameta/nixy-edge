@@ -237,10 +237,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let listener = TcpListener::bind(HOST).await?;
     // Keep the routing fabric alive if a managed device is switched off.
-    let router = zenoh::Config::from_json5(
-        r#"{ mode: "router", listen: { endpoints: ["tcp/127.0.0.1:17448"], exit_on_failure: true },
-             scouting: { multicast: { enabled: false } } }"#,
-    )?;
+    let router = zenoh::Config::from_file("bench/managed-router.json5")?;
     let _router = zenoh::open(router).await?;
     let app = Router::new()
         .route_service("/simulator", ServeFile::new(index))

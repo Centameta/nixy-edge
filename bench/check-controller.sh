@@ -6,9 +6,19 @@ bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 sim=http://127.0.0.1:8081
 dashboard=http://127.0.0.1:8082
 
-"$bin_dir/bench-controller" &
+log="$(mktemp)"
+"$bin_dir/bench-controller" >"$log" 2>&1 &
 controller=$!
-trap 'kill -INT "$controller" 2>/dev/null || true; wait "$controller" || true' EXIT
+cleanup() {
+    local status=$?
+    kill -INT "$controller" 2>/dev/null || true
+    wait "$controller" || true
+    if ((status != 0)); then
+        cat "$log" >&2
+    fi
+    rm -f -- "$log"
+}
+trap cleanup EXIT
 
 request() {
     curl --noproxy '*' -fsS --max-time 2 "$@"
@@ -38,11 +48,15 @@ pid_of() {
     printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
+deadline=$((SECONDS + 15))
+until grep -Fxq "Simulator: $sim/simulator" "$log"; do
+    if ! kill -0 "$controller" 2>/dev/null || ((SECONDS >= deadline)); then
+        echo "The test controller did not start. Stop any running managed bench first." >&2
+        exit 1
+    fi
+    sleep .2
+done
 wait_for "$sim/api/components" '"state":"off"'
-if ! kill -0 "$controller" 2>/dev/null; then
-    echo "The test controller failed to start. Stop any running managed bench first." >&2
-    exit 1
-fi
 wait_for "$sim/simulator" '<title>Nixy Edge Dashboard</title>'
 redirect="$(request -o /dev/null -w '%{http_code} %{redirect_url}' "$sim/dashboard")"
 [[ "$redirect" == "307 $dashboard/" ]] || { echo "Unexpected dashboard redirect: $redirect" >&2; exit 1; }
@@ -75,6 +89,11 @@ for device in node gateway; do
     off="$(power "$device" false)"
     [[ "$off" == *'"state":"off"'* ]]
     wait_for "$dashboard/readings" 'x-telemetry-status: stale'
+    retained="$(request "$dashboard/readings")"
+    if [[ "$retained" != *'"temperature_centi_c":'* ]]; then
+        echo "No readings retained after $device stopped: $retained" >&2
+        exit 1
+    fi
     [[ "$before" != "$(pid_of "$device")" ]]
     wait_for "$dashboard/readings" 'x-telemetry-status: live'
 done
