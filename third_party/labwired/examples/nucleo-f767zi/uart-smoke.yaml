@@ -1,0 +1,10 @@
+# Stock STM32duino NUCLEO-F767ZI firmware; see fixture source for rebuild.
+schema_version: "1.2"
+inputs:
+  firmware: "../../tests/fixtures/stm32f767-stock-arduino.elf"
+  system: "./system.yaml"
+limits:
+  max_steps: 30000000
+assertions:
+  - uart_contains: "F767_OK"
+  - expected_stop_reason: max_steps

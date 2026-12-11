@@ -1,0 +1,115 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+# Imported Renode execution profile narrowed to the model-backed K64F CPU,
+# memory, UART0, and GPIOB/E surface used by the onboarding smoke. Ethernet,
+# USB, RNG, and clock behavior are outside this profile. SIM, WDOG, and
+# PORTB/E are declarative register files generated from the NXP MK64F12 SVD:
+# they read back what was written and reset to silicon values, but no clock is
+# gated, no watchdog runs and no pad is muxed.
+name: nxp-k6xf
+arch: arm
+core: cortex-m4
+flash:
+  base: 0x00000000
+  size: 1048576B
+ram:
+  base: 0x20000000
+  size: 196608B
+peripherals:
+- id: uart0
+  type: uart
+  bus: sysbus
+  base_address: 0x4006A000
+  size: 1024B
+  irq: 31
+  config:
+    profile: k6xf
+- id: gpiob
+  type: gpio
+  bus: sysbus
+  base_address: 0x400FF040
+  size: 64B
+  config:
+    profile: kinetis
+- id: gpioe
+  type: gpio
+  bus: sysbus
+  base_address: 0x400FF100
+  size: 64B
+  config:
+    profile: kinetis
+- id: sim
+  type: declarative
+  bus: sysbus
+  base_address: 0x40047000
+  size: 8192B
+  config:
+    path: ../../peripherals/mk64f12/sim.yaml
+- id: wdog
+  type: declarative
+  bus: sysbus
+  base_address: 0x40052000
+  size: 32B
+  config:
+    path: ../../peripherals/mk64f12/wdog.yaml
+- id: portb
+  type: declarative
+  bus: sysbus
+  base_address: 0x4004A000
+  size: 1024B
+  config:
+    path: ../../peripherals/mk64f12/port.yaml
+- id: porte
+  type: declarative
+  bus: sysbus
+  base_address: 0x4004D000
+  size: 1024B
+  config:
+    path: ../../peripherals/mk64f12/port.yaml
+- id: adc0
+  type: kinetis_adc16
+  base_address: 0x4003B000
+  size: 4096B
+  irq: 39
+  config:
+    cpu_hz: 120000000
+- id: adc1
+  type: kinetis_adc16
+  base_address: 0x400BB000
+  size: 4096B
+  irq: 73
+  config:
+    cpu_hz: 120000000
+# ADC pads of the 100-pin MK64FN1M0VLL12 (Zephyr hal_nxp
+# MK64FX512VLQ12-pinctrl.h minus the MK64FN1M0VLL12 #undef list).
+# Inputs 24..27 are AD4b..AD7b (CFG2.MUXSEL = 1). PTB0/PTB1 are also
+# ADC1_SE8/SE9 and map to adc0 here; the dedicated DPx/DMx pins have no
+# port label.
+analog_pins:
+  PTB0: { peripheral: adc0, channel: 8 }
+  PTB1: { peripheral: adc0, channel: 9 }
+  PTB2: { peripheral: adc0, channel: 12 }   # Arduino A0
+  PTB3: { peripheral: adc0, channel: 13 }   # Arduino A1
+  PTC0: { peripheral: adc0, channel: 14 }
+  PTC1: { peripheral: adc0, channel: 15 }
+  PTE24: { peripheral: adc0, channel: 17 }
+  PTE25: { peripheral: adc0, channel: 18 }
+  PTC2: { peripheral: adc0, channel: 24 }   # ADC0_SE4b
+  PTD1: { peripheral: adc0, channel: 25 }   # ADC0_SE5b
+  PTD5: { peripheral: adc0, channel: 26 }   # ADC0_SE6b
+  PTD6: { peripheral: adc0, channel: 27 }   # ADC0_SE7b
+  PTE0: { peripheral: adc1, channel: 4 }    # ADC1_SE4a
+  PTE1: { peripheral: adc1, channel: 5 }    # ADC1_SE5a
+  PTE2: { peripheral: adc1, channel: 6 }    # ADC1_SE6a
+  PTE3: { peripheral: adc1, channel: 7 }    # ADC1_SE7a
+  PTB10: { peripheral: adc1, channel: 14 }  # Arduino A2
+  PTB11: { peripheral: adc1, channel: 15 }  # Arduino A3
+  PTA17: { peripheral: adc1, channel: 17 }
+  PTC8: { peripheral: adc1, channel: 24 }   # ADC1_SE4b
+  PTC9: { peripheral: adc1, channel: 25 }   # ADC1_SE5b
+  PTC10: { peripheral: adc1, channel: 26 }  # ADC1_SE6b, Arduino A5
+  PTC11: { peripheral: adc1, channel: 27 }  # ADC1_SE7b, Arduino A4

@@ -1,0 +1,14 @@
+[package]
+name = "firmware-hil-showcase"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+panic-halt = "0.2"
+
+[[bin]]
+name = "firmware-hil-showcase"
+path = "src/main.rs"
+test = false
+bench = false

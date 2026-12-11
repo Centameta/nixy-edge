@@ -1,0 +1,18 @@
+name: litex_microwatt
+description: Auto-generated draft for litex_microwatt
+pass_rate: 100
+verified: false
+system: systems/onboarding/litex_microwatt.yaml
+validation:
+  method: ci-structural
+  reason: structural-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    flash_base_present: true
+    ram_base_present: true
+  timestamp_utc: '2026-10-18T14:40:00.746946+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/litex_microwatt.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

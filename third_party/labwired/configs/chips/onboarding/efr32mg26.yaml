@@ -1,0 +1,98 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: efr32mg26
+arch: arm
+core: cortex-m33
+# EFR32MG26 maximum CPU frequency, as in configs/chips/efr32mg26.yaml. Without
+# it the TIMER model has no CPU clock to scale its 19 MHz peripheral_hz to.
+cpu_hz: 78000000
+# Series-2 SET/CLR/TGL aliases at +0x1000/+0x2000/+0x3000, as in
+# configs/chips/efr32mg26.yaml. The TIMER smoke clears IF.OF through CLR.
+atomic_register_aliases: efr32s2
+flash:
+  base: 134217728
+  size: 3268608B
+ram:
+  base: 536870912
+  size: 524288B
+peripherals:
+- id: cmu
+  type: efr32s2_cmu
+  bus: sysbus
+  base_address: 1073774592
+  size: 4KB
+- id: usart1
+  type: efr32s2_usart
+  bus: sysbus
+  base_address: 1074413568
+  size: 4KB
+  clock: { reg: clken2, bit: 7 }
+  irq: 17
+# TIMER0/TIMER1: TIMER0_S_BASE/TIMER1_S_BASE, TIMER0_IRQn = 4 /
+# TIMER1_IRQn = 5 and TIMERn_CNTWIDTH = 0x20 from efr32mg26b510f3200im48.h;
+# CMU_CLKEN0 bits 4/5 from efr32mg26_cmu.h (simplicity_sdk sisdk-2025.6).
+# Same values as configs/chips/efr32mg26.yaml. The timebase is the 19 MHz
+# HFRCODPLL startup clock; rate is not timed. TIMER2..9 are not claimed.
+- id: timer0
+  type: efr32s2_timer
+  bus: sysbus
+  base_address: 0x40048000
+  size: 4KB
+  clock: { reg: clken0, bit: 4 }
+  config: { counter_bits: 32, peripheral_hz: 19000000 }
+  irq: 4
+- id: timer1
+  type: efr32s2_timer
+  bus: sysbus
+  base_address: 0x4004C000
+  size: 4KB
+  clock: { reg: clken0, bit: 5 }
+  config: { counter_bits: 32, peripheral_hz: 19000000 }
+  irq: 5
+# IADC0: IADC0_S_BASE 0x49004000 and IADC_IRQn 65 from CMSIS efr32mg26b510f3200im48.h
+# (simplicity_sdk sisdk-2025.6); CMU_CLKEN0.IADC0 is bit 10. The register
+# layout (IADC_TypeDef) is the same as on configs/chips/efr32mg26.yaml.
+- id: iadc0
+  type: efr32s2_iadc
+  bus: sysbus
+  base_address: 0x49004000
+  size: 4KB
+  clock: { reg: clken0, bit: 10 }
+  irq: 65
+# Every Series-2 GPIO pad reaches IADC0 through the analog buses; the channel
+# is LabWired's `(port << 4) | pin` pad selection (`channel_for` in
+# peripherals/efr32/iadc.rs). Pad set: GPIO_PA_MASK 0x00FF, GPIO_PB_MASK 0x000F, GPIO_PC_MASK 0x03FF, GPIO_PD_MASK 0x003F
+# (efr32mg26b510f3200im48.h, 28 pads).
+analog_pins:
+  PA00: { peripheral: iadc0, channel: 0 }
+  PA01: { peripheral: iadc0, channel: 1 }
+  PA02: { peripheral: iadc0, channel: 2 }
+  PA03: { peripheral: iadc0, channel: 3 }
+  PA04: { peripheral: iadc0, channel: 4 }
+  PA05: { peripheral: iadc0, channel: 5 }
+  PA06: { peripheral: iadc0, channel: 6 }
+  PA07: { peripheral: iadc0, channel: 7 }
+  PB00: { peripheral: iadc0, channel: 16 }
+  PB01: { peripheral: iadc0, channel: 17 }
+  PB02: { peripheral: iadc0, channel: 18 }
+  PB03: { peripheral: iadc0, channel: 19 }
+  PC00: { peripheral: iadc0, channel: 32 }
+  PC01: { peripheral: iadc0, channel: 33 }
+  PC02: { peripheral: iadc0, channel: 34 }
+  PC03: { peripheral: iadc0, channel: 35 }
+  PC04: { peripheral: iadc0, channel: 36 }
+  PC05: { peripheral: iadc0, channel: 37 }
+  PC06: { peripheral: iadc0, channel: 38 }
+  PC07: { peripheral: iadc0, channel: 39 }
+  PC08: { peripheral: iadc0, channel: 40 }
+  PC09: { peripheral: iadc0, channel: 41 }
+  PD00: { peripheral: iadc0, channel: 48 }
+  PD01: { peripheral: iadc0, channel: 49 }
+  PD02: { peripheral: iadc0, channel: 50 }
+  PD03: { peripheral: iadc0, channel: 51 }
+  PD04: { peripheral: iadc0, channel: 52 }
+  PD05: { peripheral: iadc0, channel: 53 }

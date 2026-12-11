@@ -1,0 +1,9 @@
+name: "ds3231-rtc-lab"
+chip: "../../configs/chips/stm32f103.yaml"
+external_devices:
+  - id: "ds3231"
+    type: "ds3231"
+    connection: "i2c1"
+    config:
+      i2c_address: 0x68
+board_io: []

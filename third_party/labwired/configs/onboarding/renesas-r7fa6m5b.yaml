@@ -1,0 +1,22 @@
+name: renesas-r7fa6m5b
+description: 'Renesas RA6M5 Group 200MHz high-performance microcontroller with Ethernet.
+  Architecture: ARM Cortex-M33.'
+family: Renesas RA6
+url: https://www.renesas.com/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ra6m5-200mhz-arm-cortex-m33-trustzone-high-integration-ethernet-and-can-fd
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 100
+verified: true
+system: systems/onboarding/renesas-r7fa6m5b.yaml
+validation:
+  method: ci-arm-fixture-simulation
+  reason: simulation-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    simulation: true
+  timestamp_utc: '2026-10-18T14:40:21.033427+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/renesas-r7fa6m5b.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

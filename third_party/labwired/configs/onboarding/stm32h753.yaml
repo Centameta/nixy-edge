@@ -1,0 +1,25 @@
+name: stm32h753
+description: 'STMicroelectronics STM32H753 high-performance MCU with advanced hardware
+  cryptography. Architecture: ARMv7E-M.'
+family: STM32H7
+url: https://www.st.com/en/microcontrollers-microprocessors/stm32h753.html
+code_example: "/* Zephyr Blinky for STM32 */\n#include <zephyr/kernel.h>\n#include\
+  \ <zephyr/drivers/gpio.h>\n\nvoid main(void) {\n    const struct gpio_dt_spec led\
+  \ = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);\n    gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);\n\
+  \    while (1) {\n        gpio_pin_toggle_dt(&led);\n        k_msleep(500);\n  \
+  \  }\n}"
+pass_rate: 100
+verified: true
+system: systems/onboarding/stm32h753.yaml
+validation:
+  method: ci-arm-fixture-simulation
+  reason: simulation-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    simulation: true
+  timestamp_utc: '2026-10-18T14:40:32.498475+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/stm32h753.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

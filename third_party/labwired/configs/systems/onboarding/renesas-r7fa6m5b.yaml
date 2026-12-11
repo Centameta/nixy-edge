@@ -1,0 +1,17 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: renesas-r7fa6m5b
+chip: ../../chips/onboarding/renesas-r7fa6m5b.yaml
+cpu_hz: 8_000_000
+debug_uart: sci0
+board_io:
+  - id: "led1_blue"
+    kind: "led"
+    peripheral: "port0"
+    pin: 6
+    signal: "output"
+    active_high: true

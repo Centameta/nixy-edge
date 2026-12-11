@@ -1,0 +1,21 @@
+name: cortex-r52_smp
+description: 'Cortex-R52 SMP import. CPU execution and peripherals are not modeled; inventory-only.'
+family: Generic
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+verified: false
+system: systems/onboarding/cortex-r52_smp.yaml
+provenance:
+  generated_by: scripts/onboard_hw_targets.py
+validation:
+  method: renode-onboarding-inventory
+  reason: unsupported-cortex-r52-core
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    cpu_core_supported: false
+    booted: false
+    simulation: false
+  timestamp_utc: '2026-11-06T08:24:18Z'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/coverage/renode-onboarding/metrics/cortex-r52_smp/

@@ -1,0 +1,22 @@
+name: renesas-r7fa2l1a
+description: 'Renesas RA2L1 Group ultra-low power 48MHz microcontroller. Architecture:
+  ARM Cortex-M23.'
+family: Renesas RA2
+url: https://www.renesas.com/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ra2l1-48mhz-arm-cortex-m23-ultra-low-power-general-purpose-microcontroller
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 100
+verified: true
+system: systems/onboarding/renesas-r7fa2l1a.yaml
+validation:
+  method: ci-arm-fixture-simulation
+  reason: simulation-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    simulation: true
+  timestamp_utc: '2026-10-18T14:40:20.829033+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/renesas-r7fa2l1a.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

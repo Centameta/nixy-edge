@@ -1,0 +1,46 @@
+{
+  "target_id": "efm32pg1",
+  "status": "pass",
+  "measurement_mode": "smoke",
+  "run_attempted": true,
+  "booted": true,
+  "boot_evidence": {
+    "result_path": "simulation-output/result.json",
+    "instructions": 200000,
+    "stop_reason": "max_steps"
+  },
+  "smoke_passed": true,
+  "crate": "firmware-efm32pg1-smoke",
+  "target_triple": "thumbv7em-none-eabi",
+  "script": "examples/renode-onboarding/efm32pg1-smoke.yaml",
+  "system": "configs/systems/onboarding/efm32pg1.yaml",
+  "descriptor_fingerprint": {
+    "sha256": "c177152f29970f8105bae6cc4a68ceb7c456b3e03887f6dbe6a36290870a39c0",
+    "files": [
+      "configs/chips/onboarding/efm32pg1.yaml",
+      "configs/systems/onboarding/efm32pg1.yaml"
+    ]
+  },
+  "profile": "release",
+  "cli_source": "source-build",
+  "cli_artifact_sha256": null,
+  "started_at_utc": "2026-12-09T11:48:28Z",
+  "finished_at_utc": "2026-12-09T11:48:31Z",
+  "elapsed_seconds": 4,
+  "elapsed_ms": 3393,
+  "failure_stage": "",
+  "first_error_signature": "",
+  "failure_hint": "",
+  "threshold_seconds": 3600,
+  "threshold_met": true,
+  "stages_seconds": {
+    "build_cli": 0.784,
+    "build_firmware": 1.895,
+    "run_smoke": 0.67
+  },
+  "stages_ms": {
+    "build_cli": 784,
+    "build_firmware": 1895,
+    "run_smoke": 670
+  }
+}

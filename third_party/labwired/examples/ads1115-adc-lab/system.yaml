@@ -1,0 +1,9 @@
+name: "ads1115-adc-lab"
+chip: "../../configs/chips/stm32f103.yaml"
+external_devices:
+  - id: "ads1115"
+    type: "ads1115"
+    connection: "i2c1"
+    config:
+      i2c_address: 0x48
+board_io: []

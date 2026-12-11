@@ -1,0 +1,10 @@
+schema_version: "1.0"
+# control: USART1 clock, PA9 mux, and BRR are set. BENCH_UART_OK must print.
+inputs:
+  system: "./system.yaml"
+  firmware: "./firmware/build/control.elf"
+limits:
+  max_steps: 200000
+assertions:
+  - uart_contains: "BENCH_UART_OK"
+  - expected_stop_reason: max_steps

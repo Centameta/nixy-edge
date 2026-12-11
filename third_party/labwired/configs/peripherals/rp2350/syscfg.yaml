@@ -1,0 +1,162 @@
+peripheral: SYSCFG
+version: 0.1.0
+registers:
+- id: PROC_CONFIG
+  address_offset: 0
+  size: 32
+  access: READ_WRITE
+  reset_value: 0
+  fields:
+  - name: PROC1_HALTED
+    bit_range:
+    - 1
+    - 1
+    description: Indication that proc1 has halted
+  - name: PROC0_HALTED
+    bit_range:
+    - 0
+    - 0
+    description: Indication that proc0 has halted
+  side_effects: null
+- id: PROC_IN_SYNC_BYPASS
+  address_offset: 4
+  size: 32
+  access: READ_WRITE
+  reset_value: 0
+  fields:
+  - name: GPIO
+    bit_range:
+    - 31
+    - 0
+  side_effects: null
+- id: PROC_IN_SYNC_BYPASS_HI
+  address_offset: 8
+  size: 32
+  access: READ_WRITE
+  reset_value: 0
+  fields:
+  - name: QSPI_SD
+    bit_range:
+    - 31
+    - 28
+  - name: QSPI_CSN
+    bit_range:
+    - 27
+    - 27
+  - name: QSPI_SCK
+    bit_range:
+    - 26
+    - 26
+  - name: USB_DM
+    bit_range:
+    - 25
+    - 25
+  - name: USB_DP
+    bit_range:
+    - 24
+    - 24
+  - name: GPIO
+    bit_range:
+    - 15
+    - 0
+  side_effects: null
+- id: DBGFORCE
+  address_offset: 12
+  size: 32
+  access: READ_WRITE
+  reset_value: 6
+  fields:
+  - name: ATTACH
+    bit_range:
+    - 3
+    - 3
+    description: Attach chip debug port to syscfg controls, and disconnect it from external SWD pads.
+  - name: SWCLK
+    bit_range:
+    - 2
+    - 2
+    description: Directly drive SWCLK, if ATTACH is set
+  - name: SWDI
+    bit_range:
+    - 1
+    - 1
+    description: Directly drive SWDIO input, if ATTACH is set
+  - name: SWDO
+    bit_range:
+    - 0
+    - 0
+    description: Observe the value of SWDIO output.
+  side_effects: null
+- id: MEMPOWERDOWN
+  address_offset: 16
+  size: 32
+  access: READ_WRITE
+  reset_value: 0
+  fields:
+  - name: BOOTRAM
+    bit_range:
+    - 12
+    - 12
+  - name: ROM
+    bit_range:
+    - 11
+    - 11
+  - name: USB
+    bit_range:
+    - 10
+    - 10
+  - name: SRAM9
+    bit_range:
+    - 9
+    - 9
+  - name: SRAM8
+    bit_range:
+    - 8
+    - 8
+  - name: SRAM7
+    bit_range:
+    - 7
+    - 7
+  - name: SRAM6
+    bit_range:
+    - 6
+    - 6
+  - name: SRAM5
+    bit_range:
+    - 5
+    - 5
+  - name: SRAM4
+    bit_range:
+    - 4
+    - 4
+  - name: SRAM3
+    bit_range:
+    - 3
+    - 3
+  - name: SRAM2
+    bit_range:
+    - 2
+    - 2
+  - name: SRAM1
+    bit_range:
+    - 1
+    - 1
+  - name: SRAM0
+    bit_range:
+    - 0
+    - 0
+  side_effects: null
+- id: AUXCTRL
+  address_offset: 20
+  size: 32
+  access: READ_WRITE
+  reset_value: 0
+  fields:
+  - name: AUXCTRL
+    bit_range:
+    - 7
+    - 0
+    description: '* Bits 7:3: Reserved * Bit 2: Set to mask OTP power analogue power supply detection from resetting OTP controller and PSM * Bit 1: When clear, the LPOSC output is XORed into the TRNG ROSC output as an additional, uncorrelated entropy source. When set, this behaviour is disabled. * Bit 0: Force POWMAN clock to switch to LPOSC, by asserting its WDRESET input. This must be set before initiating a watchdog reset of the RSM from a stage that includes CLOCKS, if POWMAN is running from clk_ref at the point that the watchdog reset takes place. Otherwise, the short pulse generated on clk_ref by the reset of the CLOCKS block may affect POWMAN register state.'
+  side_effects: null
+interrupts: null
+timing: null

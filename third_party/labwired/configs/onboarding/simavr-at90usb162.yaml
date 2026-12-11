@@ -1,0 +1,39 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: simavr-at90usb162
+description: >-
+  AT90USB162 (Atmel AVR). Imported profile measured for bounded AVR8 execution
+  and GPIOB only. Other peripheral ranges are omitted from this profile.
+  Memory geometry: flash 16KB @ 0x0, ram 512B @ 0x100.
+family: Atmel AVR
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize hardware...\n\
+  \    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 0
+verified: false
+system: systems/onboarding/simavr-at90usb162.yaml
+validation:
+  method: renode-onboarding-exact-import-smoke
+  reason: bounded AVR8 execution and GPIOB (PB0 output) only; ideal rail assumed; whole platform remains unverified
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    avr8_cpu_sram_smoke: true
+    gpio: true
+    whole_platform: false
+    other_peripherals: false
+    board_io: true
+  timestamp_utc: '2026-11-08T00:30:00Z'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/simavr-at90usb162.validation.md
+provenance:
+  source: simavr
+  repo: https://github.com/buserror/simavr
+  commit: 5b08da60497f7564f50941f74a549fe2851db030
+  path: simavr/cores/sim_usb162.c
+  kind: core-model
+  license: GPL-3.0
+  retrieved: '2026-10-18'

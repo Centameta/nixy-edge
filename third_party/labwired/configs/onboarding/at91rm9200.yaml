@@ -1,0 +1,23 @@
+name: at91rm9200
+description: 'Imported Microchip (Atmel) AT91RM9200 (ARM920T, ARMv4T). The measured subset runs on the ARM926EJ-S CPU model Renode uses for this part, from the 0x30000-byte internal memory at 0x00000000, and exercises polled TX on the Debug Unit (DBGU). The ARM920T itself, AIC, system timer, PMC, PIO, SDRAM and other peripherals are not modeled.'
+url: https://www.microchip.com/en-us/product/AT91RM9200
+family: Microchip AT91
+code_example: "/* LabWired Hardware Initialization */\nint main(void) {\n    // Initialize\
+  \ hardware...\n    while(1) {\n        // Idle loop\n    }\n    return 0;\n}"
+pass_rate: 100
+verified: true
+system: systems/onboarding/at91rm9200.yaml
+validation:
+  method: ci-arm-fixture-simulation
+  reason: simulation-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    simulation: true
+  timestamp_utc: '2026-10-18T14:39:50.628928+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/at91rm9200.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py
+  parse_fallbacks:
+  - flash=internalmemory

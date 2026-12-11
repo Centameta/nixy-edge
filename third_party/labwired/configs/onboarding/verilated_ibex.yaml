@@ -1,0 +1,18 @@
+name: verilated_ibex
+description: Auto-generated draft for verilated_ibex
+pass_rate: 100
+verified: false
+system: systems/onboarding/verilated_ibex.yaml
+validation:
+  method: ci-structural
+  reason: structural-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    flash_base_present: true
+    ram_base_present: true
+  timestamp_utc: '2026-10-18T14:40:36.864851+00:00'
+  run_url: ''
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/verilated_ibex.md
+provenance:
+  generated_by: scripts/onboard_hw_targets.py

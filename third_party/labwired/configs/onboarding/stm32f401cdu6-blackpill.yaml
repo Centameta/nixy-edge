@@ -1,0 +1,25 @@
+name: stm32f401cdu6-blackpill
+description: STMicroelectronics STM32F401CDU6 Black Pill ARM Cortex-M4 board with
+  384KB Flash, 96KB RAM, and active-low PC13 LED. The imported profile lists modeled
+  RCC, GPIO, SysTick, USART, I2C, SPI, timer, ADC, and EXTI blocks; unmodeled DMA,
+  USB OTG, SDIO, RTC, watchdog, and support windows are omitted. Physical validation
+  is ST-Link USB/SWD sanity only; UART output is simulation evidence.
+family: STM32F4
+url: https://www.st.com/en/microcontrollers-microprocessors/stm32f401cd.html
+code_example: "/* LabWired STM32F401 simulation smoke */\nint main(void) {\n    /*\
+  \ Firmware emits OK on simulated USART2 and I2C_OK after I2C1 register smoke. */\n\
+  \    for (;;) {}\n}"
+pass_rate: 100
+verified: false
+system: systems/onboarding/stm32f401cdu6-blackpill.yaml
+validation:
+  method: ci-structural
+  reason: structural-ok
+  checks:
+    system_manifest: true
+    chip_descriptor: true
+    flash_base_present: true
+    ram_base_present: true
+  timestamp_utc: '2026-06-09T13:16:44.019474+00:00'
+  run_url: https://github.com/w1ne/labwired-core/actions/runs/27208642377/attempts/1
+  artifacts_url: https://github.com/w1ne/labwired-core/blob/main/docs/boards/stm32f401cdu6-blackpill.md

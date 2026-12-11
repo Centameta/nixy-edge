@@ -1,0 +1,9 @@
+name: "adxl345-sensor-lab"
+chip: "../chips/stm32f103.yaml"
+external_devices:
+  - id: "adxl345"
+    type: "adxl345"
+    connection: "i2c1"
+    config:
+      i2c_address: 0x53
+board_io: []

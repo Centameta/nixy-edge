@@ -1,0 +1,117 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: efr32mg1
+arch: arm
+# Renode silabs/efr32/efr32mg1.repl: cpuType "cortex-m4f".
+core: cortex-m4f
+# Mapped: the memory map, USART0, the Series-1 GPIO ports and TIMER0/TIMER1,
+# all exercised by the exact-system smoke. Everything else in the repl
+# (LDMA, CMU, I2C, LEUART, RTCC, GPCRC, ...) is omitted: no model behind it.
+# 32 KiB SRAM at 0x20000000 (Renode efr32mg1.repl `sram` size 0x8000).
+flash:
+  base: 0
+  size: 262144B
+ram:
+  base: 0x20000000
+  size: 32768B
+peripherals:
+- id: usart0
+  type: efr32_usart
+  bus: sysbus
+  base_address: 0x40010000
+  size: 1KB
+# Series-1 GPIO ports A..F. Renode maps EFR32_GPIOPort @ 0x4000A000; the
+# per-port GPIO_P_TypeDef sits at a 0x30 stride (Gecko SDK v4.4.0
+# efr32mg1p_gpio_p.h: no DOUTSET/DOUTCLR, OVTDIS @0x28; efr32mg1p_gpio.h
+# _GPIO_P_CTRL_RESETVALUE 0x00500050) — identical to EFM32PG1B, so the
+# `efm32s1_gpioport` model is reused. The block head from 0x4000A400 (EXTI,
+# ROUTE, INSENSE, EM4 wake) is NOT mapped: no model behind it.
+- id: gpioa
+  type: efm32s1_gpioport
+  base_address: 0x4000A000
+  size: 48B
+- id: gpiob
+  type: efm32s1_gpioport
+  base_address: 0x4000A030
+  size: 48B
+- id: gpioc
+  type: efm32s1_gpioport
+  base_address: 0x4000A060
+  size: 48B
+- id: gpiod
+  type: efm32s1_gpioport
+  base_address: 0x4000A090
+  size: 48B
+- id: gpioe
+  type: efm32s1_gpioport
+  base_address: 0x4000A0C0
+  size: 48B
+- id: gpiof
+  type: efm32s1_gpioport
+  base_address: 0x4000A0F0
+  size: 48B
+# TIMER0/TIMER1 at 0x40018000/0x40018400 (Renode EFR32_Timer, 16-bit).
+# Series-1 layout (efr32mg1p_timer.h: IF/IFS/IFC/IEN at 0x0C..0x18), same as
+# EFM32PG1B, so `efm32s1_timer` is reused. IRQs: Gecko SDK TIMER0_IRQn 10,
+# TIMER1_IRQn 18, as in the repl. Counts CPU cycles / 2^PRESC; the CMU
+# HFPERCLKEN0 gate is not modelled.
+- id: timer0
+  type: efm32s1_timer
+  base_address: 0x40018000
+  size: 1KB
+  irq: 10
+- id: timer1
+  type: efm32s1_timer
+  base_address: 0x40018400
+  size: 1KB
+  irq: 18
+# Series-1 ADC0 at 0x40002000 (Gecko SDK v4.4.0 efr32mg1p132f256gm48.h ADC0_BASE,
+# ADC0_IRQn 14; efr32mg1p_adc.h ADC_TypeDef). Single conversions on the
+# APORT pads below; see `efm32s1_adc` for what is refused.
+- id: adc0
+  type: efm32s1_adc
+  base_address: 0x40002000
+  size: 1KB
+  irq: 14
+  config:
+    family: xg1
+# ADC0 APORT pads of the QFN48 package (EFR32MG1 data sheet Rev. 0.9,
+# Table 6.6 "APORT Client Map", ADC0 rows; Table 6.2 "GPIO Pinout").
+# `channel` is the efm32s1_adc input: CHn of APORT1/2 is n, CHn of APORT3/4
+# is 32 + n (PA0 = APORT3XCH8 = 40, PF0 = APORT1XCH16 = 16).
+analog_pins:
+  PA0: { peripheral: adc0, channel: 40 }
+  PA1: { peripheral: adc0, channel: 41 }
+  PA2: { peripheral: adc0, channel: 42 }
+  PA3: { peripheral: adc0, channel: 43 }
+  PA4: { peripheral: adc0, channel: 44 }
+  PA5: { peripheral: adc0, channel: 45 }
+  PB11: { peripheral: adc0, channel: 59 }
+  PB12: { peripheral: adc0, channel: 60 }
+  PB13: { peripheral: adc0, channel: 61 }
+  PB14: { peripheral: adc0, channel: 62 }
+  PB15: { peripheral: adc0, channel: 63 }
+  PC6: { peripheral: adc0, channel: 6 }
+  PC7: { peripheral: adc0, channel: 7 }
+  PC8: { peripheral: adc0, channel: 8 }
+  PC9: { peripheral: adc0, channel: 9 }
+  PC10: { peripheral: adc0, channel: 10 }
+  PC11: { peripheral: adc0, channel: 11 }
+  PD10: { peripheral: adc0, channel: 34 }
+  PD11: { peripheral: adc0, channel: 35 }
+  PD12: { peripheral: adc0, channel: 36 }
+  PD13: { peripheral: adc0, channel: 37 }
+  PD14: { peripheral: adc0, channel: 38 }
+  PD15: { peripheral: adc0, channel: 39 }
+  PF0: { peripheral: adc0, channel: 16 }
+  PF1: { peripheral: adc0, channel: 17 }
+  PF2: { peripheral: adc0, channel: 18 }
+  PF3: { peripheral: adc0, channel: 19 }
+  PF4: { peripheral: adc0, channel: 20 }
+  PF5: { peripheral: adc0, channel: 21 }
+  PF6: { peripheral: adc0, channel: 22 }
+  PF7: { peripheral: adc0, channel: 23 }

@@ -1,0 +1,22 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+# Renode `sam_e70` platform system (configs/chips/onboarding/sam_e70.yaml:
+# USART0-2, UART0-4, CHIPID, PMC, PIOA-E, WDT, RSTC, EEFC, AFEC0/1, L1 cache).
+# Renode's repl is a bare SoC: no board LEDs or buttons are wired, so none are
+# declared here. The firmware console is USART1 (the Xplained EDBG virtual
+# COM port). No `debug_uart` is set on purpose: the test runner then captures
+# every UART, so the smoke can assert the lines USART0/2 and UART0-4 send.
+name: sam_e70
+chip: ../../chips/onboarding/sam_e70.yaml
+cpu_hz: 12000000
+external_devices:
+  # External smoke fixture on AFEC0 input 0 (PD30, AFE0_AD0).
+  - id: pot_afec0_ad0
+    type: potentiometer
+    connection: afec0
+    config:
+      channel: 0

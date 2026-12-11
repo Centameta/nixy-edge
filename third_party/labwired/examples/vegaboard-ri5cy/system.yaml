@@ -1,0 +1,9 @@
+# LabWired - Vega board (RI5CY) example system
+#
+# This smoke exercises the shipped Vega RI5CY profile. The Renode onboarding
+# lane separately checks the narrowed imported profile under configs/*/onboarding.
+name: "vegaboard-ri5cy"
+chip: "../../configs/chips/vegaboard-ri5cy.yaml"
+debug_uart: "lpuart0"
+external_devices: []
+board_io: []

@@ -1,0 +1,33 @@
+# LabWired - Firmware Simulation Platform
+# Copyright (C) 2026 Andrii Shylenko
+#
+# This software is released under the MIT License.
+# See the LICENSE file in the project root for full license information.
+
+name: simavr-at90usb162
+arch: avr
+core: avr8
+flash:
+  base: 0
+  size: 16KB
+ram:
+  base: 256
+  size: 512B
+peripherals:
+  # This bounded smoke claims only GPIOB. PINB/DDRB/PORTB sit at 0x23..0x25 as
+  # on the ATmega328P; the CPU owns them and mirrors them to this window.
+  # Ports C and D are kept by the CPU but not mapped or claimed. The USB
+  # device controller, USART1, SPI, timers, analog comparator, pull-ups,
+  # interrupts, EEPROM and the watchdog remain outside this profile.
+  - id: portb
+    type: avr_gpio
+    base_address: 0x00010023
+    size: 3
+provenance:
+  source: simavr
+  repo: https://github.com/buserror/simavr
+  commit: 5b08da60497f7564f50941f74a549fe2851db030
+  path: simavr/cores/sim_usb162.c
+  kind: core-model
+  license: GPL-3.0
+  retrieved: '2026-10-18'
