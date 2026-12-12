@@ -8,7 +8,8 @@ session transcript or a second backlog.
 
 ## 1. Organize by what a component does, not by compiler target
 
-Use one Cargo workspace with separate native, WASM, and Cortex-M checks.
+Use one root Cargo workspace for Nixy Edge, with separate native, WASM,
+and Cortex-M checks.
 `apps/` contains programs running on an OS or in a browser. `firmware/`
 contains code running directly on the STM32. `crates/` is for shared Rust
 libraries, and `hosts/` describes how to deploy and run software. A Pi
@@ -20,6 +21,17 @@ configuration.
 Keep planned entry points visible as source placeholders. Register a Cargo
 package when it has working code and a clear purpose, not just to mirror
 every box in the blueprint.
+
+Keep LabWired source in `third_party/labwired` as a Git subtree, with its own
+Cargo workspace and lockfile. This supersedes building from a sibling
+checkout: the full engine source for our bench travels with Nixy Edge
+without making upstream packages root workspace members. The browser
+Circuit Lab takes optional path dependencies on the configuration, core,
+and ELF loader libraries. These are resolved in the root lockfile but not
+compiled by the ordinary dashboard or native product builds. The native
+LabWired CLI and reference firmware still build with the LabWired lockfile.
+Use [Rust xtask commands](development.md#running-the-headless-circuit-lab-reference)
+for cross-workspace checks and review subtree updates separately.
 
 ## 2. Simulate the node; run the real gateway and server
 
@@ -100,7 +112,7 @@ dependency install or a claim that the component is already integrated.
 | In use | [Tokio](https://tokio.rs/), [Zenoh](https://github.com/eclipse-zenoh/zenoh), [Axum](https://github.com/tokio-rs/axum), [Leptos](https://github.com/leptos-rs/leptos) | Keep the native async runtime and transport, fleet and bench HTTP services, and browser WASM UI. Keep browser controls and fleet operations separate. |
 | In use | [Serde](https://serde.rs/) and [Postcard](https://github.com/jamesmunns/postcard) | Keep the versioned bench codec allocation-free and `no_std`. Field adapters can use different wire formats. |
 | Selected for gateway spool (M1) | [Turso Database](https://github.com/tursodatabase/turso) | Use the `turso` crate for the embedded Rust engine, not `libsql` or the standard SQLx SQLite driver. Verify transactions and restart durability on the Pi before relying on the spool. Fleet storage remains open; do not assume Turso's experimental PostgreSQL frontend is a drop-in replacement. Nixy Edge owns source identity, spool limits, idempotent writes, and acknowledgment after commit. |
-| Selected for M2 | [Embassy](https://github.com/embassy-rs/embassy), [probe-rs](https://probe.rs/), and [Centameta's LabWired fork](https://github.com/Centameta/labwired) | Use Embassy on the [NUCLEO-F103RB with BME280](../firmware/stm32-node/README.md), probe-rs for physical debugging, and LabWired as a pinned development CLI for firmware tests, not a Cargo dependency. Keep the gateway native in the local bench and use a physical Raspberry Pi for hardware validation. |
+| Selected for M2 | [Embassy](https://github.com/embassy-rs/embassy), [probe-rs](https://probe.rs/), and [Centameta's LabWired fork](https://github.com/Centameta/labwired) | Use Embassy on the [NUCLEO-F103RB with BME280](../firmware/stm32-node/README.md), probe-rs for physical debugging, and the in-tree LabWired CLI for firmware tests, not a root Cargo dependency. Keep the gateway native in the local bench and use a physical Raspberry Pi for hardware validation. |
 | Selected when diagnostics need export | [tracing](https://github.com/tokio-rs/tracing) and [OpenTelemetry Rust](https://opentelemetry.io/docs/languages/rust/) | Instrument native services with tracing; add OpenTelemetry export when an operating environment needs collection across processes or hosts. Keep diagnostics separate from product telemetry. |
 
 Keep the remaining Rust options conditional rather than adding dependencies

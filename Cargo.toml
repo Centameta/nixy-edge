@@ -6,10 +6,11 @@ members = [
     "apps/edge-gateway",
     "apps/fleet-server",
     "apps/node-sim",
-    "bench/circuit-lab",
     "crates/wire-protocol",
     "firmware/stm32-node",
+    "xtask",
 ]
+exclude = ["third_party/labwired"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

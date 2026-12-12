@@ -28,28 +28,59 @@ dashboard separately from the native bench.
 
 ## Running the headless Circuit Lab reference
 
-This check needs no browser, gateway, or physical board. Use the same
-[pinned LabWired checkout and CLI build](../firmware/stm32-node/README.md#run-the-firmware-smoke-test)
-as the STM32 smoke test. From that checkout, build the RC reference firmware:
+From the Nixy Edge root:
 
 ```sh
-rustup target add thumbv7em-none-eabi
-cargo build --locked -p rc-oscilloscope-lab --release --target thumbv7em-none-eabi
+cargo xtask circuit-check
+cargo xtask firmware-check
 ```
 
-From the Nixy Edge root, point the Rust runner at that checkout and a new
-output directory whose parent exists:
+These commands build the CLI from the in-tree LabWired workspace and build
+the corresponding firmware with locked dependencies. Neither needs a
+separate checkout, browser, gateway, or physical board. The LabWired
+workspace retains its own lockfile; `xtask` uses the root toolchain and
+writes build artifacts to `target/labwired-build`.
+
+The circuit check verifies the 0.8–1.2 ms RC time-constant window and the
+exported trace's ordered charge and discharge at 100 µs intervals. The
+firmware check verifies our STM32 telemetry packet. Both print a fresh run
+directory under `target/simulation-runs` containing `result.json` and
+`uart.log`; the circuit check also writes `waveform.csv`. Pass a new output
+directory as an optional final argument to choose its location explicitly.
+Neither check establishes hardware accuracy.
+
+## Running Circuit Lab in a browser
+
+From the repository root, with Trunk available:
 
 ```sh
-cargo run --locked -p circuit-lab-check -- /path/to/labwired target/circuit-rc
+cargo xtask circuit-web
+python3 -m http.server 8090 --bind 127.0.0.1 --directory target/circuit-web
 ```
 
-The runner checks LabWired's firmware assertions, including the 0.8–1.2 ms
-RC rise-time window, and checks the exported voltage trace for ordered
-charge/discharge at 100 µs intervals. Agents can use the runner exit status
-and read `result.json`, `uart.log`, and `waveform.csv` in the output directory.
-The eventual browser view should run the same model and compare against this
-reference in simulation time. This is not a hardware accuracy check.
+Open [Circuit Lab](http://127.0.0.1:8090/). **Run** starts or resumes the
+fixed STM32F401 RC scenario, **Pause** freezes the simulation, and **Reset**
+rebuilds the machine and clears the trace. A run ends at 40 ms of simulated
+time. Download the waveform CSV when paused or complete.
+
+Trunk builds a standalone Rust/WASM page. After loading, simulation runs
+in the browser without the fleet server, bench controller, or a hardware
+connection. `circuit-web` and `circuit-check` build the same firmware, and
+the browser embeds the same system and chip manifests. After a change to
+LabWired, compare the completed browser CSV with the native `waveform.csv`
+at matching timestamps: expect 401 browser samples at 100 µs intervals and
+no more than 1 µV difference per sample over 0–40 ms.
+
+### Updating the LabWired subtree
+
+The initial import under `third_party/labwired` is
+[`4b5288d`](https://github.com/Centameta/labwired/tree/4b5288d0466054f46aeeaee12242a4014f073edb).
+On an update branch, fetch the desired commit from the Centameta fork and
+use `git subtree merge --prefix=third_party/labwired --squash` with its
+verified full SHA, not `FETCH_HEAD`. Verify the subtree metadata and run
+both headless checks before merging the update. Keep Nixy Edge scenarios
+and UI outside the subtree. LabWired's optional IO-Link gitlink is inherited
+from upstream; these checks do not initialize or require it.
 
 ## Running the local bench
 

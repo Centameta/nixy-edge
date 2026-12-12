@@ -18,9 +18,10 @@ were chosen.
 ## Component boundaries
 
 The [repository layout](../README.md#monorepo-layout) separates runnable
-software, shared Rust libraries, board firmware, and host deployment. Use one
-Cargo workspace, but build native services, WASM, and Cortex-M packages for
-their own targets.
+software, shared Rust libraries, board firmware, and host deployment. Build
+native services, WASM, and Cortex-M packages for their own targets in the
+root Cargo workspace. LabWired lives in the same repository as a separate
+workspace; `cargo xtask` orchestrates checks that use both.
 
 - The Pi gateway owns local buffering and replay. It saves readings
   independently of Zenoh and keeps them until the server acknowledges durable
@@ -137,10 +138,11 @@ declare the connections that matter to a scenario, such as a sensor pin,
 mounting location, or thermal contact. Keep design changes reviewable.
 
 Use the [headless RC reference](development.md#running-the-headless-circuit-lab-reference)
-for agents and CI environments without a screen. Reuse its LabWired engine,
-firmware, and circuit model in the planned Rust/WASM Circuit Lab view. Check
-browser waveforms against the native reference on simulation time before adding
-interactive circuits. Do not require a browser for native scenario runs.
+for agents and CI environments without a screen. The
+[Rust/WASM Circuit Lab](development.md#running-circuit-lab-in-a-browser)
+uses the same LabWired engine, firmware, and circuit model. Compare waveforms
+at matching simulation timestamps before adding interactive circuits.
+Native scenario runs do not require a browser.
 
 Start environmental simulation with one repeatable thermal scenario, without
 waiting for full CAD integration. Give it a virtual clock, explicit units,
