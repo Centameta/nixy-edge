@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+source bench/lib.sh
 bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 sim=http://127.0.0.1:8081
 dashboard=http://127.0.0.1:8082
@@ -19,10 +20,6 @@ cleanup() {
     rm -f -- "$log"
 }
 trap cleanup EXIT
-
-request() {
-    curl --noproxy '*' -fsS --max-time 2 "$@"
-}
 
 wait_for() {
     local url="$1" needle="$2" response deadline=$((SECONDS + 15))
