@@ -17,11 +17,16 @@ use tokio::{
 };
 use tower_http::services::{ServeDir, ServeFile};
 
-const HOST: &str = "127.0.0.1:8081";
-const ORIGIN: &str = "http://127.0.0.1:8081";
 const DASHBOARD_ADDR: &str = "127.0.0.1:8082";
 const DIST: &str = "apps/dashboard/dist";
 const LOG_LIMIT: usize = 24;
+
+const ALLOWED_HOSTS: &[&str] = &["127.0.0.1:8081", "localhost:8081", "[::1]:8081"];
+const ALLOWED_ORIGINS: &[&str] = &[
+    "http://127.0.0.1:8081",
+    "http://localhost:8081",
+    "http://[::1]:8081",
+];
 type Logs = Arc<Mutex<VecDeque<String>>>;
 type Bench = Arc<Mutex<[Component; 3]>>;
 type ApiError = (StatusCode, String);
@@ -171,16 +176,33 @@ async fn capture(pipe: impl AsyncRead + Unpin, logs: Logs) {
 }
 
 fn local_request(headers: &HeaderMap, mutation: bool) -> Result<(), ApiError> {
-    if headers.get(header::HOST).and_then(|v| v.to_str().ok()) == Some(HOST)
-        && (!mutation || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(ORIGIN))
-    {
-        Ok(())
-    } else {
-        Err((
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let host_idx = ALLOWED_HOSTS.iter().position(|&h| h == host);
+    if host_idx.is_none() {
+        return Err((
             StatusCode::FORBIDDEN,
             "Use the local simulator page.".into(),
-        ))
+        ));
     }
+
+    if mutation {
+        let origin = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if origin != ALLOWED_ORIGINS[host_idx.unwrap()] {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Use the local simulator page.".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn process_error(error: io::Error) -> ApiError {
@@ -235,7 +257,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !std::path::Path::new(&index).is_file() {
         return Err("Missing dashboard assets; run (cd apps/dashboard && trunk build --locked) from the repo root".into());
     }
-    let listener = TcpListener::bind(HOST).await?;
+    let listener = TcpListener::bind(ALLOWED_HOSTS[0]).await?;
     // Keep the routing fabric alive if a managed device is switched off.
     let router = zenoh::Config::from_file("bench/managed-router.json5")?;
     let _router = zenoh::open(router).await?;
@@ -249,7 +271,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .route("/api/components/{device}/power", post(power))
         .fallback_service(ServeDir::new(DIST))
         .with_state(Arc::new(Mutex::new(components)));
-    eprintln!("Simulator: {ORIGIN}/simulator");
+    eprintln!("Simulator: {}/simulator", ALLOWED_ORIGINS[0]);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
@@ -293,7 +315,19 @@ mod tests {
 
     #[test]
     fn read_with_local_host_and_no_origin_is_allowed() {
-        let headers = request_headers(Some(HOST), None);
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), None);
+        assert_eq!(local_request(&headers, false), Ok(()));
+    }
+
+    #[test]
+    fn read_with_localhost_host_and_no_origin_is_allowed() {
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), None);
+        assert_eq!(local_request(&headers, false), Ok(()));
+    }
+
+    #[test]
+    fn read_with_ipv6_loopback_host_and_no_origin_is_allowed() {
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), None);
         assert_eq!(local_request(&headers, false), Ok(()));
     }
 
@@ -309,37 +343,87 @@ mod tests {
         assert_forbidden(local_request(&headers, false));
         let headers = request_headers(Some("example.test"), None);
         assert_forbidden(local_request(&headers, false));
+        let headers = request_headers(Some("localhost:8082"), None);
+        assert_forbidden(local_request(&headers, false));
+        let headers = request_headers(Some("[::1]:8082"), None);
+        assert_forbidden(local_request(&headers, false));
     }
 
     #[test]
     fn mutation_with_matching_host_and_origin_is_allowed() {
-        let headers = request_headers(Some(HOST), Some(ORIGIN));
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), Some(ALLOWED_ORIGINS[0]));
+        assert_eq!(local_request(&headers, true), Ok(()));
+    }
+
+    #[test]
+    fn mutation_with_localhost_host_and_origin_is_allowed() {
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), Some(ALLOWED_ORIGINS[1]));
+        assert_eq!(local_request(&headers, true), Ok(()));
+    }
+
+    #[test]
+    fn mutation_with_ipv6_loopback_host_and_origin_is_allowed() {
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), Some(ALLOWED_ORIGINS[2]));
         assert_eq!(local_request(&headers, true), Ok(()));
     }
 
     #[test]
     fn mutation_without_origin_is_forbidden() {
-        let headers = request_headers(Some(HOST), None);
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), None);
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), None);
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), None);
         assert_forbidden(local_request(&headers, true));
     }
 
     #[test]
     fn mutation_with_foreign_origin_is_forbidden() {
-        let headers = request_headers(Some(HOST), Some("http://example.test"));
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), Some("http://example.test"));
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), Some("http://example.test"));
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), Some("http://example.test"));
         assert_forbidden(local_request(&headers, true));
     }
 
     #[test]
     fn mutation_with_null_origin_is_forbidden() {
-        let headers = request_headers(Some(HOST), Some("null"));
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), Some("null"));
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), Some("null"));
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), Some("null"));
+        assert_forbidden(local_request(&headers, true));
+    }
+
+    #[test]
+    fn mutation_with_cross_pair_host_origin_is_forbidden() {
+        // Host: 127.0.0.1:8081, Origin: http://localhost:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), Some(ALLOWED_ORIGINS[1]));
+        assert_forbidden(local_request(&headers, true));
+        // Host: 127.0.0.1:8081, Origin: http://[::1]:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[0]), Some(ALLOWED_ORIGINS[2]));
+        assert_forbidden(local_request(&headers, true));
+        // Host: localhost:8081, Origin: http://127.0.0.1:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), Some(ALLOWED_ORIGINS[0]));
+        assert_forbidden(local_request(&headers, true));
+        // Host: localhost:8081, Origin: http://[::1]:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[1]), Some(ALLOWED_ORIGINS[2]));
+        assert_forbidden(local_request(&headers, true));
+        // Host: [::1]:8081, Origin: http://127.0.0.1:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), Some(ALLOWED_ORIGINS[0]));
+        assert_forbidden(local_request(&headers, true));
+        // Host: [::1]:8081, Origin: http://localhost:8081
+        let headers = request_headers(Some(ALLOWED_HOSTS[2]), Some(ALLOWED_ORIGINS[1]));
         assert_forbidden(local_request(&headers, true));
     }
 
     #[test]
     fn mutation_with_matching_origin_but_wrong_host_is_forbidden() {
-        let headers = request_headers(Some("127.0.0.1:8082"), Some(ORIGIN));
+        let headers = request_headers(Some("127.0.0.1:8082"), Some(ALLOWED_ORIGINS[0]));
         assert_forbidden(local_request(&headers, true));
-        let headers = request_headers(None, Some(ORIGIN));
+        let headers = request_headers(None, Some(ALLOWED_ORIGINS[0]));
         assert_forbidden(local_request(&headers, true));
     }
 
