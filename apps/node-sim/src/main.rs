@@ -8,6 +8,8 @@ use std::{
 use wire_protocol::{Message, NodeId, Reading, RecordId, ReportingConfig, decode, encode};
 
 const RECORD_PREFIX_ENV: &str = "NIXY_RECORD_PREFIX";
+const NODE_ID_ENV: &str = "NIXY_NODE_ID";
+const INTERVAL_MS_ENV: &str = "NIXY_INTERVAL_MS";
 /// How long node-sim waits for an edge gateway subscriber at startup before
 /// publishing anyway.
 const SUBSCRIBER_WAIT: Duration = Duration::from_secs(3);
@@ -15,8 +17,10 @@ const SUBSCRIBER_WAIT: Duration = Duration::from_secs(3);
 const CONFIG_KEY: &str = "bench/nodes/config";
 /// Zenoh key carrying node-confirmed `AppliedConfig` messages back to the server.
 const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
-/// Fixed identity of the simulated bench node.
+/// Default identity of the simulated bench node (`NIXY_NODE_ID` unset).
 const NODE_ID: NodeId = NodeId([1; 16]);
+/// Default publish interval in milliseconds (`NIXY_INTERVAL_MS` unset).
+const DEFAULT_INTERVAL_MS: u64 = 1_000;
 
 /// Builds a boot-scoped record ID: the prefix occupies the high 8 bytes and
 /// the per-boot sequence occupies the low 8 bytes.
@@ -46,6 +50,81 @@ fn boot_prefix() -> Result<u64, Box<dyn Error + Send + Sync>> {
             Ok(elapsed.as_micros() as u64)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a 32-hex-character node ID into its 16-byte wire representation.
+fn parse_node_id(value: &str) -> Result<NodeId, String> {
+    let value = value.trim();
+    if value.len() != 32 {
+        return Err(format!(
+            "invalid {NODE_ID_ENV} value {value:?}: expected exactly 32 hex characters"
+        ));
+    }
+    let mut bytes = [0_u8; 16];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        match (hex_nibble(pair[0]), hex_nibble(pair[1])) {
+            (Some(high), Some(low)) => bytes[index] = (high << 4) | low,
+            _ => {
+                return Err(format!(
+                    "invalid {NODE_ID_ENV} value {value:?}: expected only hex characters"
+                ));
+            }
+        }
+    }
+    Ok(NodeId(bytes))
+}
+
+/// Parses a positive publish interval in milliseconds.
+fn parse_interval_ms(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let parsed: u64 = value.parse().map_err(|_| {
+        format!("invalid {INTERVAL_MS_ENV} value {value:?}: expected a positive integer")
+    })?;
+    if parsed == 0 {
+        return Err(format!(
+            "invalid {INTERVAL_MS_ENV} value {value:?}: expected a positive integer"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn interval_duration(interval_ms: u64) -> Duration {
+    Duration::from_millis(interval_ms)
+}
+
+fn env_var(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("invalid {name} value: not valid UTF-8"))
+        }
+    }
+}
+
+/// Resolves the node ID from an optional `NIXY_NODE_ID` value.
+fn resolve_node_id(value: Option<&str>) -> Result<NodeId, String> {
+    match value {
+        Some(value) => parse_node_id(value),
+        None => Ok(NODE_ID),
+    }
+}
+
+/// Resolves the publish interval from an optional `NIXY_INTERVAL_MS` value.
+fn resolve_interval_ms(value: Option<&str>) -> Result<u64, String> {
+    match value {
+        Some(value) => parse_interval_ms(value),
+        None => Ok(DEFAULT_INTERVAL_MS),
     }
 }
 
@@ -80,6 +159,8 @@ fn decide_config(node: NodeId, applied_revision: u32, desired: ReportingConfig) 
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let prefix = boot_prefix()?;
+    let node_id = resolve_node_id(env_var(NODE_ID_ENV)?.as_deref())?;
+    let interval_ms = resolve_interval_ms(env_var(INTERVAL_MS_ENV)?.as_deref())?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let config_subscriber = session.declare_subscriber(CONFIG_KEY).await?;
     let applied_publisher = session.declare_publisher(APPLIED_CONFIG_KEY).await?;
@@ -109,10 +190,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     }
     eprintln!(
-        "Publishing simulated STM32 readings once per second with record prefix {prefix:#018x}"
+        "Publishing simulated STM32 readings every {interval_ms} ms for node {node_id:?} with record prefix {prefix:#018x}"
     );
 
-    let mut cadence = tokio::time::interval(Duration::from_secs(1));
+    let mut cadence = tokio::time::interval(interval_duration(interval_ms));
     cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut applied_revision = 0_u32;
     let mut sequence = 1_u64;
@@ -122,7 +203,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let sample = sample?;
                 match decode(&sample.payload().to_bytes()) {
                     Ok(Message::DesiredConfig(desired)) => {
-                        match decide_config(NODE_ID, applied_revision, desired) {
+                        match decide_config(node_id, applied_revision, desired) {
                             ConfigDecision::Apply(config) => {
                                 cadence = tokio::time::interval(Duration::from_millis(
                                     u64::from(config.interval_ms.get()),
@@ -157,7 +238,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             _ = cadence.tick() => {
                 let message = Message::Telemetry(Reading {
-                    node: NODE_ID,
+                    node: node_id,
                     record: record_id(prefix, sequence),
                     temperature_centi_c: 2_000 + i16::try_from(sequence % 100)?,
                 });
@@ -213,6 +294,79 @@ mod tests {
         assert_eq!(parse_prefix("42").unwrap(), 42);
         assert_eq!(parse_prefix("0x2a").unwrap(), 42);
         assert!(parse_prefix("not-a-number").is_err());
+    }
+
+    #[test]
+    fn node_id_defaults_when_unset() {
+        assert_eq!(resolve_node_id(None).unwrap(), NODE_ID);
+        assert_eq!(NODE_ID.0, [1; 16]);
+    }
+
+    #[test]
+    fn node_id_can_be_overridden() {
+        let parsed = resolve_node_id(Some("000102030405060708090a0b0c0d0e0f")).unwrap();
+        assert_eq!(
+            parsed.0,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+            ]
+        );
+        let upper = parse_node_id("AABBCCDDEEFF00112233445566778899").unwrap();
+        assert_eq!(
+            upper.0,
+            [
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                0x88, 0x99
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_node_ids_are_rejected() {
+        for value in [
+            "",
+            "0101",
+            "010101010101010101010101010101",
+            "0101010101010101010101010101010101",
+            "0101010101010101010101010101010g",
+            "0101010101010101010101010101010z",
+        ] {
+            let error = parse_node_id(value).unwrap_err();
+            assert!(
+                error.contains(NODE_ID_ENV),
+                "error for {value:?} did not name {NODE_ID_ENV}: {error}"
+            );
+        }
+        assert!(resolve_node_id(Some("not-hex")).is_err());
+    }
+
+    #[test]
+    fn interval_defaults_when_unset() {
+        assert_eq!(resolve_interval_ms(None).unwrap(), 1_000);
+        assert_eq!(DEFAULT_INTERVAL_MS, 1_000);
+    }
+
+    #[test]
+    fn interval_can_be_overridden() {
+        assert_eq!(resolve_interval_ms(Some("250")).unwrap(), 250);
+        assert_eq!(parse_interval_ms(" 750 ").unwrap(), 750);
+    }
+
+    #[test]
+    fn invalid_intervals_are_rejected() {
+        for value in ["", "0", "abc", "-5", "1.5", "10ms"] {
+            let error = parse_interval_ms(value).unwrap_err();
+            assert!(
+                error.contains(INTERVAL_MS_ENV),
+                "error for {value:?} did not name {INTERVAL_MS_ENV}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn interval_ms_converts_to_duration() {
+        assert_eq!(interval_duration(1_000), Duration::from_secs(1));
+        assert_eq!(interval_duration(250), Duration::from_millis(250));
     }
 
     #[test]
