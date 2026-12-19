@@ -71,7 +71,7 @@ fn parse_node_id(value: &str) -> Result<NodeId, String> {
         ));
     }
     let mut bytes = [0_u8; 16];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         match (hex_nibble(pair[0]), hex_nibble(pair[1])) {
             (Some(high), Some(low)) => bytes[index] = (high << 4) | low,
             _ => {
