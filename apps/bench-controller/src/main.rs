@@ -259,3 +259,120 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use serde::de::IntoDeserializer;
+
+    fn request_headers(host: Option<&str>, origin: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(host) = host {
+            headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+        }
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        }
+        headers
+    }
+
+    fn parse_device(raw: &str) -> Result<Device, serde::de::value::Error> {
+        Device::deserialize(raw.into_deserializer())
+    }
+
+    fn assert_forbidden(result: Result<(), ApiError>) {
+        assert_eq!(
+            result,
+            Err((
+                StatusCode::FORBIDDEN,
+                "Use the local simulator page.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn read_with_local_host_and_no_origin_is_allowed() {
+        let headers = request_headers(Some(HOST), None);
+        assert_eq!(local_request(&headers, false), Ok(()));
+    }
+
+    #[test]
+    fn read_without_host_is_forbidden() {
+        let headers = request_headers(None, None);
+        assert_forbidden(local_request(&headers, false));
+    }
+
+    #[test]
+    fn read_with_wrong_host_is_forbidden() {
+        let headers = request_headers(Some("127.0.0.1:8082"), None);
+        assert_forbidden(local_request(&headers, false));
+        let headers = request_headers(Some("example.test"), None);
+        assert_forbidden(local_request(&headers, false));
+    }
+
+    #[test]
+    fn mutation_with_matching_host_and_origin_is_allowed() {
+        let headers = request_headers(Some(HOST), Some(ORIGIN));
+        assert_eq!(local_request(&headers, true), Ok(()));
+    }
+
+    #[test]
+    fn mutation_without_origin_is_forbidden() {
+        let headers = request_headers(Some(HOST), None);
+        assert_forbidden(local_request(&headers, true));
+    }
+
+    #[test]
+    fn mutation_with_foreign_origin_is_forbidden() {
+        let headers = request_headers(Some(HOST), Some("http://example.test"));
+        assert_forbidden(local_request(&headers, true));
+    }
+
+    #[test]
+    fn mutation_with_null_origin_is_forbidden() {
+        let headers = request_headers(Some(HOST), Some("null"));
+        assert_forbidden(local_request(&headers, true));
+    }
+
+    #[test]
+    fn mutation_with_matching_origin_but_wrong_host_is_forbidden() {
+        let headers = request_headers(Some("127.0.0.1:8082"), Some(ORIGIN));
+        assert_forbidden(local_request(&headers, true));
+        let headers = request_headers(None, Some(ORIGIN));
+        assert_forbidden(local_request(&headers, true));
+    }
+
+    #[test]
+    fn device_binary_names_match_the_bench_binaries() {
+        assert_eq!(Device::Node.binary(), "node-sim");
+        assert_eq!(Device::Gateway.binary(), "edge-gateway");
+        assert_eq!(Device::Server.binary(), "fleet-server");
+    }
+
+    #[test]
+    fn device_indices_match_component_order() {
+        assert_eq!(Device::Node.index(), 0);
+        assert_eq!(Device::Gateway.index(), 1);
+        assert_eq!(Device::Server.index(), 2);
+    }
+
+    #[test]
+    fn device_deserializes_from_lowercase_names() {
+        assert!(matches!(parse_device("node"), Ok(Device::Node)));
+        assert!(matches!(parse_device("gateway"), Ok(Device::Gateway)));
+        assert!(matches!(parse_device("server"), Ok(Device::Server)));
+    }
+
+    #[test]
+    fn device_rejects_non_lowercase_names() {
+        for raw in [
+            "Node", "NODE", "Gateway", "GATEWAY", "Server", "SERVER", "node-sim", "",
+        ] {
+            assert!(
+                parse_device(raw).is_err(),
+                "expected {raw:?} to be rejected"
+            );
+        }
+    }
+}
