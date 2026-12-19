@@ -17,6 +17,9 @@ cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-e
 cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
 cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/dashboard && trunk build --locked)
+cargo xtask circuit-check
+cargo xtask firmware-check
+cargo xtask circuit-web
 bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 ```
