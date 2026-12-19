@@ -89,6 +89,15 @@ first two readings via HTTP using `curl`, then stops the processes. Pass
 `--dashboard` after building the dashboard to check that its HTML is served.
 Run one bench per machine at a time; the Zenoh router uses TCP port `17447`.
 
+`bash bench/check-config.sh` exercises the remote reporting-interval path.
+The fleet server publishes desired configurations on the Zenoh key
+`bench/nodes/config`; `node-sim` applies higher revisions and confirms them on
+`bench/nodes/config-applied`. `POST /config` accepts
+`{"node":[u8;16],"revision":u32,"interval_ms":u32}` and `GET /config` lists
+only node-confirmed applied configurations. The check verifies that a desired
+interval changes node cadence and that a stale revision neither appears as
+applied nor changes cadence.
+
 Build from the repository root:
 
 ```sh

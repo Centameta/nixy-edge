@@ -5,18 +5,26 @@ use std::error::Error;
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
-    let upstream = session.declare_publisher("bench/gateway/telemetry").await?;
-    // Don't signal readiness to the node until the server can receive the first reading.
-    let matching = upstream.matching_listener().await?;
-    if !upstream.matching_status().await?.matching() {
-        eprintln!("Waiting for the fleet server to subscribe");
-        while !matching.recv_async().await?.matching() {}
-    }
+    // Accept node telemetry before an upstream subscriber exists so collection
+    // does not depend on the fleet server being reachable at gateway startup.
     let nodes = session.declare_subscriber("bench/nodes/telemetry").await?;
+    let upstream = session.declare_publisher("bench/gateway/telemetry").await?;
     eprintln!("Relaying node telemetry");
 
+    let mut dropping = false;
     loop {
         let sample = nodes.recv_async().await?;
-        upstream.put(sample.payload().clone()).await?;
+        if upstream.matching_status().await?.matching() {
+            if dropping {
+                eprintln!("Fleet server subscribed; forwarding node telemetry again");
+                dropping = false;
+            }
+            upstream.put(sample.payload().clone()).await?;
+        } else if !dropping {
+            eprintln!(
+                "No fleet server subscribed to bench/gateway/telemetry; dropping node telemetry until the uplink is ready"
+            );
+            dropping = true;
+        }
     }
 }
