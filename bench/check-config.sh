@@ -2,35 +2,11 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+source bench/lib.sh
 cargo build --locked --bins
 bin_dir="${CARGO_TARGET_DIR:-target}/debug"
-logs="$(mktemp -d)"
-pids=()
-
-cleanup() {
-    local status=$?
-    if ((${#pids[@]})); then
-        kill "${pids[@]}" 2>/dev/null || true
-        wait "${pids[@]}" 2>/dev/null || true
-    fi
-    if ((status != 0)); then
-        for log in "$logs/gateway.log" "$logs/server.log" "$logs/node.log"; do
-            if [[ -f "$log" ]]; then
-                printf '\n--- %s ---\n' "$log" >&2
-                cat "$log" >&2
-            fi
-        done
-    fi
-    rm -rf -- "$logs"
-}
-trap cleanup EXIT
-
-start() {
-    local log="$1" config="$2"
-    shift 2
-    ZENOH_CONFIG="$config" "$@" >"$logs/$log.log" 2>&1 &
-    pids+=("$!")
-}
+setup_logs
+bench_exit_context="before the config check finished"
 
 start gateway bench/gateway.json5 "$bin_dir/edge-gateway"
 start server bench/client.json5 "$bin_dir/fleet-server" 127.0.0.1:0
@@ -38,24 +14,11 @@ start node bench/client.json5 env NIXY_RECORD_PREFIX=0 "$bin_dir/node-sim"
 
 node='[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
 
-request() {
-    curl --noproxy '*' --fail --silent --max-time 2 "$@"
-}
-
-check_processes() {
-    for pid in "${pids[@]}"; do
-        if ! kill -0 "$pid" 2>/dev/null; then
-            echo "Bench process $pid exited before the config check finished" >&2
-            exit 1
-        fi
-    done
-}
-
 deadline=$((SECONDS + 30))
 addr=""
 while ((SECONDS < deadline)); do
     check_processes
-    addr="$(sed -n 's/^Fleet HTTP API listening on //p' "$logs/server.log")"
+    addr="$(fleet_addr)"
     if [[ -n "$addr" ]] &&
         grep -Fq 'Listening for reporting config on bench/nodes/config' "$logs/node.log" &&
         grep -Fq 'Publishing simulated STM32 readings' "$logs/node.log"; then
