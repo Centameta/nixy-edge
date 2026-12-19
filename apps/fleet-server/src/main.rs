@@ -39,97 +39,92 @@ const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
 type SharedHistory = Arc<Mutex<History>>;
 type SharedConfig = Arc<Mutex<ConfigState>>;
 
-/// Resolves the repository root directory.
+/// Relative components from the repository root to the built dashboard assets.
+const DASHBOARD_DIST: [&str; 3] = ["apps", "dashboard", "dist"];
+
+/// Returns `<repo_root>/apps/dashboard/dist`.
+fn dashboard_dir_for(repo_root: &Path) -> PathBuf {
+    repo_root
+        .join(DASHBOARD_DIST[0])
+        .join(DASHBOARD_DIST[1])
+        .join(DASHBOARD_DIST[2])
+}
+
+/// Resolves the repository root from an explicit `NIXY_ROOT` value, the
+/// executable path and the compile-time manifest directory.
 ///
 /// Precedence:
-/// 1. `NIXY_ROOT` environment variable (if set and non-empty)
-/// 2. Parent of the directory containing the current executable (for installed binaries)
-/// 3. `CARGO_MANIFEST_DIR` at compile time (for `cargo run` from the repo root)
-fn resolve_repo_root_inner(override_root: Option<&Path>) -> Result<PathBuf, String> {
-    // 1. Explicit override via environment variable (if no test override provided).
-    if let Some(root) = override_root {
+/// 1. `NIXY_ROOT` when set and non-empty; it must be an absolute path.
+/// 2. The repository root derived from the executable path
+///    (`<repo>/target/<profile>/fleet-server`) when that root contains the
+///    dashboard assets.
+/// 3. The repository root derived from `CARGO_MANIFEST_DIR`
+///    (`<repo>/apps/fleet-server`), which covers `cargo run` and `cargo test`.
+fn resolve_repo_root_with(
+    env_override: Option<&str>,
+    exe_path: Option<&Path>,
+    manifest_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(root) = env_override.filter(|value| !value.is_empty()) {
         let path = PathBuf::from(root);
-        if path.is_absolute() {
-            return Ok(path);
+        if !path.is_absolute() {
+            return Err(format!(
+                "{NIXY_ROOT_ENV} must be an absolute path, got: {}",
+                path.display()
+            ));
         }
-        return Err(format!(
-            "{} must be an absolute path, got: {}",
-            NIXY_ROOT_ENV,
-            path.display()
-        ));
-    }
-    // 2. Explicit override via NIXY_ROOT environment variable.
-    if let Ok(root) = std::env::var(NIXY_ROOT_ENV)
-        && !root.is_empty()
-    {
-        let path = PathBuf::from(&root);
-        if path.is_absolute() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "{} must be an absolute path, got: {}",
-            NIXY_ROOT_ENV,
-            path.display()
-        ));
+        return Ok(path);
     }
 
-    // 3. Derive from the current executable's location.
-    // For a binary installed under <repo>/target/.../fleet-server, the repo root
-    // is the great-grandparent of the executable (target/<profile>/fleet-server -> target/<profile> -> target -> repo).
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(repo_root) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-        && repo_root
-            .join("apps")
-            .join("dashboard")
-            .join("dist")
-            .exists()
+    if let Some(exe) = exe_path
+        && let Some(repo_root) = exe.parent().and_then(Path::parent).and_then(Path::parent)
+        && dashboard_dir_for(repo_root).is_dir()
     {
         return Ok(repo_root.to_path_buf());
     }
 
-    // 4. Fall back to the compile-time manifest directory.
-    // This works when running via `cargo run` from the repo root.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir
-        .join("apps")
-        .join("dashboard")
-        .join("dist")
-        .exists()
-    {
-        return Ok(manifest_dir);
-    }
-
-    // As a last resort, return the manifest dir anyway; the dashboard check below
-    // will produce a clear error with the resolved path.
-    Ok(manifest_dir)
+    // `CARGO_MANIFEST_DIR` points at `<repo>/apps/fleet-server`; the repository
+    // root is two levels above it.
+    Ok(manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| manifest_dir.to_path_buf(), Path::to_path_buf))
 }
 
-/// Public resolver that reads `NIXY_ROOT` from the environment.
-pub(crate) fn resolve_repo_root() -> Result<PathBuf, String> {
-    resolve_repo_root_inner(None)
+/// Resolves the repository root using the process environment.
+fn resolve_repo_root() -> Result<PathBuf, String> {
+    let env_override = std::env::var(NIXY_ROOT_ENV).ok();
+    let exe = std::env::current_exe().ok();
+    resolve_repo_root_with(
+        env_override.as_deref(),
+        exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
 }
 
-/// Builds the absolute path to the dashboard `dist` directory and verifies it exists.
-fn resolve_dashboard_dir() -> Result<PathBuf, String> {
-    let repo_root = resolve_repo_root()?;
-    let dashboard_dir = repo_root.join("apps").join("dashboard").join("dist");
+/// Builds the absolute dashboard `dist` path under `repo_root` and verifies it
+/// is an existing directory, naming the resolved path in the error otherwise.
+fn resolve_dashboard_dir_with(repo_root: &Path) -> Result<PathBuf, String> {
+    let dashboard_dir = dashboard_dir_for(repo_root);
     if !dashboard_dir.exists() {
         return Err(format!(
-            "Dashboard directory not found at {} (repo root resolved to {})",
+            "dashboard directory not found at {} (repository root resolved to {}); set {NIXY_ROOT_ENV} to the repository root",
             dashboard_dir.display(),
             repo_root.display()
         ));
     }
     if !dashboard_dir.is_dir() {
         return Err(format!(
-            "Dashboard path exists but is not a directory: {}",
+            "dashboard path is not a directory: {}",
             dashboard_dir.display()
         ));
     }
     Ok(dashboard_dir)
+}
+
+/// Resolves the absolute dashboard `dist` directory from the environment.
+fn resolve_dashboard_dir() -> Result<PathBuf, String> {
+    resolve_dashboard_dir_with(&resolve_repo_root()?)
 }
 
 #[derive(Default)]
@@ -397,6 +392,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !addr.ip().is_loopback() {
         return Err("the bench HTTP API must bind to a loopback address".into());
     }
+    // Resolve the dashboard assets before touching the network or Zenoh so a
+    // missing directory fails startup immediately with the resolved path.
+    let dashboard_dir = resolve_dashboard_dir()?;
     let history = match config.history_path {
         Some(path) => {
             let (store, loaded) = HistoryStore::open(&path, HISTORY_LIMIT)?;
@@ -412,7 +410,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         publisher: config_publisher,
         applied: BTreeMap::new(),
     }));
-    let dashboard_dir = resolve_dashboard_dir()?;
     let readings_app = Router::new()
         .route("/readings", get(readings))
         .with_state(Arc::clone(&history));
@@ -669,35 +666,112 @@ mod tests {
         assert_eq!(applied.get(&[2; 16]), Some(&other));
     }
 
-    #[test]
-    fn resolve_repo_root_prefers_env_override() {
-        // Use a temp directory as a fake repo root with the expected structure.
-        let temp = tempfile::tempdir().unwrap();
-        let apps_dashboard_dist = temp.path().join("apps").join("dashboard").join("dist");
-        std::fs::create_dir_all(&apps_dashboard_dist).unwrap();
+    /// Creates `<temp>/repo` with the dashboard and crate directories and
+    /// returns the fake repository root.
+    fn fake_repo_with_dashboard(temp: &tempfile::TempDir) -> PathBuf {
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("apps").join("dashboard").join("dist")).unwrap();
+        std::fs::create_dir_all(repo.join("apps").join("fleet-server")).unwrap();
         std::fs::write(
-            apps_dashboard_dist.join("index.html"),
+            repo.join("apps")
+                .join("dashboard")
+                .join("dist")
+                .join("index.html"),
             "<title>Nixy Edge Dashboard</title>",
         )
         .unwrap();
-
-        let root = resolve_repo_root_inner(Some(temp.path())).unwrap();
-        assert_eq!(root, temp.path().to_path_buf());
+        repo
     }
 
     #[test]
-    fn resolve_repo_root_rejects_relative_env_path() {
-        let err = resolve_repo_root_inner(Some(Path::new("relative/path"))).unwrap_err();
-        assert!(err.contains("must be an absolute path"));
-    }
-
-    #[test]
-    fn resolve_dashboard_dir_fails_with_clear_message_when_missing() {
+    fn nixy_root_env_override_wins_over_executable_and_manifest_paths() {
         let temp = tempfile::tempdir().unwrap();
-        let missing_root = temp.path().join("nonexistent");
-        // Inner resolver accepts absolute paths even if they don't exist yet;
-        // the dashboard existence check happens in resolve_dashboard_dir.
-        let root = resolve_repo_root_inner(Some(missing_root.as_ref())).unwrap();
-        assert_eq!(root, missing_root);
+        let env_repo = fake_repo_with_dashboard(&temp);
+        let exe = temp.path().join("other/target/debug/fleet-server");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let manifest_dir = temp.path().join("third/apps/fleet-server");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+
+        let resolved =
+            resolve_repo_root_with(Some(env_repo.to_str().unwrap()), Some(&exe), &manifest_dir)
+                .unwrap();
+        assert_eq!(resolved, env_repo);
+        assert_eq!(
+            resolve_dashboard_dir_with(&resolved).unwrap(),
+            env_repo.join("apps").join("dashboard").join("dist")
+        );
+    }
+
+    #[test]
+    fn nixy_root_rejects_relative_paths_and_ignores_empty_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fake_repo_with_dashboard(&temp);
+        let manifest_dir = repo.join("apps").join("fleet-server");
+
+        let err = resolve_repo_root_with(Some("relative/path"), None, &manifest_dir).unwrap_err();
+        assert!(err.contains(NIXY_ROOT_ENV), "error was: {err}");
+        assert!(err.contains("must be an absolute path"), "error was: {err}");
+
+        let resolved = resolve_repo_root_with(Some(""), None, &manifest_dir).unwrap();
+        assert_eq!(resolved, repo);
+    }
+
+    #[test]
+    fn executable_layout_resolves_repo_root_when_manifest_is_unrelated() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fake_repo_with_dashboard(&temp);
+        let exe = repo.join("target").join("debug").join("fleet-server");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let unrelated_manifest = temp.path().join("elsewhere/apps/fleet-server");
+
+        let resolved = resolve_repo_root_with(None, Some(&exe), &unrelated_manifest).unwrap();
+        assert_eq!(resolved, repo);
+    }
+
+    #[test]
+    fn manifest_dir_falls_back_to_repo_root_two_levels_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fake_repo_with_dashboard(&temp);
+        let manifest_dir = repo.join("apps").join("fleet-server");
+        // A test binary under target/debug/deps does not imply a repo root.
+        let exe = temp
+            .path()
+            .join("unrelated/target/debug/deps/fleet_server-test");
+
+        let resolved = resolve_repo_root_with(None, Some(&exe), &manifest_dir).unwrap();
+        assert_eq!(resolved, repo);
+        assert!(resolve_dashboard_dir_with(&resolved).is_ok());
+    }
+
+    #[test]
+    fn missing_dashboard_dir_error_names_the_resolved_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("empty-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let expected = repo.join("apps").join("dashboard").join("dist");
+
+        let err = resolve_dashboard_dir_with(&repo).unwrap_err();
+        assert!(err.contains(expected.to_str().unwrap()), "error was: {err}");
+        assert!(err.contains(repo.to_str().unwrap()), "error was: {err}");
+    }
+
+    #[test]
+    fn resolve_repo_root_locates_the_workspace_root() {
+        // Must not depend on built dashboard assets: CI runs `cargo test`
+        // before `trunk build`, so `apps/dashboard/dist` may not exist yet.
+        let root = resolve_repo_root().unwrap();
+        assert!(
+            root.join("Cargo.toml").is_file(),
+            "resolved root was: {}",
+            root.display()
+        );
+        assert!(
+            root.join("apps")
+                .join("fleet-server")
+                .join("Cargo.toml")
+                .is_file(),
+            "resolved root was: {}",
+            root.display()
+        );
     }
 }
