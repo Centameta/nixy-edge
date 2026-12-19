@@ -35,6 +35,30 @@ start() {
 
 start gateway bench/gateway.json5 "$bin_dir/edge-gateway"
 start server bench/client.json5 "$bin_dir/fleet-server" 127.0.0.1:0
+
+# Wait for the fleet server to bind before starting the node. The gateway now
+# accepts node telemetry before an upstream subscriber exists and drops
+# early samples, so starting the node first can lose the record-1 reading
+# that this check asserts on.
+addr=""
+for _ in {1..150}; do
+    for pid in "${pids[@]}"; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "Bench process $pid exited before telemetry arrived" >&2
+            exit 1
+        fi
+    done
+    addr="$(sed -n 's/^Fleet HTTP API listening on //p' "$logs/server.log")"
+    [[ -n "$addr" ]] && break
+    sleep 0.1
+done
+if [[ -z "$addr" ]]; then
+    echo "Fleet server did not report a listening address" >&2
+    exit 1
+fi
+# Give the server's telemetry subscriber a moment to declare after binding.
+sleep 0.5
+
 start node bench/client.json5 env NIXY_RECORD_PREFIX=0 "$bin_dir/node-sim"
 
 node='[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'

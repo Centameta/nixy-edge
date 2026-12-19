@@ -154,7 +154,7 @@ fn parse_hex_16(text: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let high = hex_digit(pair[0])?;
         let low = hex_digit(pair[1])?;
         out[index] = (high << 4) | low;
