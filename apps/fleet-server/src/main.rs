@@ -756,10 +756,20 @@ mod tests {
     }
 
     #[test]
-    fn resolve_repo_root_locates_the_workspace_dashboard() {
+    fn resolve_repo_root_locates_the_workspace_root() {
+        // Must not depend on built dashboard assets: CI runs `cargo test`
+        // before `trunk build`, so `apps/dashboard/dist` may not exist yet.
         let root = resolve_repo_root().unwrap();
         assert!(
-            dashboard_dir_for(&root).join("index.html").is_file(),
+            root.join("Cargo.toml").is_file(),
+            "resolved root was: {}",
+            root.display()
+        );
+        assert!(
+            root.join("apps")
+                .join("fleet-server")
+                .join("Cargo.toml")
+                .is_file(),
             "resolved root was: {}",
             root.display()
         );
