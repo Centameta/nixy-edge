@@ -12,6 +12,12 @@ bench processes. A separate STM32 firmware smoke test reads a modeled BME280
 in LabWired. Storage is in memory; offline replay and hardware deployment
 are still planned.
 
+## Rust-first fleet architecture
+
+nixy-edge implements the edge tier of Centameta's [Unified Rust-First Fleet & AI Architectural Blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html). Collection and the safety-critical runtime stay in Rust and NixOS, with the local bench and a shared versioned wire codec proving the data path end to end.
+
+The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. Durable storage, MQTT/J1939 vehicle buses, signed OTA, and the blueprint's cloud and AI layers remain roadmap work; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
+
 ## Monorepo layout
 
 ```text
