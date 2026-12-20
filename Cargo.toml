@@ -18,7 +18,7 @@ wire-protocol = { path = "crates/wire-protocol" }
 zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
