@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0",
+  "id": "rc-analytic-charge",
+  "title": "RC charge analytic reference (R 10 kohm, C 100 nF, 3.3 V)",
+  "components": [
+    {
+      "id": "C1",
+      "kind": "capacitor",
+      "capacitance": {
+        "value": 1e-7,
+        "unit": "F"
+      },
+      "initial_voltage": {
+        "value": 0,
+        "unit": "V"
+      },
+      "pins": {
+        "a": "out",
+        "b": "gnd"
+      }
+    },
+    {
+      "id": "R1",
+      "kind": "resistor",
+      "resistance": {
+        "value": 10000,
+        "unit": "ohm"
+      },
+      "pins": {
+        "a": "in",
+        "b": "out"
+      }
+    },
+    {
+      "id": "V1",
+      "kind": "voltage_source",
+      "voltage": {
+        "value": 3.3,
+        "unit": "V"
+      },
+      "pins": {
+        "pos": "in",
+        "neg": "gnd"
+      }
+    }
+  ],
+  "nets": [
+    {
+      "id": "gnd",
+      "kind": "ground"
+    },
+    {
+      "id": "in",
+      "kind": "signal"
+    },
+    {
+      "id": "out",
+      "kind": "signal"
+    }
+  ],
+  "probes": [
+    {
+      "id": "i_r1",
+      "kind": "current",
+      "component": "R1",
+      "unit": "A"
+    },
+    {
+      "id": "v_out",
+      "kind": "net_voltage",
+      "net": "out",
+      "unit": "V"
+    }
+  ]
+}
