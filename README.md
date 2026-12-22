@@ -29,6 +29,7 @@ apps/
   dashboard/src/main.rs      Rust/WASM live bench dashboard (implemented)
   model-trainer/src/main.rs  Offline training and model export
 crates/
+  circuit-core/src/lib.rs    Versioned netlist schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   storage/src/lib.rs         Rust database access and cloud SQL migrations
   features/src/lib.rs        Shared feature extraction
