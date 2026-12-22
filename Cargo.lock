@@ -452,6 +452,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "circuit-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3088,6 +3096,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "playground-wasm"
+version = "0.1.0"
+dependencies = [
+ "circuit-core",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pnet_base"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3981,6 +4000,15 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "sim-core"
+version = "0.1.0"
+dependencies = [
+ "circuit-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
