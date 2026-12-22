@@ -1,0 +1,23 @@
+[package]
+name = "playground-wasm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin versioned JSON/WASM facade over circuit-core and sim-core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+circuit-core = { path = "../circuit-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sim-core = { path = "../sim-core" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+
+[lints]
+workspace = true

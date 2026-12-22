@@ -3096,6 +3096,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "playground-wasm"
+version = "0.1.0"
+dependencies = [
+ "circuit-core",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pnet_base"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
