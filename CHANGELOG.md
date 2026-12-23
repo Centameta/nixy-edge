@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
