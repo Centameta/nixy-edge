@@ -141,3 +141,16 @@ subscriber readiness chain, the gateway must accept field telemetry before
 the fleet server subscribes and while the uplink is down. Cut only the uplink,
 restart the gateway, and verify one stored row per source record, including
 retry after a committed write whose acknowledgment was lost.
+
+## 8. Check LabWired before building simulation features
+
+The in-tree LabWired subtree already models chips, boards, firmware loading,
+an analog engine, traces, and a browser WASM build. Check it first; reuse what
+it provides and build only what it lacks, recording each gap in
+[`docs/playground.md`](playground.md). The `circuit-core`, `sim-core`, and
+`playground-wasm` crates overlap LabWired and are frozen, not extended, for the
+browser prototype. The prototype itself uses LabWired board text (chip YAML
+plus system manifest YAML) and one shared `session.jsonl` text state; the
+terminal is the only agent interface, the circuit and simulation panels are
+read-only views, and no backend server is required. It narrows the Centameta
+six-pane playground blueprint to this first slice.
