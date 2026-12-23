@@ -1,14 +1,17 @@
 //! Versioned declarative circuit netlist schema, canonical deterministic JSON
 //! serialization, and electrical rules checks (ERC).
 //!
-//! This crate is the shared data contract for `sim-core`, `playground-wasm`,
-//! and CLI/browser front ends. It is pure Rust with no OS, filesystem,
-//! wall-clock, or UI dependencies; its only dependencies are `serde` and
-//! `serde_json`.
+//! This crate owns the Circuit Netlist 1.0 JSON contract only: the schema,
+//! canonical JSON serialization, and electrical rules checks (ERC). It is a
+//! JSON projection of the LabWired board text (chip YAML plus system manifest
+//! YAML), which stays the source of truth for simulation; the crate holds no
+//! solver, no board-text parser, and no WASM facade. It is pure Rust with no
+//! OS, filesystem, wall-clock, or UI dependencies; its only dependencies are
+//! `serde` and `serde_json`.
 //!
-//! The authoritative schema is `Circuit Netlist 1.0` as defined in
+//! The schema is `Circuit Netlist 1.0` as defined in
 //! `docs/PLAYGROUND_ARCHITECTURE.md` §7.3 of the `centameta.com` playground
-//! blueprint.
+//! blueprint, narrowed by `docs/decisions.md` §9.
 //!
 //! ```
 //! use circuit_core::{Netlist, Severity};

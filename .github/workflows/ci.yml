@@ -24,7 +24,6 @@ jobs:
             cargo test --workspace --locked
             cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
             cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
-            cargo check --locked -p playground-wasm --target wasm32-unknown-unknown
             cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
             cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
             cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings

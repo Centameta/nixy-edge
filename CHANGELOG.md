@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback.
 
+### Removed
+
+- `crates/sim-core` and `crates/playground-wasm` retired: their DC/RC solver and JSON/WASM facade duplicated LabWired's in-core analog engine and `labwired-wasm`; `crates/circuit-core` stays narrowed to the Circuit Netlist 1.0 JSON contract ([`docs/decisions.md`](docs/decisions.md) §9, [`docs/playground.md`](docs/playground.md) §4).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

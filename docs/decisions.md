@@ -149,8 +149,49 @@ an analog engine, traces, and a browser WASM build. Check it first; reuse what
 it provides and build only what it lacks, recording each gap in
 [`docs/playground.md`](playground.md). The `circuit-core`, `sim-core`, and
 `playground-wasm` crates overlap LabWired and are frozen, not extended, for the
-browser prototype. The prototype itself uses LabWired board text (chip YAML
-plus system manifest YAML) and one shared `session.jsonl` text state; the
-terminal is the only agent interface, the circuit and simulation panels are
-read-only views, and no backend server is required. It narrows the Centameta
-six-pane playground blueprint to this first slice.
+browser prototype; §9 records their fate. The prototype itself uses LabWired
+board text (chip YAML plus system manifest YAML) and one shared `session.jsonl`
+text state; the terminal is the only agent interface, the circuit and
+simulation panels are read-only views, and no backend server is required. It
+narrows the Centameta six-pane playground blueprint to this first slice.
+
+## 9. Retire `sim-core` and `playground-wasm`; keep `circuit-core` as the netlist JSON projection
+
+LabWired board text is the prototype's source of truth, so the three PR #10
+crates resolve as follows (evidence: `third_party/labwired/examples/rc-oscilloscope-lab/system.yaml`
+and `crates/circuit-core/tests/fixtures/rc-oscilloscope-lab.json` encode the same
+RC lab in two formats; `crates/circuit-core/Cargo.toml` depends only on `serde`
+and `serde_json`).
+
+- **`crates/sim-core` is retired and deleted.** Its MNA DC/RC solver,
+  backward-Euler transient step, and `PinDriver` boundary duplicate LabWired's
+  in-core analog engine, which is a superset (resistors, capacitors, inductors,
+  mutual inductance, sources, switches, diodes, BJTs, JFETs, MOSFETs, dependent
+  sources, op-amps/comparators with Newton-Raphson) and already reproduces the
+  RC reference: the engine spike measured 1.11e-7 V maximum difference over 401
+  samples against native `cargo xtask circuit-check` output. Nothing outside
+  the retired facade depended on it.
+- **`crates/playground-wasm` is retired and deleted.** Its versioned JSON/WASM
+  command facade duplicates `labwired-wasm`, which the engine spike selected
+  (`WasmSimulator` via `new_from_config`, `step_batch`,
+  `analog_trace_snapshot`, `fidelity_gaps`), and no page consumes its
+  `playground_command` envelope: the read-only page replays `session.jsonl` and
+  the in-browser run path calls `WasmSimulator` directly.
+- **`crates/circuit-core` is kept and narrowed.** It owns only the Circuit
+  Netlist 1.0 JSON contract: schema, canonical JSON serialization, and ERC,
+  with no solver, no board-text parser, and no WASM facade. It is the JSON
+  projection of the board text, not a simulation input and not a second source
+  of truth. It stays because the centameta.com blueprint (§1.3, §7.3) and its
+  `src/playground/contracts.mjs` scaffold name it as the Rust side of a live
+  cross-repo contract, and LabWired's board format is YAML (chip plus system
+  manifest) with an inline SPICE subset, not a JSON netlist schema.
+
+Ownership going forward: LabWired owns the board text (chip YAML, system
+manifest YAML) and the inline analog netlist syntax
+(`cosim_models[].config.netlist_text`); `circuit-core` owns the Circuit Netlist
+1.0 JSON projection; `docs/playground.md` §4 states the same split. The
+blueprint's §7.4 netlist-to-manifest adapter and its claim that the netlist is
+the primary document are out of date; a chained centameta.com card
+(`t_d25d55cb`) aligns §1.3/§7.3/§7.4 with this decision. The
+board-text-to-netlist projection is not built and is lossy for device kinds
+outside the six in §7.3.3.
