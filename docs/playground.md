@@ -195,11 +195,14 @@ Two execution paths share the same text state:
   `labwired-config`, `labwired-loader`). The generated trace feeds the same
   simulation panel. Still no backend.
 
-`labwired-wasm` is the other candidate for the browser page (`WasmSimulator`,
-`WasmWorld`, trace and fidelity APIs), but it is `publish = false`,
-`cdylib`-only, and its JS API is not documented as a stable contract. A short
-spike should confirm it builds and exposes the needed calls before the page
-depends on it; the Circuit Lab path is the proven fallback.
+The spike in [playground-engine-spike.md](playground-engine-spike.md) settled
+this: the page uses `labwired-wasm`'s `WasmSimulator` built with
+`wasm-pack --target web --release` and pinned to the subtree commit
+(`new_from_config`, `step_batch`, `analog_trace_snapshot`, `fidelity_gaps`).
+It takes the board YAML and firmware bytes at runtime, which a
+`session.jsonl`-driven page needs. Its JS surface is not a stable contract, so
+it is re-vendored and smoke-tested on every subtree update; the Circuit Lab
+pattern remains the fallback if that surface breaks.
 
 ## 7. First prototype slice and verification
 
@@ -239,8 +242,11 @@ Follow-up cards (not part of this plan task):
   deliberately and rerun `cargo xtask circuit-check` and `firmware-check`.
 - **Browser engine packaging.** `labwired-wasm` is a `cdylib` with
   `publish = false` and no documented stable JS ABI; the hosted UI source is
-  not in the repository. The in-repo proof is the Circuit Lab page linking
-  `labwired-core`/`labwired-config`/`labwired-loader`.
+  not in the repository. The spike
+  ([playground-engine-spike.md](playground-engine-spike.md)) built it with
+  `wasm-pack --target web --release` (20.0 MiB wasm) and recommends it, pinned
+  to the subtree commit; the Circuit Lab page linking
+  `labwired-core`/`labwired-config`/`labwired-loader` is the fallback.
 - **MCP is not offline by default.** The hosted endpoint needs an account and
   network; the local stdio server is an npm package and needs Node plus the
   installed CLI. It is not needed for the prototype.
