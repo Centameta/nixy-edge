@@ -66,22 +66,27 @@ version `0.26.0`) and against upstream `w1ne/labwired-core` (latest release
 - The STM32 node smoke test uses a LabWired board manifest and test script
   (`bench/stm32-node.system.yaml`, `bench/stm32-node.test.yaml`).
 
-## 4. Overlap to stop growing
+## 4. Crate fate: `sim-core` and `playground-wasm` retired, `circuit-core` narrowed
 
-`crates/circuit-core`, `crates/sim-core`, and `crates/playground-wasm` (added
-in PR #10) implement a JSON netlist schema and ERC, a DC/RC MNA solver, and a
-JSON/WASM facade. Those overlap LabWired's board text, analog engine, and WASM
-engine, and were written before this rule existed.
+Decided in [`docs/decisions.md`](decisions.md) §9 (task `t_7ae2a239`):
 
-For this prototype:
-
-- Do not add features to `circuit-core`, `sim-core`, or `playground-wasm`.
-- The prototype uses LabWired's board text (chip YAML + system manifest YAML)
-  and LabWired's engine directly.
-- `circuit-core` stays as-is because the centameta.com blueprint names it as
-  the owner of the Circuit Netlist 1.0 JSON contract. Whether to retire
-  `sim-core`/`playground-wasm` or keep `circuit-core` only as a JSON
-  projection is a separate follow-up decision; this task does not delete them.
+- **`crates/sim-core` and `crates/playground-wasm` are retired and removed**
+  from the workspace, CI, and README. The DC/RC solver duplicated LabWired's
+  in-core analog engine, and the JSON/WASM facade duplicated LabWired's WASM
+  engine; no page or app consumed either crate.
+- **`crates/circuit-core` stays, narrowed** to the Circuit Netlist 1.0 JSON
+  contract: schema, canonical JSON, and ERC, with no solver, no board-text
+  parser, and no WASM facade. It is the JSON projection of the board text, not
+  a simulation input and not a second source of truth.
+- **The board text owns simulation.** Chip YAML plus system manifest YAML,
+  including the inline `cosim_models[].config.netlist_text` SPICE subset, is
+  the single source of truth for the prototype and is owned by LabWired
+  (`third_party/labwired`). The prototype uses it directly; `circuit-core` is
+  kept only because the centameta.com blueprint names it as the Rust side of
+  the Circuit Netlist 1.0 contract.
+- The centameta.com blueprint's §1.3, §7.3, and §7.4 still describe the
+  netlist as the primary document and a netlist-to-manifest adapter; a chained
+  centameta.com card (`t_d25d55cb`) aligns them with this decision.
 
 ## 5. What must be built beyond LabWired
 
@@ -230,9 +235,10 @@ Follow-up cards (not part of this plan task):
 2. Build the read-only page on the Centameta site and load the fixture.
 3. Decide the in-browser engine path (`labwired-wasm` vs the Circuit Lab
    `labwired-core` pattern) after a build spike.
-4. Decide the fate of `sim-core`/`playground-wasm` and how `circuit-core`
-   relates to the Centameta blueprint now that LabWired board text is the
-   prototype source of truth.
+4. **Done** — crate fate decided: `sim-core` and `playground-wasm` retired,
+   `circuit-core` narrowed to the Circuit Netlist 1.0 JSON projection (§4,
+   [`docs/decisions.md`](decisions.md) §9). A chained centameta.com card aligns
+   blueprint §1.3/§7.3/§7.4.
 
 ## 8. Gaps and risks found
 
