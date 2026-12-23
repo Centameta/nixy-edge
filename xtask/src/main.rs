@@ -190,6 +190,197 @@ fn check(root: &Path, name: &str, requested: Option<&Path>) -> Result<(), Box<dy
     Ok(())
 }
 
+#[derive(Debug)]
+enum SessionKind {
+    Terminal,
+    File,
+    Run,
+    Trace,
+    Fidelity,
+}
+
+impl SessionKind {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "terminal" => Some(Self::Terminal),
+            "file" => Some(Self::File),
+            "run" => Some(Self::Run),
+            "trace" => Some(Self::Trace),
+            "fidelity" => Some(Self::Fidelity),
+            _ => None,
+        }
+    }
+}
+
+fn validate_session(root: &Path) -> Result<(), Box<dyn Error>> {
+    let fixture = root.join("examples/playground/rc-oscilloscope-lab/session.jsonl");
+    let content = fs::read_to_string(&fixture)?;
+
+    let mut prev_seq: Option<u64> = None;
+    let mut run_ids = std::collections::HashSet::new();
+    let mut file_paths = std::collections::HashSet::new();
+
+    for (line_num, line) in content.lines().enumerate() {
+        let line_num = line_num + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let record: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| format!("line {line_num}: invalid JSON: {e}"))?;
+
+        // Check schema_version
+        let schema_version = record
+            .get("schema_version")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("line {line_num}: missing schema_version"))?;
+        if schema_version != "1.0" {
+            return Err(format!(
+                "line {line_num}: schema_version must be \"1.0\", got \"{schema_version}\""
+            )
+            .into());
+        }
+
+        // Check seq
+        let seq = record
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("line {line_num}: missing or invalid seq"))?;
+        if let Some(prev) = prev_seq
+            && seq <= prev
+        {
+            return Err(
+                format!("line {line_num}: seq {seq} not greater than previous {prev}").into(),
+            );
+        }
+        prev_seq = Some(seq);
+
+        // Check kind
+        let kind_str = record
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("line {line_num}: missing kind"))?;
+        let kind = SessionKind::from_str(kind_str)
+            .ok_or_else(|| format!("line {line_num}: unknown kind \"{kind_str}\""))?;
+
+        // Validate fields per kind
+        match kind {
+            SessionKind::Terminal => {
+                record
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: terminal missing text"))?;
+            }
+            SessionKind::File => {
+                let path = record
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: file missing path"))?;
+                record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: file missing content"))?;
+                file_paths.insert(path.to_string());
+            }
+            SessionKind::Run => {
+                let run_id = record
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: run missing run_id"))?;
+                record
+                    .get("system")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: run missing system"))?;
+                record
+                    .get("firmware")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: run missing firmware"))?;
+                record
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: run missing status"))?;
+                record
+                    .get("stop_reason")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: run missing stop_reason"))?;
+                run_ids.insert(run_id.to_string());
+            }
+            SessionKind::Trace => {
+                let run_id = record
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: trace missing run_id"))?;
+                if !run_ids.contains(run_id) {
+                    return Err(format!(
+                        "line {line_num}: trace references unknown run_id \"{run_id}\""
+                    )
+                    .into());
+                }
+                record
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: trace missing format"))?;
+                let columns = record
+                    .get("columns")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("line {line_num}: trace missing columns array"))?;
+                if columns.is_empty() {
+                    return Err(format!("line {line_num}: trace columns cannot be empty").into());
+                }
+                record
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: trace missing data"))?;
+            }
+            SessionKind::Fidelity => {
+                let run_id = record
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("line {line_num}: fidelity missing run_id"))?;
+                if !run_ids.contains(run_id) {
+                    return Err(format!(
+                        "line {line_num}: fidelity references unknown run_id \"{run_id}\""
+                    )
+                    .into());
+                }
+                let gaps = record
+                    .get("gaps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("line {line_num}: fidelity missing gaps array"))?;
+                for (gap_idx, gap) in gaps.iter().enumerate() {
+                    gap.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
+                        format!("line {line_num}: fidelity gap {gap_idx} missing kind")
+                    })?;
+                    gap.get("detail").and_then(|v| v.as_str()).ok_or_else(|| {
+                        format!("line {line_num}: fidelity gap {gap_idx} missing detail")
+                    })?;
+                    // pc and address are optional
+                }
+            }
+        }
+    }
+
+    // Must have at least one file record with chip and system
+    if !file_paths.contains("board/chip.yaml") {
+        return Err("fixture missing board/chip.yaml file record".into());
+    }
+    if !file_paths.contains("board/system.yaml") {
+        return Err("fixture missing board/system.yaml file record".into());
+    }
+
+    // Must have at least one run record
+    if run_ids.is_empty() {
+        return Err("fixture missing run record".into());
+    }
+
+    println!(
+        "session.jsonl validation passed ({} lines)",
+        content.lines().count()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -200,7 +391,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         (Some(name @ ("circuit-check" | "firmware-check")), output, 1..=2) => {
             check(&root, name, output.map(PathBuf::as_path))
         }
-        _ => Err("usage: cargo xtask <circuit-check|firmware-check> [new-output-directory] or cargo xtask circuit-web".into()),
+        (Some("validate-session"), None, 1) => validate_session(&root),
+        _ => Err("usage: cargo xtask <circuit-check|firmware-check> [new-output-directory] or cargo xtask circuit-web or cargo xtask validate-session".into()),
     }
 }
 

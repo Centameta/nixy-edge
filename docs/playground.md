@@ -146,7 +146,10 @@ keyboard or pointer handler that changes state. Visual polish is out of scope.
 ### 6.2 The shared text state
 
 `schema_version` is `"1.0"`. One JSON object per line, monotonically ordered by
-`seq`:
+`seq`. The full schema is frozen in [`docs/playground-session.md`](playground-session.md)
+and a reference fixture is committed at
+[`examples/playground/rc-oscilloscope-lab/session.jsonl`](../../examples/playground/rc-oscilloscope-lab/session.jsonl).
+A validator is available via `cargo xtask validate-session`.
 
 | Record `kind` | Fields | Meaning |
 | --- | --- | --- |
@@ -230,8 +233,10 @@ Acceptance for the build slice:
 
 Follow-up cards (not part of this plan task):
 
-1. Freeze the `session.jsonl` schema and commit a reference session fixture in
-   Nixy Edge.
+1. **Done** — `session.jsonl` schema frozen in
+   [`docs/playground-session.md`](playground-session.md), reference fixture at
+   `examples/playground/rc-oscilloscope-lab/session.jsonl`, validator
+   `cargo xtask validate-session`.
 2. Build the read-only page on the Centameta site and load the fixture.
 3. Decide the in-browser engine path (`labwired-wasm` vs the Circuit Lab
    `labwired-core` pattern) after a build spike.
