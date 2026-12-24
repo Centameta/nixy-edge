@@ -1,0 +1,8 @@
+# rustfmt configuration for the nixy-edge workspace.
+# Style rules that are not machine-enforced live in docs/rust-style.md.
+max_width = 100
+
+# Nightly-only options, intentionally skipped because the pinned toolchain
+# (rust-toolchain.toml) is stable and these emit warnings on stable rustfmt:
+#   hex_literal_case = "Lower"
+#   imports_granularity = "Module"
