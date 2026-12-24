@@ -434,6 +434,23 @@ mod tests {
     use super::*;
     use wire_protocol::{NodeId, RecordId};
 
+    #[test]
+    fn preview_fixture_uses_fleet_history_readings() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            telemetry: Vec<Reading>,
+        }
+        let axum::Json(fixture) = axum::Json::<Fixture>::from_bytes(include_bytes!(
+            "../../../examples/live-preview/demo.json"
+        ))
+        .unwrap();
+        assert!(fixture.telemetry.len() > 1);
+        let mut history = History::default();
+        for reading in fixture.telemetry {
+            assert!(history.insert(reading), "duplicate preview reading");
+        }
+    }
+
     fn sample(record_byte: u8, temperature_centi_c: i16) -> Reading {
         Reading {
             node: NodeId([1; 16]),
