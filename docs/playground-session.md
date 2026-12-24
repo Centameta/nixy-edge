@@ -1,6 +1,8 @@
 # Playground Session Schema (`session.jsonl`)
 
-This document freezes the `session.jsonl` schema defined in [`docs/playground.md` §6.2](../playground.md#62-the-shared-text-state) so the Centameta page can build against a stable contract.
+This document freezes the `session.jsonl` schema defined in [`docs/playground.md` §8.2](playground.md#82-the-shared-text-state) so the Centameta page can build against a stable contract.
+
+Status: **historical.** The three-panel `session.jsonl` slice is superseded as the default path by the 2×3 Live Preview in [`docs/playground.md` §6](playground.md#6-live-preview-contract-23-dynamic-windows). The schema and reference fixture stay valid for reference and are not expanded.
 
 - **Schema version:** `1.0`
 - **Format:** JSON Lines (one JSON object per line)
@@ -97,7 +99,7 @@ Fidelity gap object fields (from LabWired `FidelityGap`):
 {"schema_version":"1.0","seq":5,"kind":"fidelity","run_id":"rc-1","gaps":[{"kind":"undecoded_instruction","detail":"0xf000d0f0 at pc=0x8001234","pc":134224468},{"kind":"unmapped_mmio","detail":"read 0x40000000 at pc=0x8005678","address":1073741824,"pc":134233720}]}
 ```
 
-## Derivation rules (from `docs/playground.md` §6.2)
+## Derivation rules (from `docs/playground.md` §8.2)
 
 - **Terminal panel** = the `terminal` records in `seq` order.
 - **Circuit panel** = the latest `file` record for each board path, parsed as LabWired chip YAML and system manifest YAML. Components and nets come from `cosim_models[].config.netlist_text`; MCU identity from the chip file's `name`, `arch`, and `core`; devices and pins from `board_io` and `external_devices`. Parse errors are rendered as text.
