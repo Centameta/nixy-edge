@@ -29,6 +29,11 @@ links a real firmware ELF; run the [LabWired smoke test](../firmware/stm32-node/
 locally to check modeled sensor input and UART telemetry. Trunk builds the
 dashboard separately from the native bench.
 
+Rust formatting and lint rules are configured in
+[`rustfmt.toml`](../rustfmt.toml) and the workspace Clippy lints in
+[`Cargo.toml`](../Cargo.toml). The judgment-based rules those tools cannot
+enforce are in [`rust-style.md`](rust-style.md); load it for Rust tasks.
+
 ## Running the headless Circuit Lab reference
 
 From the Nixy Edge root:

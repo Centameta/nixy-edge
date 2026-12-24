@@ -28,3 +28,11 @@ repository = "https://github.com/Centameta/nixy-edge"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+[workspace.lints.clippy]
+borrowed_box = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+ptr_arg = "warn"
+should_implement_trait = "warn"
+wrong_self_convention = "warn"
