@@ -3,7 +3,7 @@
 Status: **settled** · Spike run 2026-12-23 on base `ac97bd71` · Subtree
 `third_party/labwired` 0.26.0 (`4b5288d`)
 
-`docs/playground.md` §6.3 left the in-browser engine path open between
+`docs/playground.md` §8.3 left the in-browser engine path open between
 `labwired-wasm` (`WasmSimulator`, `WasmWorld`) and the Circuit Lab pattern
 (path-depend on `labwired-core` + `labwired-config` + `labwired-loader`,
 compile with Trunk). This note records the bounded build spike that settles it.

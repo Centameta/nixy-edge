@@ -149,15 +149,15 @@ an analog engine, traces, and a browser WASM build. Check it first; reuse what
 it provides and build only what it lacks, recording each gap in
 [`docs/playground.md`](playground.md). The `circuit-core`, `sim-core`, and
 `playground-wasm` crates overlap LabWired and are frozen, not extended, for the
-browser prototype; §9 records their fate. The prototype itself uses LabWired
-board text (chip YAML plus system manifest YAML) and one shared `session.jsonl`
-text state; the terminal is the only agent interface, the circuit and
-simulation panels are read-only views, and no backend server is required. It
-narrows the Centameta six-pane playground blueprint to this first slice.
+browser showcase; §9 records their fate, and §10 records the active 2×3 Live
+Preview. LabWired board text (chip YAML plus system manifest YAML) is the
+source of truth for simulation, the showcase is pure browser with no backend
+server, and §10 supersedes the earlier three-panel `session.jsonl` slice and
+the Centameta six-pane blueprint as the default path.
 
 ## 9. Retire `sim-core` and `playground-wasm`; keep `circuit-core` as the netlist JSON projection
 
-LabWired board text is the prototype's source of truth, so the three PR #10
+LabWired board text is the browser showcase's source of truth, so the three PR #10
 crates resolve as follows (evidence: `third_party/labwired/examples/rc-oscilloscope-lab/system.yaml`
 and `crates/circuit-core/tests/fixtures/rc-oscilloscope-lab.json` encode the same
 RC lab in two formats; `crates/circuit-core/Cargo.toml` depends only on `serde`
@@ -195,3 +195,45 @@ the primary document are out of date; a chained centameta.com card
 (`t_d25d55cb`) aligns §1.3/§7.3/§7.4 with this decision. The
 board-text-to-netlist projection is not built and is lossy for device kinds
 outside the six in §7.3.3.
+
+## 10. 2×3 browser Live Preview: LabWired-first, Leptos + Rust + WASM
+
+This section mirrors `decisions.jsonl` line 14 (`t_20261223_2x3_showcase`,
+superseding `t_75b05d60`, `t_ee4a1157`, and `t_2992d12f` as the default path);
+the JSONL log is append-only and already contains that decision. The design
+doc lives in
+`Hermes/reference/2026-12-23-centameta-2x3-browser-showcase-design.md`;
+[`docs/playground.md`](playground.md) §2, §4, and §6 carry the full plan and
+the verified LabWired facts.
+
+- **Naming:** **Live Preview** or **System Preview** at route `/preview` or
+  `/demo`, subtitle *"Read-only deterministic showcase — interactive Playground
+  and backend servers follow in later phases."* Never "Playground" (implies
+  interactive editing) or "Prototype" (implies throwaway work).
+- **Engine:** LabWired-first on vendored `third_party/labwired/`
+  (`0.26.0 @ 4b5288d`). Missing features are deferred until evaluated as
+  contribute upstream to LabWired or build in-house; do not upgrade the subtree
+  in doc or UI tasks.
+- **Browser shell:** Leptos + Rust + WASM wired directly to
+  `third_party/labwired/crates/wasm` (`WasmSimulator.new_from_config`, pinned
+  to the subtree commit).
+- **Window model:** dynamic 7-pane windows (`terminal-1`, `terminal-2`,
+  `circuit`, `simulation`, `edge-device`, `dashboard`, plus parked
+  `code-editor` and `server`), movable, addable, and removable, sharing one
+  JSON event/command envelope (`ts_ms`, `plane`, `pane_id`, `command`,
+  `state_patch`). The default opening grid is 2×3: Row 1 (node) `terminal-1` |
+  `circuit` | `simulation`; Row 2 (edge & cloud) `terminal-2` | `edge-device` |
+  `dashboard`.
+- **Determinism:** pure browser v1 — zero backend servers, zero dashboard
+  containers, zero API keys, zero LLM calls. `terminal-1` drives the node plane
+  (`plane: "node"`) and `terminal-2` drives the edge/cloud plane
+  (`plane: "edge" | "cloud"`). Playback controls (`play`, `pause`, `reset`,
+  `step`) emit the exact same `command` strings the terminals accept.
+- **Option A scenario:** built-in `esp32c3-hello-world-flash.bin` fixture
+  (verified to boot in `crates/wasm`) in Row 1 plus a simulated Nix/MQTT edge
+  configuration script feeding `dashboard` in Row 2.
+- **Prior work:** `crates/circuit-core` is superseded as default path and
+  parked (do not delete or expand); `crates/sim-core` and
+  `crates/playground-wasm` were retired and deleted in `f2674e4e` (#14) and
+  stay parked on their prior branches. The three-panel `session.jsonl` slice is
+  superseded as default path and kept for reference.
