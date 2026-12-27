@@ -22,6 +22,7 @@ cargo xtask firmware-check
 cargo xtask circuit-web
 bash bench/check.sh --dashboard
 bash bench/check-controller.sh
+bash bench/check-replay.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -112,8 +113,24 @@ applied nor changes cadence.
 `bash bench/check-readiness.sh` holds the gateway and node up for three
 seconds without a fleet server, checks that the gateway logged
 `Relaying node telemetry` and stayed up, then starts the server and waits for
-readings to reach `/readings`. All three checks use a fresh `mktemp -d`
-directory for `--spool` and `--db` and remove it on exit.
+readings to reach `/readings`.
+
+`bash bench/check-replay.sh` verifies outage buffering, gateway restart,
+replay, and the lost-ack retry. It starts the gateway and node with the fleet
+server until at least three readings are live, kills the fleet server and waits
+for at least three more `Spooled` records, restarts the gateway with the same
+`--spool`, then restarts the fleet server with the same `--db` and
+`--drop-first-ack`. It waits for `/readings` to report `x-telemetry-status:
+live` with one record per `Spooled` line across both gateway logs (failing if
+the total exceeds the 128-reading window), then asserts distinct spooled IDs
+(at least eight), no duplicate rows, an `Acked` line for every spooled record,
+`outcome=new` for every record with `outcome=duplicate` only for the faulted
+record, exactly one `Bench fault: dropped ack` with the restarted gateway
+logging `Uplink unavailable` and then `Acked` for that record, at least three
+outage records present in `/readings`, and the dashboard title at `/`. It
+prints `Replay bench passed: N records committed, M during outage, 0 duplicates,
+1 lost-ack retry`. All bench checks use a fresh `mktemp -d` directory for
+`--spool` and `--db` and remove it on exit.
 
 Build from the repository root:
 
@@ -150,6 +167,24 @@ logged. `--drop-first-ack` is bench-only fault injection: the first telemetry
 query after startup is committed and then its ack reply is dropped, exercising
 the idempotent retry; leave it off outside the bench. The `/tmp` paths above
 persist between runs; use fresh paths or remove the files for a clean bench.
+
+To reproduce the outage and replay path by hand with the three terminals
+above:
+
+1. Let a few readings reach the dashboard, then stop `fleet-server` (Ctrl+C).
+   The gateway keeps logging `Spooled` and `Uplink unavailable` while pending
+   rows grow.
+2. Kill and restart `edge-gateway` with the same `--spool /tmp/nixy-spool.db`.
+   Its startup line reports `pending=N` and it resumes from the oldest pending
+   row.
+3. Start `fleet-server` again with the same `--db /tmp/nixy-fleet.db`. Add
+   `--drop-first-ack` to drop the first acknowledgment after startup and
+   exercise the lost-ack retry: the server logs `Bench fault: dropped ack`, the
+   gateway logs `Uplink unavailable` and then `Acked` for that record, and the
+   server logs `outcome=duplicate` on the retry.
+4. Check `curl --fail http://127.0.0.1:8080/readings` and the dashboard at
+   `http://127.0.0.1:8080/`: every spooled record appears once and no record
+   is duplicated.
 
 Open `http://127.0.0.1:8080/` for the live dashboard. Stop `node-sim` to
 see the stale warning after five seconds, then restart it to resume the

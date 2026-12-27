@@ -33,4 +33,5 @@ jobs:
             cargo xtask circuit-web
             bash bench/check.sh --dashboard
             bash bench/check-controller.sh
+            bash bench/check-replay.sh
           '
