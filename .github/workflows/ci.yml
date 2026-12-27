@@ -36,4 +36,5 @@ jobs:
             bash bench/check-replay.sh
             bash bench/check-field-link.sh
             bash bench/check-capacity.sh
+            bash bench/check-batch.sh
           '
