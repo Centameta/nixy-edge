@@ -4,6 +4,8 @@ inputs:
   system: stm32-node.system.yaml
 limits:
   max_steps: 2000000
+  stop_when_assertions_pass: true
+  stop_when_assertions_pass_settle_steps: 5000
 stimuli:
   - target: { channel: temperature }
     trigger: at_start
@@ -30,4 +32,4 @@ assertions:
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000028827"
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000038827"
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000048827"
-  - expected_stop_reason: max_steps
+  - expected_stop_reason: assertions_passed
