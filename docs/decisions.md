@@ -279,3 +279,50 @@ outage check live in [M1 durable replay](m1-durable-replay.md).
 - **Out of scope:** model training, signed OTA, physical Pi validation beyond
   the loopback bench, node-side persistence, and changes to
   `third_party/labwired/`.
+
+## 12. M2 hardware and offline recovery: node retention, UART field link, and spool limits
+
+This section closes the M2 question "do nodes retain readings with neither
+gateway available?" and fixes the field-link and capacity contracts. The full
+plan, hardware split, and card breakdown live in
+[M2 hardware and offline recovery](m2-hardware-recovery.md).
+
+- **Node retention: no.** Sensor nodes do not buffer readings when no gateway
+  is reachable in M2. The gateway remains the durability boundary (decision 3
+  and the component boundaries in `architecture.md`), and roadmap Phase 4 puts
+  ring-buffering on the local collector. A field-link outage drops the samples
+  generated while the link is down; the gateway spool covers uplink outages
+  only. A node-side journal would need flash wear handling, torn-write
+  recovery, a retention cap, boot-persistent identity, and a gateway-to-node
+  ack/drain protocol, which the first hardware bench does not need. Revisit if
+  a deployment profile requires store-and-forward at the node.
+- **Record identity across boots:** the firmware persists an 8-byte boot
+  prefix in the last 1 KiB flash page (two CRC-protected slots) and resets the
+  sequence to 1 each boot; blank flash means prefix 0, so the first-boot
+  golden packet is unchanged. A failed write fails closed (no telemetry) so
+  IDs never repeat. `(node, record)` stays the idempotency key; a reused ID
+  with a new value is a duplicate and the new value is dropped.
+- **UART field link:** line-delimited ASCII hex frames `<KIND> <hex>\r\n`
+  (`TELEMETRY`, `CONFIG`, `APPLIED`, reserved `ACK`) carry the existing
+  Postcard messages; Telemetry/DesiredConfig/AppliedConfig stay version 1 and
+  Ack stays version 2, so there is no Postcard version bump. COBS/binary
+  framing is deferred until a link needs the bandwidth. The gateway opens the
+  field-link path as a raw byte stream; baud and line settings are applied
+  with `stty`.
+- **Spool limits:** keep the row cap and add a payload byte cap
+  (`--spool-max-bytes`, default 16 MiB); oldest-first eviction runs in the
+  same commit transaction until both caps hold and is logged per reason.
+  Compaction uses Turso's `experimental_vacuum(true)` `VACUUM` at startup when
+  the file is wasteful (verified in-container: 110,592 -> 20,480 bytes with
+  rows preserved); schema version stays 1.
+- **Batching:** optional `--spool-batch-max` 1..=16 (default 1) sends up to 16
+  concatenated version-1 Telemetry frames for one node in one Zenoh query and
+  deletes rows after one version-2 Ack carrying up to 16 record IDs; no wire
+  change, and the server must be upgraded before enabling it.
+- **Verification:** container-verifiable slices use LabWired UART
+  injection/stimuli/memory assertions and loopback FIFO/bench checks; physical
+  Pi, NUCLEO-F103RB/BME280, and RS-485 Modbus RTU validation are
+  hardware-gated and recorded separately from simulation results.
+- **Out of scope:** M3 mobile gateway, M4 signed OTA, M5 analytics,
+  `third_party/labwired/` changes, PostgreSQL/Ubuntu provisioning beyond the
+  minimal server deployment, node-side retention, and uplink auth/TLS.
