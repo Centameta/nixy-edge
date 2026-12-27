@@ -6,12 +6,19 @@
 //! Version 1 carries [`Message::Telemetry`], [`Message::DesiredConfig`], and
 //! [`Message::AppliedConfig`]. Version 2 adds [`Message::Ack`]; a version-1
 //! decoder rejects version-2 frames with [`WireError::UnsupportedVersion`].
+//!
+//! The UART field link wraps the same Postcard frames in line-delimited ASCII
+//! hex frames; see [`encode_uart_line`] and [`decode_uart_line`].
 #![no_std]
 
 use core::{fmt, num::NonZeroU32};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
+
+mod uart;
+
+pub use uart::{MAX_UART_LINE_BYTES, UartLineError, decode_uart_line, encode_uart_line};
 
 /// Wire version emitted by [`encode`] for version-1 messages.
 pub const VERSION: u8 = 1;
