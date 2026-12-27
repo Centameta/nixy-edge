@@ -8,8 +8,8 @@ bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 setup_logs
 bench_exit_context="before the config check finished"
 
-start gateway bench/gateway.json5 "$bin_dir/edge-gateway"
-start server bench/client.json5 "$bin_dir/fleet-server" 127.0.0.1:0
+start gateway bench/gateway.json5 "$bin_dir/edge-gateway" --spool "$logs/spool.db"
+start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" 127.0.0.1:0
 start node bench/client.json5 env NIXY_RECORD_PREFIX=0 "$bin_dir/node-sim"
 
 node='[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'

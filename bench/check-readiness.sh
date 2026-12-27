@@ -8,7 +8,7 @@ bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 setup_logs
 bench_exit_context="during the readiness check"
 
-start gateway bench/gateway.json5 "$bin_dir/edge-gateway"
+start gateway bench/gateway.json5 "$bin_dir/edge-gateway" --spool "$logs/spool.db"
 start node bench/client.json5 env NIXY_RECORD_PREFIX=0 "$bin_dir/node-sim"
 
 # Hold both processes without a fleet server for at least three seconds.
@@ -24,7 +24,7 @@ if ! grep -Fq 'Relaying node telemetry' "$logs/gateway.log"; then
 fi
 echo "Gateway and node stayed up for 3 seconds without the fleet server."
 
-start server bench/client.json5 "$bin_dir/fleet-server" 127.0.0.1:0
+start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" 127.0.0.1:0
 
 node='[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
 deadline=$((SECONDS + 30))
