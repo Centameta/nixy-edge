@@ -47,8 +47,9 @@ hardware, and physical evidence is recorded only in the hardware sections of
 - **Gateway spool today:** `apps/edge-gateway/src/spool.rs` has
   `SCHEMA_VERSION = 1`, `UNIQUE (node_id, record_id)`, `INSERT OR IGNORE`, a
   `--spool-max-rows` cap (default 10,000) with oldest-first eviction in the
-  same transaction, and no byte cap or compaction. A telemetry frame is 35
-  bytes, so 10,000 rows is roughly 350 KB of payload and about 1.5 MB on disk.
+  same transaction, and no byte cap or compaction. A telemetry frame is 35-36
+  bytes (36 with a two-byte temperature varint, as in the 31.5 °C golden
+  frame), so 10,000 rows is roughly 360 KB of payload and about 1.5 MB on disk.
 - **Gateway uplink:** one record per Zenoh `get` query (`QUERY_TIMEOUT` 2 s,
   backoff 500 ms → 5 s). `AckRecords` already carries up to
   `MAX_ACK_RECORDS = 16` record IDs; `Message::Ack` is variant 3 under
@@ -64,7 +65,7 @@ hardware, and physical evidence is recorded only in the hardware sections of
   blocking-HAL smoke: initialise BME280 on I2C1, read once, print
   `TELEMETRY <hex>\r\n` on USART2 TX (PA2) with node `[2; 16]` and record
   `RecordId(1)`, then `wfi`. `bench/stm32-node.test.yaml` (schema `1.2`) sets
-  the modeled BME280 to 31.5 °C at start and asserts that exact 35-byte
+  the modeled BME280 to 31.5 °C at start and asserts that exact 36-byte
   golden frame plus `expected_stop_reason: max_steps` (1,000,000 steps).
   `cargo xtask firmware-check` passes (2/2 checks, 0.07 s). The firmware has
   no periodic loop, no record prefix, no UART receive path, and no flash use.
@@ -86,7 +87,7 @@ hardware, and physical evidence is recorded only in the hardware sections of
 | Serial devices | No `/dev/ttyACM*` or `/dev/ttyUSB*` in the container; no `probe-rs`; `arm-none-eabi-gcc` 14.2.1 and the `thumbv7m-none-eabi` target are installed; `rustc`/`cargo` 1.98.1. |
 | LabWired test scripts | `third_party/labwired/crates/config/src/test_script.rs` supports schema `1.2`: `stimuli` (`at_start`, `!after_cycles { cycles: N }`), `uart_injections` (`uart`, `bytes`, `trigger`), `uart_contains`, `uart_regex`, `uart_ordered`, `memory_value` (`address`, `expected_value`, optional `size`/`mask`), `expected_stop_reason`, and `stop_when_assertions_pass`. `MAX_ALLOWED_STEPS` is 50,000,000. |
 | LabWired STM32 model | `bench/stm32-node.system.yaml` uses the full `stm32f103rb` chip descriptor, which models `flash_ctrl` (FPEC at `0x40022000`), `uart2` with an RX queue, `i2c1`, and `systick`. The in-tree test `third_party/labwired/crates/core/src/tests/stm32f103_flash.rs` erases and reprograms the last 1 KiB page at `0x0801_FC00`. `uart_injections` pushes bytes into a named UART's RX queue; `stimuli` updates the BME280's `temperature` input so the next I2C read reflects it. |
-| UART framing | `crates/wire-protocol` is `no_std`/allocation-free with host tests, `thumbv7em-none-eabihf` and `wasm32-unknown-unknown` checks; the 35-byte golden telemetry frame is already asserted by both `wire-protocol` tests and the LabWired script. |
+| UART framing | `crates/wire-protocol` is `no_std`/allocation-free with host tests, `thumbv7em-none-eabihf` and `wasm32-unknown-unknown` checks; golden telemetry frames are already asserted by both `wire-protocol` tests (35 bytes at -5 °C) and the LabWired script (36 bytes at 31.5 °C). |
 | Turso compaction | A scratch integration test (removed before commit) opened a local file with `turso::Builder::new_local(path).experimental_vacuum(true).build()` (turso 0.8.4, `default-features = false`), inserted 500 rows with 200-byte payloads (110,592-byte file), deleted 495 rows, and ran `VACUUM`: the file shrank to 20,480 bytes, the 5 remaining rows were intact, and the `-wal` sidecar was 0 bytes. |
 | FIFO bench transport | `mkfifo` (coreutils) is available and is used by the container field-link bench; no Python, `socat`, or serial device is required. |
 
@@ -154,7 +155,7 @@ ASCII hex frames**:
 
 | Kind | Direction | Payload | Wire version |
 | --- | --- | --- | --- |
-| `TELEMETRY` | node -> gateway | `Message::Telemetry` (35 bytes) | v1 |
+| `TELEMETRY` | node -> gateway | `Message::Telemetry` (35-36 bytes) | v1 |
 | `CONFIG` | gateway -> node | `Message::DesiredConfig` (21 bytes typical) | v1 |
 | `APPLIED` | node -> gateway | `Message::AppliedConfig` (21 bytes typical) | v1 |
 | `ACK` | gateway -> node (reserved) | `Message::Ack` (up to 275 bytes) | v2 |
@@ -230,10 +231,11 @@ establish physical sensor accuracy or UART electricals.
 
 #### 4.2.1 Boot-prefix persistence (record identity across restarts)
 
-- **Flash layout:** last 1 KiB page `0x0801_FC00..0x0801_FFFF`. Two 24-byte
-  slots at `0x0801_FC00` (A) and `0x0801_FC20` (B): magic `NIXYBOOT` (8 bytes
-  ASCII), prefix `u64` little-endian (8 bytes), CRC-32 (IEEE, little-endian,
-  4 bytes) over the 16-byte magic+prefix.
+- **Flash layout:** last 1 KiB page `0x0801_FC00..0x0801_FFFF`. Two 32-byte
+  slots at `0x0801_FC00` (A) and `0x0801_FC20` (B), each holding a 20-byte
+  record: magic `NIXYBOOT` (8 bytes ASCII), prefix `u64` little-endian
+  (8 bytes), CRC-32 (IEEE, little-endian, 4 bytes) over the 16-byte
+  magic+prefix.
 - **Boot algorithm:** read both slots; a slot is valid when the magic matches
   and the CRC checks. `current` is the highest valid prefix (blank or both
   invalid -> 0); this boot's record prefix is `current`; `next = current + 1`.
@@ -394,7 +396,7 @@ log line.
   reopening resumes; stopping the fleet server while the fixture keeps
   writing spools records that replay exactly once when the server restarts.
 - `bash bench/check-capacity.sh` (new, M2-7) — small caps
-  (`--spool-max-bytes 280`, eight 35-byte frames, and a row-cap variant);
+  (`--spool-max-bytes 288`, eight 36-byte frames, and a row-cap variant);
   server stopped while the node publishes; eviction lines appear; the
   restarted gateway reports `pending=8` (or 4 for the row cap); after the
   server returns `/readings` holds only the newest capped records, zero
