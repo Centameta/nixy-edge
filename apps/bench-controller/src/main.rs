@@ -8,7 +8,10 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, error::Error, io, path::PathBuf, process::Stdio, sync::Arc};
+use std::{
+    collections::VecDeque, error::Error, ffi::OsString, io, path::PathBuf, process::Stdio,
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::TcpListener,
@@ -74,13 +77,26 @@ struct Snapshot {
 struct Component {
     device: Device,
     binary: PathBuf,
+    args: Vec<OsString>,
     child: Option<Child>,
     exit: Option<String>,
     logs: Logs,
 }
 
 impl Component {
-    fn new(device: Device, bin_dir: &std::path::Path) -> Self {
+    fn new(device: Device, bin_dir: &std::path::Path, run_dir: &std::path::Path) -> Self {
+        let args = match device {
+            Device::Node => Vec::new(),
+            Device::Gateway => vec![
+                OsString::from("--spool"),
+                run_dir.join("gateway-spool.db").into_os_string(),
+            ],
+            Device::Server => vec![
+                OsString::from("--db"),
+                run_dir.join("fleet-server.db").into_os_string(),
+                OsString::from(DASHBOARD_ADDR),
+            ],
+        };
         Self {
             device,
             binary: bin_dir.join(format!(
@@ -88,6 +104,7 @@ impl Component {
                 device.binary(),
                 std::env::consts::EXE_SUFFIX
             )),
+            args,
             child: None,
             exit: None,
             logs: Logs::default(),
@@ -110,13 +127,11 @@ impl Component {
             let mut command = Command::new(&self.binary);
             command
                 .env("ZENOH_CONFIG", "bench/managed-client.json5")
+                .args(&self.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if matches!(self.device, Device::Server) {
-                command.arg(DASHBOARD_ADDR);
-            }
             let mut child = command.spawn()?;
             self.logs = Logs::default();
             if let Some(stdout) = child.stdout.take() {
@@ -242,8 +257,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let bin_dir = executable
         .parent()
         .ok_or_else(|| io::Error::other("missing binary directory"))?;
+    // Per-run spool and fleet database paths, reused across device restarts.
+    let run_dir = tempfile::Builder::new().prefix("nixy-bench-").tempdir()?;
     let components = [Device::Node, Device::Gateway, Device::Server]
-        .map(|device| Component::new(device, bin_dir));
+        .map(|device| Component::new(device, bin_dir, run_dir.path()));
     for component in &components {
         if !component.binary.is_file() {
             return Err(format!(
@@ -272,6 +289,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .fallback_service(ServeDir::new(DIST))
         .with_state(Arc::new(Mutex::new(components)));
     eprintln!("Simulator: {}/simulator", ALLOWED_ORIGINS[0]);
+    eprintln!("Bench data directory: {}", run_dir.path().display());
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
@@ -439,6 +457,38 @@ mod tests {
         assert_eq!(Device::Node.index(), 0);
         assert_eq!(Device::Gateway.index(), 1);
         assert_eq!(Device::Server.index(), 2);
+    }
+
+    #[test]
+    fn managed_gateway_and_server_receive_per_run_spool_and_db_paths() {
+        let run_dir = std::path::Path::new("/tmp/nixy-bench-run");
+        let bin_dir = std::path::Path::new("/tmp/bin");
+
+        let node = Component::new(Device::Node, bin_dir, run_dir);
+        assert!(node.args.is_empty());
+
+        let gateway = Component::new(Device::Gateway, bin_dir, run_dir);
+        assert_eq!(
+            gateway.args,
+            vec![
+                OsString::from("--spool"),
+                run_dir.join("gateway-spool.db").into_os_string(),
+            ]
+        );
+
+        let server = Component::new(Device::Server, bin_dir, run_dir);
+        assert_eq!(
+            server.args,
+            vec![
+                OsString::from("--db"),
+                run_dir.join("fleet-server.db").into_os_string(),
+                OsString::from(DASHBOARD_ADDR),
+            ]
+        );
+
+        // Restarting a managed device reuses the same paths within a run.
+        let restarted = Component::new(Device::Gateway, bin_dir, run_dir);
+        assert_eq!(restarted.args, gateway.args);
     }
 
     #[test]

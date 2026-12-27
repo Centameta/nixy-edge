@@ -8,13 +8,12 @@ bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 setup_logs
 bench_exit_context="before telemetry arrived"
 
-start gateway bench/gateway.json5 "$bin_dir/edge-gateway"
-start server bench/client.json5 "$bin_dir/fleet-server" 127.0.0.1:0
+start gateway bench/gateway.json5 "$bin_dir/edge-gateway" --spool "$logs/spool.db"
+start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" 127.0.0.1:0
 
 # Wait for the fleet server to bind before starting the node. The gateway now
-# accepts node telemetry before an upstream subscriber exists and drops
-# early samples, so starting the node first can lose the record-1 reading
-# that this check asserts on.
+# spools early samples and replays them once the server queryable is reachable,
+# but waiting here keeps the first two readings deterministic for this check.
 addr=""
 for _ in {1..150}; do
     check_processes
