@@ -20,7 +20,7 @@ firmware = []
 bme280 = "0.5.1"
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
-embassy-stm32 = { version = "0.6", features = ["stm32f103rb"] }
+embassy-stm32 = { version = "0.6", features = ["stm32f103rb", "unstable-pac"] }
 embedded-hal = "1"
 panic-halt = "1"
 wire-protocol.workspace = true
