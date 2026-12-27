@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "stm32_node"
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "stm32-node"
 path = "src/main.rs"
@@ -25,5 +30,19 @@ embedded-hal = "1"
 panic-halt = "1"
 wire-protocol.workspace = true
 
-[lints]
-workspace = true
+# The workspace forbids unsafe code. The FPEC program step needs one
+# `write_volatile` half-word store to flash, so this crate restates the
+# workspace lints with `unsafe_code` denied (allowing the two documented
+# helpers in src/flash.rs) instead of forbidden. Keep in sync with the root
+# Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+borrowed_box = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+ptr_arg = "warn"
+should_implement_trait = "warn"
+wrong_self_convention = "warn"

@@ -1,11 +1,14 @@
 //! Periodic temperature telemetry and UART field-link configuration for the
 //! NUCLEO-F103RB sensor bench.
 //!
-//! The firmware initialises the BME280 once, then loops over the field link:
-//! it polls USART2 for `CONFIG` lines, applies a higher-revision
-//! `DesiredConfig` for this node and answers `APPLIED`, and emits a
-//! `TELEMETRY` line every reporting interval. USART2 carries protocol lines
-//! only; sensor or line errors are dropped silently.
+//! The firmware initialises the BME280 once, reads the two-slot boot-prefix
+//! record from the last flash page to pick this boot's record prefix, and
+//! persists the next prefix before entering the loop. It then polls USART2
+//! for `CONFIG` lines, applies a higher-revision `DesiredConfig` for this
+//! node and answers `APPLIED`, and emits a `TELEMETRY` line every reporting
+//! interval. USART2 carries protocol lines only; sensor or line errors are
+//! dropped silently. A failed boot-prefix write or verification halts before
+//! any telemetry is emitted.
 #![no_std]
 #![no_main]
 
@@ -15,6 +18,8 @@ use cortex_m_rt::entry;
 use embassy_stm32::{i2c, pac, usart};
 use embedded_hal::delay::DelayNs;
 use panic_halt as _;
+use stm32_node::flash;
+use stm32_node::identity::{self, BootPlan};
 use wire_protocol::{
     MAX_UART_LINE_BYTES, Message, NodeId, Reading, RecordId, decode_uart_line, encode_uart_line,
 };
@@ -25,8 +30,6 @@ const BENCH_NODE: NodeId = NodeId([2; 16]);
 const DEFAULT_INTERVAL_MS: u32 = 1000;
 /// Sleep slice; RX is polled between slices so a `CONFIG` line applies promptly.
 const SLEEP_SLICE_MS: u32 = 10;
-/// Record prefix while boot-prefix persistence is still to come (M2-3).
-const BOOT_PREFIX: u64 = 0;
 
 struct SensorDelay(Delay);
 
@@ -34,6 +37,20 @@ impl DelayNs for SensorDelay {
     fn delay_ns(&mut self, ns: u32) {
         self.0.delay_us(ns.div_ceil(1_000));
     }
+}
+
+/// Stop without emitting anything on the field link.
+fn halt() -> ! {
+    loop {
+        cortex_m::asm::wfi();
+    }
+}
+
+/// Read both boot-prefix slots and plan this boot's record prefix.
+fn boot_plan() -> Option<BootPlan> {
+    let slot_a = flash::read_slot(identity::Slot::A);
+    let slot_b = flash::read_slot(identity::Slot::B);
+    identity::plan_boot(&slot_a, &slot_b).ok()
 }
 
 /// Record identity: the 8-byte boot prefix followed by the 8-byte sequence.
@@ -146,10 +163,17 @@ fn main() -> ! {
     {
         // The field link carries protocol lines only, so a failed
         // initialisation halts without emitting anything.
-        loop {
-            cortex_m::asm::wfi();
-        }
+        halt();
     }
+
+    // Record identity must be durable before the first telemetry frame: a
+    // failed write or read-back verification halts instead of reusing a
+    // prefix that could collide with an earlier boot's records.
+    let Some(plan) = boot_plan() else { halt() };
+    if flash::persist(&plan.write).is_err() {
+        halt();
+    }
+    let boot_prefix = plan.current;
 
     let mut link = FieldLink::new();
     let mut sequence = 1_u64;
@@ -166,7 +190,7 @@ fn main() -> ! {
                 let temperature_centi_c = (scaled + 0.5_f32.copysign(scaled)) as i16;
                 let message = Message::Telemetry(Reading {
                     node: BENCH_NODE,
-                    record: record_id(BOOT_PREFIX, sequence),
+                    record: record_id(boot_prefix, sequence),
                     temperature_centi_c,
                 });
                 write_line(&mut uart, &message);
