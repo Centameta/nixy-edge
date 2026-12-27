@@ -1,6 +1,11 @@
 //! Relays node telemetry through a durable Turso spool and deletes each record
 //! only after the fleet server acknowledges its durable commit.
+//!
+//! An optional UART field link (`--field-link`) reads framed node lines from a
+//! character device or FIFO into the same spool path and bridges desired and
+//! applied reporting configuration between Zenoh and the field link.
 
+mod field_link;
 mod spool;
 
 use std::error::Error;
@@ -8,14 +13,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use field_link::{FieldLinkPaths, Inbound};
 use spool::{CommitOutcome, Spool, SpoolError, SpoolRow};
-use wire_protocol::{Message, NodeId, RecordId, decode, decode_v2};
+use tokio::sync::mpsc;
+use wire_protocol::{Message, NodeId, RecordId, ReportingConfig, decode, decode_v2, encode};
 
 /// Zenoh key carrying telemetry samples from nodes.
 const NODE_TELEMETRY_KEY: &str = "bench/nodes/telemetry";
 /// Zenoh key carrying telemetry queries from the gateway and ack replies from
 /// the fleet server.
 const TELEMETRY_KEY: &str = "bench/gateway/telemetry";
+/// Zenoh key carrying desired reporting configuration from the fleet server.
+const CONFIG_KEY: &str = "bench/nodes/config";
+/// Zenoh key carrying node-confirmed applied configuration to the fleet server.
+const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
 
 /// Default spool file when neither `--spool` nor `NIXY_SPOOL_PATH` is set.
 const DEFAULT_SPOOL_PATH: &str = "nixy-gateway-spool.db";
@@ -28,6 +39,12 @@ const SPOOL_PATH_ENV: &str = "NIXY_SPOOL_PATH";
 const SPOOL_MAX_ROWS_FLAG: &str = "--spool-max-rows";
 const SPOOL_MAX_ROWS_INLINE_FLAG: &str = "--spool-max-rows=";
 const SPOOL_MAX_ROWS_ENV: &str = "NIXY_SPOOL_MAX_ROWS";
+const FIELD_LINK_FLAG: &str = "--field-link";
+const FIELD_LINK_INLINE_FLAG: &str = "--field-link=";
+const FIELD_LINK_ENV: &str = "NIXY_FIELD_LINK";
+const FIELD_LINK_OUT_FLAG: &str = "--field-link-out";
+const FIELD_LINK_OUT_INLINE_FLAG: &str = "--field-link-out=";
+const FIELD_LINK_OUT_ENV: &str = "NIXY_FIELD_LINK_OUT";
 
 /// Timeout for one telemetry query/reply round trip.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,15 +81,20 @@ fn encode_hex(bytes: &[u8; 16]) -> String {
 struct Config {
     spool_path: PathBuf,
     spool_max_rows: usize,
+    field_link: Option<FieldLinkPaths>,
 }
 
 fn parse_config(
     args: impl IntoIterator<Item = String>,
     env_spool_path: Option<String>,
     env_spool_max_rows: Option<String>,
+    env_field_link: Option<String>,
+    env_field_link_out: Option<String>,
 ) -> Result<Config, String> {
     let mut spool_path = None;
     let mut spool_max_rows = None;
+    let mut field_link = None;
+    let mut field_link_out = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == SPOOL_FLAG {
@@ -95,6 +117,40 @@ fn parse_config(
             spool_max_rows = Some(parse_max_rows(&value, SPOOL_MAX_ROWS_FLAG)?);
         } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_ROWS_INLINE_FLAG) {
             spool_max_rows = Some(parse_max_rows(value, SPOOL_MAX_ROWS_FLAG)?);
+        } else if arg == FIELD_LINK_FLAG {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{FIELD_LINK_FLAG} requires a field-link path"))?;
+            if value.is_empty() {
+                return Err(format!(
+                    "{FIELD_LINK_FLAG} requires a non-empty field-link path"
+                ));
+            }
+            field_link = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix(FIELD_LINK_INLINE_FLAG) {
+            if value.is_empty() {
+                return Err(format!(
+                    "{FIELD_LINK_FLAG} requires a non-empty field-link path"
+                ));
+            }
+            field_link = Some(PathBuf::from(value));
+        } else if arg == FIELD_LINK_OUT_FLAG {
+            let value = args.next().ok_or_else(|| {
+                format!("{FIELD_LINK_OUT_FLAG} requires a field-link output path")
+            })?;
+            if value.is_empty() {
+                return Err(format!(
+                    "{FIELD_LINK_OUT_FLAG} requires a non-empty field-link output path"
+                ));
+            }
+            field_link_out = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix(FIELD_LINK_OUT_INLINE_FLAG) {
+            if value.is_empty() {
+                return Err(format!(
+                    "{FIELD_LINK_OUT_FLAG} requires a non-empty field-link output path"
+                ));
+            }
+            field_link_out = Some(PathBuf::from(value));
         } else if arg.starts_with('-') {
             return Err(format!("unknown edge-gateway option: {arg}"));
         } else {
@@ -115,9 +171,34 @@ fn parse_config(
             None => DEFAULT_SPOOL_MAX_ROWS,
         },
     };
+    let field_link = field_link.or_else(|| {
+        env_field_link
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let field_link_out = field_link_out.or_else(|| {
+        env_field_link_out
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let field_link = match field_link {
+        Some(input) => Some(FieldLinkPaths {
+            output: field_link_out.unwrap_or_else(|| input.clone()),
+            input,
+        }),
+        None => {
+            if field_link_out.is_some() {
+                return Err(format!(
+                    "{FIELD_LINK_OUT_FLAG} requires {FIELD_LINK_FLAG} (or {FIELD_LINK_ENV})"
+                ));
+            }
+            None
+        }
+    };
     Ok(Config {
         spool_path,
         spool_max_rows,
+        field_link,
     })
 }
 
@@ -388,11 +469,131 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
+/// Uplink sink for `AppliedConfig` messages decoded from the field link.
+trait AppliedConfigUplink {
+    /// Publishes one encoded version-1 `AppliedConfig` frame on
+    /// `bench/nodes/config-applied`.
+    async fn publish_applied(&self, frame: &[u8]) -> Result<(), String>;
+}
+
+/// Zenoh-backed applied-config uplink.
+struct ZenohAppliedConfig<'a> {
+    session: &'a zenoh::Session,
+}
+
+impl AppliedConfigUplink for ZenohAppliedConfig<'_> {
+    async fn publish_applied(&self, frame: &[u8]) -> Result<(), String> {
+        self.session
+            .put(APPLIED_CONFIG_KEY, frame.to_vec())
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Applies one decoded field-link message to the gateway state and uplink.
+async fn handle_inbound(
+    gateway: &mut Gateway,
+    applied: &impl AppliedConfigUplink,
+    inbound: Inbound,
+) -> Result<(), SpoolError> {
+    match inbound {
+        Inbound::Telemetry(frame) => gateway.spool_frame(&frame).await?,
+        Inbound::AppliedConfig(config) => {
+            let mut buffer = [0u8; 64];
+            let message = Message::AppliedConfig(config);
+            let frame =
+                encode(&message, &mut buffer).expect("applied config fits in the frame buffer");
+            match applied.publish_applied(frame).await {
+                Ok(()) => gateway.log(&format!(
+                    "Applied config from field link node={} revision={}",
+                    encode_hex(&config.node.0),
+                    config.revision.get(),
+                )),
+                Err(error) => gateway.log(&format!(
+                    "Failed to publish applied config from field link: {error}"
+                )),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encodes one desired configuration for the field link and formats its log
+/// line.
+fn desired_config_output(desired: &ReportingConfig) -> Result<(Vec<u8>, String), String> {
+    let line = field_link::encode_config_line(desired).map_err(|error| error.to_string())?;
+    let message = format!(
+        "Field link config node={} revision={} interval_ms={}",
+        encode_hex(&desired.node.0),
+        desired.revision.get(),
+        desired.interval_ms.get(),
+    );
+    Ok((line, message))
+}
+
+/// Starts the field-link reader, writer, and `bench/nodes/config` bridge for
+/// `paths`, returning the stream of decoded inbound messages.
+async fn start_field_link(
+    session: &zenoh::Session,
+    paths: &FieldLinkPaths,
+    log: &Logger,
+) -> Result<mpsc::UnboundedReceiver<Inbound>, Box<dyn Error + Send + Sync>> {
+    let configs = session.declare_subscriber(CONFIG_KEY).await?;
+    let events = field_link::spawn_reader(paths.input.clone(), Arc::clone(log));
+    let lines = field_link::spawn_writer(paths.output.clone(), Arc::clone(log));
+    let bridge_log = Arc::clone(log);
+    tokio::spawn(async move {
+        loop {
+            let sample = match configs.recv_async().await {
+                Ok(sample) => sample,
+                Err(error) => {
+                    bridge_log(&format!("Field link config subscriber stopped: {error}"));
+                    return;
+                }
+            };
+            match decode(&sample.payload().to_bytes()) {
+                Ok(Message::DesiredConfig(desired)) => match desired_config_output(&desired) {
+                    Ok((line, message)) => {
+                        bridge_log(&message);
+                        if lines.send(line).is_err() {
+                            bridge_log("Field link writer stopped");
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        bridge_log(&format!("Ignoring invalid config on {CONFIG_KEY}: {error}"))
+                    }
+                },
+                Ok(_) => bridge_log(&format!("Ignoring non-config message on {CONFIG_KEY}")),
+                Err(error) => {
+                    bridge_log(&format!("Ignoring invalid config on {CONFIG_KEY}: {error}"))
+                }
+            }
+        }
+    });
+    Ok(events)
+}
+
+/// Waits for the next field-link event, or forever when no field link is
+/// configured or its reader has stopped.
+async fn next_field_event(events: &mut Option<mpsc::UnboundedReceiver<Inbound>>) -> Inbound {
+    match events {
+        Some(events) => loop {
+            if let Some(event) = events.recv().await {
+                return event;
+            }
+            std::future::pending::<()>().await;
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// Runs the gateway loop: one task owns the spool and selects over node
-/// samples and the retry/drain timer.
+/// samples, field-link events, and the retry/drain timer.
 async fn run(
     session: zenoh::Session,
     mut gateway: Gateway,
+    field_link: Option<FieldLinkPaths>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let nodes = session.declare_subscriber(NODE_TELEMETRY_KEY).await?;
     let pending = gateway.spool.len().await?;
@@ -402,6 +603,11 @@ async fn run(
         gateway.spool.max_rows(),
     ));
     let uplink = ZenohUplink { session: &session };
+    let applied_uplink = ZenohAppliedConfig { session: &session };
+    let mut field_events = match &field_link {
+        Some(paths) => Some(start_field_link(&session, paths, &gateway.log).await?),
+        None => None,
+    };
     let mut retry_at: Option<Instant> = None;
     loop {
         while retry_at.is_none_or(|at| Instant::now() >= at) {
@@ -422,6 +628,9 @@ async fn run(
                 let sample = sample?;
                 gateway.spool_frame(&sample.payload().to_bytes()).await?;
             }
+            event = next_field_event(&mut field_events) => {
+                handle_inbound(&mut gateway, &applied_uplink, event).await?;
+            }
             () = wait_until(retry_at) => {}
         }
     }
@@ -433,11 +642,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         std::env::args().skip(1),
         std::env::var(SPOOL_PATH_ENV).ok(),
         std::env::var(SPOOL_MAX_ROWS_ENV).ok(),
+        std::env::var(FIELD_LINK_ENV).ok(),
+        std::env::var(FIELD_LINK_OUT_ENV).ok(),
     )?;
     let spool = Spool::open(&config.spool_path, config.spool_max_rows).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
-    run(session, Gateway::new(spool, log)).await
+    run(session, Gateway::new(spool, log), config.field_link).await
 }
 
 #[cfg(test)]
@@ -545,14 +756,22 @@ mod tests {
 
     #[test]
     fn default_spool_configuration_uses_repository_local_path_and_10k_rows() {
-        let config = parse_config(Vec::new(), None, None).unwrap();
+        let config = parse_config(Vec::new(), None, None, None, None).unwrap();
         assert_eq!(config.spool_path, PathBuf::from("nixy-gateway-spool.db"));
         assert_eq!(config.spool_max_rows, 10_000);
+        assert_eq!(config.field_link, None);
     }
 
     #[test]
     fn spool_path_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env = parse_config(Vec::new(), Some("/tmp/env-spool.db".into()), None).unwrap();
+        let from_env = parse_config(
+            Vec::new(),
+            Some("/tmp/env-spool.db".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(from_env.spool_path, PathBuf::from("/tmp/env-spool.db"));
 
         let from_flag = parse_config(
@@ -564,39 +783,60 @@ mod tests {
             ],
             Some("/tmp/env-spool.db".into()),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(from_flag.spool_path, PathBuf::from("/tmp/flag-spool.db"));
         assert_eq!(from_flag.spool_max_rows, 5);
 
-        let inline = parse_config(["--spool=/tmp/inline.db".to_string()], None, None).unwrap();
+        let inline = parse_config(
+            ["--spool=/tmp/inline.db".to_string()],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(inline.spool_path, PathBuf::from("/tmp/inline.db"));
 
-        let empty_env = parse_config(Vec::new(), Some(String::new()), None).unwrap();
+        let empty_env = parse_config(Vec::new(), Some(String::new()), None, None, None).unwrap();
         assert_eq!(empty_env.spool_path, PathBuf::from(DEFAULT_SPOOL_PATH));
 
-        assert!(parse_config(["--spool".to_string()], None, None).is_err());
-        assert!(parse_config(["--spool=".to_string()], None, None).is_err());
-        assert!(parse_config(["--spool".to_string(), String::new()], None, None).is_err());
+        assert!(parse_config(["--spool".to_string()], None, None, None, None).is_err());
+        assert!(parse_config(["--spool=".to_string()], None, None, None, None).is_err());
+        assert!(
+            parse_config(
+                ["--spool".to_string(), String::new()],
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn spool_max_rows_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env = parse_config(Vec::new(), None, Some("42".into())).unwrap();
+        let from_env = parse_config(Vec::new(), None, Some("42".into()), None, None).unwrap();
         assert_eq!(from_env.spool_max_rows, 42);
 
         let from_flag = parse_config(
             ["--spool-max-rows".to_string(), "7".to_string()],
             None,
             Some("42".into()),
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(from_flag.spool_max_rows, 7);
 
-        let inline = parse_config(["--spool-max-rows=9".to_string()], None, None).unwrap();
+        let inline =
+            parse_config(["--spool-max-rows=9".to_string()], None, None, None, None).unwrap();
         assert_eq!(inline.spool_max_rows, 9);
 
-        let empty_env = parse_config(Vec::new(), None, Some(String::new())).unwrap();
+        let empty_env = parse_config(Vec::new(), None, Some(String::new()), None, None).unwrap();
         assert_eq!(empty_env.spool_max_rows, DEFAULT_SPOOL_MAX_ROWS);
 
         for args in [
@@ -606,24 +846,171 @@ mod tests {
             vec!["--spool-max-rows".to_string(), "abc".to_string()],
             vec!["--spool-max-rows=".to_string()],
         ] {
-            assert!(parse_config(args.clone(), None, None).is_err(), "{args:?}");
+            assert!(
+                parse_config(args.clone(), None, None, None, None).is_err(),
+                "{args:?}"
+            );
         }
-        assert!(parse_config(Vec::new(), None, Some("0".into())).is_err());
-        assert!(parse_config(Vec::new(), None, Some("abc".into())).is_err());
+        assert!(parse_config(Vec::new(), None, Some("0".into()), None, None).is_err());
+        assert!(parse_config(Vec::new(), None, Some("abc".into()), None, None).is_err());
     }
 
     #[test]
     fn unknown_flags_and_positional_arguments_are_rejected() {
-        let error = parse_config(["--bogus".to_string()], None, None).unwrap_err();
+        let error = parse_config(["--bogus".to_string()], None, None, None, None).unwrap_err();
         assert!(
             error.contains("unknown edge-gateway option: --bogus"),
             "error was: {error}"
         );
 
-        let error = parse_config(["positional".to_string()], None, None).unwrap_err();
+        let error = parse_config(["positional".to_string()], None, None, None, None).unwrap_err();
         assert!(
             error.contains("unexpected edge-gateway argument: positional"),
             "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn field_link_paths_come_from_flags_or_environment_with_flag_precedence() {
+        let from_env =
+            parse_config(Vec::new(), None, None, Some("/tmp/env-in".into()), None).unwrap();
+        assert_eq!(
+            from_env.field_link,
+            Some(FieldLinkPaths {
+                input: PathBuf::from("/tmp/env-in"),
+                output: PathBuf::from("/tmp/env-in"),
+            })
+        );
+
+        let both_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            Some("/tmp/env-in".into()),
+            Some("/tmp/env-out".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            both_env.field_link,
+            Some(FieldLinkPaths {
+                input: PathBuf::from("/tmp/env-in"),
+                output: PathBuf::from("/tmp/env-out"),
+            })
+        );
+
+        let flags = parse_config(
+            [
+                "--field-link".to_string(),
+                "/tmp/flag-in".to_string(),
+                "--field-link-out".to_string(),
+                "/tmp/flag-out".to_string(),
+            ],
+            None,
+            None,
+            Some("/tmp/env-in".into()),
+            Some("/tmp/env-out".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            flags.field_link,
+            Some(FieldLinkPaths {
+                input: PathBuf::from("/tmp/flag-in"),
+                output: PathBuf::from("/tmp/flag-out"),
+            })
+        );
+
+        let inline = parse_config(
+            [
+                "--field-link=/tmp/inline-in".to_string(),
+                "--field-link-out=/tmp/inline-out".to_string(),
+            ],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            inline.field_link,
+            Some(FieldLinkPaths {
+                input: PathBuf::from("/tmp/inline-in"),
+                output: PathBuf::from("/tmp/inline-out"),
+            })
+        );
+
+        // Each setting takes the flag over the environment independently.
+        let mixed = parse_config(
+            ["--field-link".to_string(), "/tmp/flag-in".to_string()],
+            None,
+            None,
+            Some("/tmp/env-in".into()),
+            Some("/tmp/env-out".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.field_link,
+            Some(FieldLinkPaths {
+                input: PathBuf::from("/tmp/flag-in"),
+                output: PathBuf::from("/tmp/env-out"),
+            })
+        );
+
+        let empty_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .unwrap();
+        assert_eq!(empty_env.field_link, None);
+    }
+
+    #[test]
+    fn field_link_validation_rejects_empty_missing_and_output_only_values() {
+        for args in [
+            vec!["--field-link".to_string()],
+            vec!["--field-link=".to_string()],
+            vec!["--field-link".to_string(), String::new()],
+            vec!["--field-link-out".to_string()],
+            vec!["--field-link-out=".to_string()],
+            vec!["--field-link-out".to_string(), String::new()],
+        ] {
+            assert!(
+                parse_config(args.clone(), None, None, None, None).is_err(),
+                "{args:?}"
+            );
+        }
+
+        let error = parse_config(
+            ["--field-link-out".to_string(), "/tmp/out".to_string()],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("--field-link-out requires --field-link"),
+            "error was: {error}"
+        );
+
+        let error =
+            parse_config(Vec::new(), None, None, None, Some("/tmp/out".into())).unwrap_err();
+        assert!(
+            error.contains("--field-link-out requires --field-link"),
+            "error was: {error}"
+        );
+
+        assert!(
+            parse_config(
+                Vec::new(),
+                None,
+                None,
+                Some(String::new()),
+                Some("/tmp/out".into()),
+            )
+            .is_err()
         );
     }
 
@@ -683,6 +1070,166 @@ mod tests {
         assert_eq!(
             lines[1],
             "Ignoring non-telemetry message on bench/nodes/telemetry"
+        );
+    }
+
+    fn hex_bytes(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn hex_decode(value: &str) -> Vec<u8> {
+        value
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let high = char::from(pair[0]).to_digit(16).unwrap() as u8;
+                let low = char::from(pair[1]).to_digit(16).unwrap() as u8;
+                (high << 4) | low
+            })
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct RecordingAppliedConfig {
+        published: StdMutex<Vec<Vec<u8>>>,
+        fail: bool,
+    }
+
+    impl RecordingAppliedConfig {
+        fn published(&self) -> Vec<Vec<u8>> {
+            self.published.lock().unwrap().clone()
+        }
+    }
+
+    impl AppliedConfigUplink for RecordingAppliedConfig {
+        async fn publish_applied(&self, frame: &[u8]) -> Result<(), String> {
+            if self.fail {
+                return Err("publish failed".to_string());
+            }
+            self.published.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn field_link_telemetry_line_is_spooled_through_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway(&dir, 10).await;
+        let applied = RecordingAppliedConfig::default();
+        let line = b"TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000019c31\r\n";
+        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+            panic!("golden telemetry line should decode");
+        };
+
+        handle_inbound(&mut gateway, &applied, inbound)
+            .await
+            .unwrap();
+
+        assert_eq!(gateway.spool.len().await.unwrap(), 1);
+        let row = gateway.spool.next_pending().await.unwrap().unwrap();
+        assert_eq!(row.node_id, [2; 16]);
+        assert_eq!(row.record_id, 1_u128.to_be_bytes());
+        assert_eq!(
+            row.payload,
+            hex_decode("010002020202020202020202020202020202000000000000000000000000000000019c31")
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!(
+                "Spooled node={} record={}",
+                hex(2),
+                hex_bytes(&1_u128.to_be_bytes())
+            )]
+        );
+        assert!(applied.published().is_empty());
+
+        // A repeated line keeps the original row and logs a duplicate.
+        let field_link::LineOutcome::Inbound(duplicate) = field_link::decode_input_line(line)
+        else {
+            panic!("golden telemetry line should decode");
+        };
+        handle_inbound(&mut gateway, &applied, duplicate)
+            .await
+            .unwrap();
+        assert_eq!(gateway.spool.len().await.unwrap(), 1);
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Duplicate node={} record={} ignored",
+                hex(2),
+                hex_bytes(&1_u128.to_be_bytes())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn field_link_applied_line_is_published_and_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway(&dir, 10).await;
+        let applied = RecordingAppliedConfig::default();
+        let line = b"APPLIED 010202020202020202020202020202020202010a\r\n";
+        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+            panic!("golden applied line should decode");
+        };
+
+        handle_inbound(&mut gateway, &applied, inbound)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            applied.published(),
+            vec![hex_decode("010202020202020202020202020202020202010a")]
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!(
+                "Applied config from field link node={} revision=1",
+                hex(2)
+            )]
+        );
+        assert_eq!(gateway.spool.len().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn field_link_applied_publish_failure_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway(&dir, 10).await;
+        let applied = RecordingAppliedConfig {
+            fail: true,
+            ..RecordingAppliedConfig::default()
+        };
+        let line = b"APPLIED 010202020202020202020202020202020202010a\r\n";
+        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+            panic!("golden applied line should decode");
+        };
+
+        handle_inbound(&mut gateway, &applied, inbound)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec!["Failed to publish applied config from field link: publish failed".to_string()]
+        );
+    }
+
+    #[test]
+    fn desired_config_output_encodes_the_config_line_and_log() {
+        let desired = ReportingConfig {
+            node: NodeId([2; 16]),
+            revision: std::num::NonZeroU32::new(1).unwrap(),
+            interval_ms: std::num::NonZeroU32::new(10).unwrap(),
+        };
+        let (line, message) = desired_config_output(&desired).unwrap();
+        assert_eq!(line, b"CONFIG 010102020202020202020202020202020202010a\r\n");
+        assert_eq!(
+            message,
+            format!(
+                "Field link config node={} revision=1 interval_ms=10",
+                hex(2)
+            )
         );
     }
 
