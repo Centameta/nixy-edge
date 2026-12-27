@@ -1,0 +1,18 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Durable fleet reading store on SQLite with versioned migrations"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+wire-protocol.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"
