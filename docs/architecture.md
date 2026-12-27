@@ -167,5 +167,5 @@ collection and replay before signed OTA or AI.
 | --- | --- |
 | 1. Cargo/Nix monorepo and binary cache | M0 provides the pinned workspace and Postcard codec. Keep `rust-overlay` for now; Fenix/Crane, Attic, and Headscale/WireGuard are not configured here. Add stream framing such as COBS when a byte-stream transport needs it. |
 | 2. Cross-platform edge and offline OTA | M1/M2 prove the gateway and offline recovery; M4 covers signed updates and rollback. The 8 GB image and update-size budgets are targets to measure on hardware, not verified capabilities. |
-| 3. Cloud, dashboard, and AI | M1 targets durable ingestion and dashboard visibility before M5 adds analytics. The [stack decision](decisions.md#7-select-rust-components-by-milestone) selects Turso for the gateway spool and leaves fleet storage open rather than adopting the blueprint's PostgreSQL stack. |
+| 3. Cloud, dashboard, and AI | M1 targets durable ingestion and dashboard visibility before M5 adds analytics. The [stack decision](decisions.md#7-select-rust-components-by-milestone) selects Turso for the gateway spool and SQLite for the fleet store rather than adopting the blueprint's PostgreSQL stack. |
 | 4. Embassy on STM32 | M2 covers physical telemetry; M4 covers signed MCU firmware updates separately from Pi OS updates. Compiling the codec for Cortex-M does not validate STM32 firmware. |

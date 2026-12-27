@@ -54,13 +54,16 @@ simulator currently reuses its record sequence after restart. Neither is
 proof that replay works.
 
 The next bench slice is durable gateway buffering and idempotent server
-ingestion. Use embedded Turso for the gateway spool; fleet storage is
-still open (see decision 7). Preserve source record identity, make the
+ingestion. Use embedded Turso for the gateway spool; the fleet store is
+decided in decision 7 and section 11 (SQLite via `rusqlite` behind
+`crates/storage`). Preserve source record identity, make the
 server acknowledge only after a committed write, and remove buffered records
 only after that acknowledgment. Verify an outage by cutting the upstream
 path while collection continues, restarting the gateway, then checking that
 the expected readings reach the server without duplicate rows. Keep model
-training, signed OTA, and other later steps out of that slice.
+training, signed OTA, and other later steps out of that slice. The schemas,
+ack contract, and outage check for this slice are fixed in
+[M1 durable replay](m1-durable-replay.md).
 
 ## 4. Report what the telemetry actually proves
 
@@ -111,7 +114,8 @@ dependency install or a claim that the component is already integrated.
 | --- | --- | --- |
 | In use | [Tokio](https://tokio.rs/), [Zenoh](https://github.com/eclipse-zenoh/zenoh), [Axum](https://github.com/tokio-rs/axum), [Leptos](https://github.com/leptos-rs/leptos) | Keep the native async runtime and transport, fleet and bench HTTP services, and browser WASM UI. Keep browser controls and fleet operations separate. |
 | In use | [Serde](https://serde.rs/) and [Postcard](https://github.com/jamesmunns/postcard) | Keep the versioned bench codec allocation-free and `no_std`. Field adapters can use different wire formats. |
-| Selected for gateway spool (M1) | [Turso Database](https://github.com/tursodatabase/turso) | Use the `turso` crate for the embedded Rust engine, not `libsql` or the standard SQLx SQLite driver. Verify transactions and restart durability on the Pi before relying on the spool. Fleet storage remains open; do not assume Turso's experimental PostgreSQL frontend is a drop-in replacement. Nixy Edge owns source identity, spool limits, idempotent writes, and acknowledgment after commit. |
+| Selected for gateway spool (M1) | [Turso Database](https://github.com/tursodatabase/turso) | Use the `turso` crate for the embedded Rust engine, not `libsql` or the standard SQLx SQLite driver. Verify transactions and restart durability on the Pi before relying on the spool. Fleet storage is selected separately (next row); do not assume Turso's experimental PostgreSQL frontend is a drop-in replacement. Nixy Edge owns source identity, spool limits, idempotent writes, and acknowledgment after commit. |
+| Selected for fleet storage (M1) | [SQLite](https://sqlite.org/) via [rusqlite](https://github.com/rusqlite/rusqlite) | Use the bundled `rusqlite` driver behind `crates/storage` for the fleet server's durable reading store and versioned SQL migrations. Key rows by the source node and record IDs so retries are idempotent, and acknowledge only after a committed write. Keep the store behind `crates/storage` so a later PostgreSQL backend can replace it if the Ubuntu deployment needs a server database; the loopback bench runs without a database service. |
 | Selected for M2 | [Embassy](https://github.com/embassy-rs/embassy), [probe-rs](https://probe.rs/), and [Centameta's LabWired fork](https://github.com/Centameta/labwired) | Use Embassy on the [NUCLEO-F103RB with BME280](../firmware/stm32-node/README.md), probe-rs for physical debugging, and the in-tree LabWired CLI for firmware tests, not a root Cargo dependency. Keep the gateway native in the local bench and use a physical Raspberry Pi for hardware validation. |
 | Selected when diagnostics need export | [tracing](https://github.com/tokio-rs/tracing) and [OpenTelemetry Rust](https://opentelemetry.io/docs/languages/rust/) | Instrument native services with tracing; add OpenTelemetry export when an operating environment needs collection across processes or hosts. Keep diagnostics separate from product telemetry. |
 
@@ -237,3 +241,41 @@ the verified LabWired facts.
   `crates/playground-wasm` were retired and deleted in `f2674e4e` (#14) and
   stay parked on their prior branches. The three-panel `session.jsonl` slice is
   superseded as default path and kept for reference.
+
+## 11. M1 durable replay: spool schema, ack after commit, SQLite fleet store
+
+This section closes the two open points of decision 3: the fleet store and the
+concrete durable-replay contract. The full plan, schemas, state machine, and
+outage check live in [M1 durable replay](m1-durable-replay.md).
+
+- **Record identity:** `(node_id, record_id)` from the version-1 `Telemetry`
+  frame, 16 bytes each, preserved unchanged from source to fleet row. No wall
+  clock or gateway ID participates in identity.
+- **Gateway spool:** `turso` 0.8.4 (`default-features = false`) with a `spool`
+  table keyed `UNIQUE (node_id, record_id)`, storing the exact received frame
+  bytes plus `received_at_ms` and `committed_at_ms`. Row cap default 10,000
+  (`--spool-max-rows` / `NIXY_SPOOL_MAX_ROWS`); eviction removes the oldest
+  rows by insertion sequence in the same transaction as the insert and is
+  logged.
+- **State machine:** receive -> commit to spool -> send oldest-first -> decode
+  a version-2 `Ack` matching node and record -> delete row. Timeouts and
+  failed replies keep the row pending and retry with backoff; every spool row
+  is pending after a crash; nothing is deleted before an ack is decoded.
+- **Ack contract:** Zenoh query/reply on `bench/gateway/telemetry` (decision 2
+  keeps HTTP for the dashboard). The server commits through `crates/storage`
+  and replies with the existing version-2 `Message::Ack` only after the commit
+  returns; a duplicate insert is still acknowledged; no wire-protocol change.
+- **Fleet storage:** SQLite (bundled 3.55.0) via `rusqlite` 0.44 behind the
+  `crates/storage` workspace member, with `readings` keyed
+  `UNIQUE (node_id, record_id)` and `PRAGMA user_version` migrations. The
+  loopback bench runs without a database service; `crates/storage` remains the
+  seam for a later PostgreSQL backend if Ubuntu deployment needs one.
+- **Verification:** `bench/check-replay.sh` stops the fleet server while the
+  node keeps publishing, kills and restarts the gateway with the same spool,
+  restores the server, and asserts every spooled record reached `/readings`
+  exactly once, including a lost-ack retry (`--drop-first-ack` bench flag) that
+  must leave one row. Container probes verified both crates build and survive
+  reopen (Turso also across SIGKILL); Pi durability stays M2 hardware work.
+- **Out of scope:** model training, signed OTA, physical Pi validation beyond
+  the loopback bench, node-side persistence, and changes to
+  `third_party/labwired/`.
