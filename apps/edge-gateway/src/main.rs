@@ -1,6 +1,10 @@
 //! Relays node telemetry through a durable Turso spool and deletes each record
 //! only after the fleet server acknowledges its durable commit.
 //!
+//! With `--spool-batch-max` above 1 it sends up to that many stored frames for
+//! the oldest row's node concatenated in one query and deletes every row listed
+//! in the matching version-2 acknowledgment.
+//!
 //! An optional UART field link (`--field-link`) reads framed node lines from a
 //! character device or FIFO into the same spool path and bridges desired and
 //! applied reporting configuration between Zenoh and the field link.
@@ -16,7 +20,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use field_link::{FieldLinkPaths, Inbound};
 use spool::{CommitOutcome, EvictionReason, Spool, SpoolError, SpoolRow};
 use tokio::sync::mpsc;
-use wire_protocol::{Message, NodeId, RecordId, ReportingConfig, decode, decode_v2, encode};
+use wire_protocol::{
+    AckRecords, MAX_ACK_RECORDS, Message, NodeId, RecordId, ReportingConfig, decode, decode_v2,
+    encode,
+};
 
 /// Zenoh key carrying telemetry samples from nodes.
 const NODE_TELEMETRY_KEY: &str = "bench/nodes/telemetry";
@@ -36,6 +43,9 @@ const DEFAULT_SPOOL_MAX_ROWS: usize = 10_000;
 /// Default spool payload-byte cap (16 MiB) when neither `--spool-max-bytes`
 /// nor `NIXY_SPOOL_MAX_BYTES` is set.
 const DEFAULT_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum records per query when neither `--spool-batch-max` nor
+/// `NIXY_SPOOL_BATCH_MAX` is set.
+const DEFAULT_SPOOL_BATCH_MAX: usize = 1;
 const SPOOL_FLAG: &str = "--spool";
 const SPOOL_INLINE_FLAG: &str = "--spool=";
 const SPOOL_PATH_ENV: &str = "NIXY_SPOOL_PATH";
@@ -45,6 +55,9 @@ const SPOOL_MAX_ROWS_ENV: &str = "NIXY_SPOOL_MAX_ROWS";
 const SPOOL_MAX_BYTES_FLAG: &str = "--spool-max-bytes";
 const SPOOL_MAX_BYTES_INLINE_FLAG: &str = "--spool-max-bytes=";
 const SPOOL_MAX_BYTES_ENV: &str = "NIXY_SPOOL_MAX_BYTES";
+const SPOOL_BATCH_MAX_FLAG: &str = "--spool-batch-max";
+const SPOOL_BATCH_MAX_INLINE_FLAG: &str = "--spool-batch-max=";
+const SPOOL_BATCH_MAX_ENV: &str = "NIXY_SPOOL_BATCH_MAX";
 const FIELD_LINK_FLAG: &str = "--field-link";
 const FIELD_LINK_INLINE_FLAG: &str = "--field-link=";
 const FIELD_LINK_ENV: &str = "NIXY_FIELD_LINK";
@@ -91,6 +104,7 @@ struct Config {
     spool_path: PathBuf,
     spool_max_rows: usize,
     spool_max_bytes: usize,
+    spool_batch_max: usize,
     field_link: Option<FieldLinkPaths>,
 }
 
@@ -101,10 +115,12 @@ fn parse_config(
     env_spool_max_bytes: Option<String>,
     env_field_link: Option<String>,
     env_field_link_out: Option<String>,
+    env_spool_batch_max: Option<String>,
 ) -> Result<Config, String> {
     let mut spool_path = None;
     let mut spool_max_rows = None;
     let mut spool_max_bytes = None;
+    let mut spool_batch_max = None;
     let mut field_link = None;
     let mut field_link_out = None;
     let mut args = args.into_iter();
@@ -136,6 +152,13 @@ fn parse_config(
             spool_max_bytes = Some(parse_max_bytes(&value, SPOOL_MAX_BYTES_FLAG)?);
         } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_BYTES_INLINE_FLAG) {
             spool_max_bytes = Some(parse_max_bytes(value, SPOOL_MAX_BYTES_FLAG)?);
+        } else if arg == SPOOL_BATCH_MAX_FLAG {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{SPOOL_BATCH_MAX_FLAG} requires a batch size"))?;
+            spool_batch_max = Some(parse_batch_max(&value, SPOOL_BATCH_MAX_FLAG)?);
+        } else if let Some(value) = arg.strip_prefix(SPOOL_BATCH_MAX_INLINE_FLAG) {
+            spool_batch_max = Some(parse_batch_max(value, SPOOL_BATCH_MAX_FLAG)?);
         } else if arg == FIELD_LINK_FLAG {
             let value = args
                 .next()
@@ -197,6 +220,13 @@ fn parse_config(
             None => DEFAULT_SPOOL_MAX_BYTES,
         },
     };
+    let spool_batch_max = match spool_batch_max {
+        Some(batch) => batch,
+        None => match env_spool_batch_max.filter(|value| !value.is_empty()) {
+            Some(value) => parse_batch_max(&value, SPOOL_BATCH_MAX_ENV)?,
+            None => DEFAULT_SPOOL_BATCH_MAX,
+        },
+    };
     let field_link = field_link.or_else(|| {
         env_field_link
             .filter(|path| !path.is_empty())
@@ -225,6 +255,7 @@ fn parse_config(
         spool_path,
         spool_max_rows,
         spool_max_bytes,
+        spool_batch_max,
         field_link,
     })
 }
@@ -249,6 +280,18 @@ fn parse_max_bytes(value: &str, source: &str) -> Result<usize, String> {
     Ok(bytes)
 }
 
+fn parse_batch_max(value: &str, source: &str) -> Result<usize, String> {
+    let batch = value
+        .parse::<usize>()
+        .map_err(|error| format!("invalid {source} value {value:?}: {error}"))?;
+    if !(1..=MAX_ACK_RECORDS).contains(&batch) {
+        return Err(format!(
+            "{source} requires a batch size between 1 and {MAX_ACK_RECORDS}, got {batch}"
+        ));
+    }
+    Ok(batch)
+}
+
 /// One reply received for a telemetry query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UplinkReply {
@@ -267,21 +310,24 @@ enum QueryResult {
     Failed,
 }
 
-/// Transport used by the gateway state machine to send a stored frame.
+/// Transport used by the gateway state machine to send a stored frame or a
+/// concatenated same-node batch of frames.
 trait Uplink {
     /// Sends `payload` on the telemetry key and collects the replies.
     async fn query(&self, payload: &[u8]) -> QueryResult;
 }
 
-/// Outcome of one delivery attempt for the lowest-`seq` pending row.
+/// Outcome of one delivery attempt for the lowest-`seq` pending row or
+/// same-node batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     /// The spool has no pending rows.
     Idle,
-    /// A matching acknowledgment arrived and the row was deleted.
+    /// A matching acknowledgment arrived and the selected row or batch was
+    /// deleted.
     Acked,
-    /// No matching acknowledgment arrived; the row stays pending and the next
-    /// attempt waits `retry_in`.
+    /// No matching acknowledgment arrived; the selected rows stay pending and
+    /// the next attempt waits `retry_in`.
     Unacked { retry_in: Duration },
 }
 
@@ -314,15 +360,17 @@ impl Backoff {
 struct Gateway {
     spool: Spool,
     log: Logger,
+    batch_max: usize,
     backoff: Backoff,
     last_unavailable_log: Option<Instant>,
 }
 
 impl Gateway {
-    fn new(spool: Spool, log: Logger) -> Self {
+    fn new(spool: Spool, log: Logger, batch_max: usize) -> Self {
         Self {
             spool,
             log,
+            batch_max,
             backoff: Backoff::new(),
             last_unavailable_log: None,
         }
@@ -425,12 +473,26 @@ impl Gateway {
         Ok(deleted)
     }
 
-    /// Takes the lowest-`seq` pending row, queries the uplink, and settles the
-    /// row on a matching version-2 acknowledgment.
+    /// Takes the next pending row or same-node batch, queries the uplink, and
+    /// settles it on a matching version-2 acknowledgment.
     ///
-    /// A missing, error, malformed, or non-matching reply leaves the row
-    /// pending and returns the backoff delay before the next attempt.
+    /// With `batch_max == 1` this is exactly the single-row path. With
+    /// `batch_max > 1` it selects up to `batch_max` lowest-`seq` rows for the
+    /// node of the oldest pending row and sends their stored frames
+    /// concatenated in one query.
+    ///
+    /// A missing, error, malformed, or non-matching reply leaves the selected
+    /// rows pending and returns the backoff delay before the next attempt.
     async fn deliver_next(&mut self, uplink: &impl Uplink) -> Result<Delivery, SpoolError> {
+        if self.batch_max > 1 {
+            self.deliver_batch(uplink).await
+        } else {
+            self.deliver_single(uplink).await
+        }
+    }
+
+    /// M1 single-row delivery: sends the lowest-`seq` pending frame unchanged.
+    async fn deliver_single(&mut self, uplink: &impl Uplink) -> Result<Delivery, SpoolError> {
         let Some(row) = self.spool.next_pending().await? else {
             return Ok(Delivery::Idle);
         };
@@ -447,43 +509,126 @@ impl Gateway {
             }
         }
         if acked {
-            self.backoff.reset();
-            self.last_unavailable_log = None;
+            self.mark_acked();
             Ok(Delivery::Acked)
         } else {
-            let pending = self.spool.len().await?;
-            let retry_in = self.backoff.current();
-            let now = Instant::now();
-            let should_log = self
-                .last_unavailable_log
-                .is_none_or(|last| now.duration_since(last) >= UNAVAILABLE_LOG_INTERVAL);
-            if should_log {
+            self.unacked(&row.node_id, &row.record_id).await
+        }
+    }
+
+    /// Batched delivery: takes up to `batch_max` lowest-`seq` pending rows for
+    /// the node of the oldest pending row, sends their stored frames
+    /// concatenated in `seq` order as one query, and deletes every selected
+    /// row listed in a matching version-2 ack.
+    async fn deliver_batch(&mut self, uplink: &impl Uplink) -> Result<Delivery, SpoolError> {
+        let rows = self.spool.next_pending_batch(self.batch_max).await?;
+        let Some(oldest) = rows.first() else {
+            return Ok(Delivery::Idle);
+        };
+        let node_id = oldest.node_id;
+        let oldest_record_id = oldest.record_id;
+        let mut query = Vec::new();
+        for row in &rows {
+            query.extend_from_slice(&row.payload);
+        }
+        self.log(&format!(
+            "Batch query node={} records={}",
+            encode_hex(&node_id),
+            rows.len()
+        ));
+        let result = uplink.query(&query).await;
+        let mut acked_records: Vec<RecordId> = Vec::new();
+        if let QueryResult::Replies(replies) = &result {
+            for reply in replies {
+                if let UplinkReply::Payload(payload) = reply
+                    && let Some(records) = matching_ack_records(payload, &node_id)
+                {
+                    for record in records.as_slice() {
+                        if !acked_records.contains(record) {
+                            acked_records.push(*record);
+                        }
+                    }
+                }
+            }
+        }
+        let mut deleted = 0usize;
+        let mut pending = 0usize;
+        for row in &rows {
+            if acked_records.contains(&RecordId(row.record_id))
+                && self.spool.delete(&row.node_id, &row.record_id).await?
+            {
+                deleted += 1;
+                pending = self.spool.len().await?;
                 self.log(&format!(
-                    "Uplink unavailable for node={} record={}; retrying in {} ms (pending={pending})",
+                    "Acked node={} record={} pending={pending}",
                     encode_hex(&row.node_id),
                     encode_hex(&row.record_id),
-                    retry_in.as_millis(),
                 ));
-                self.last_unavailable_log = Some(now);
             }
-            self.backoff.advance();
-            Ok(Delivery::Unacked { retry_in })
         }
+        if deleted > 0 {
+            self.log(&format!(
+                "Batch ack node={} records={deleted} pending={pending}",
+                encode_hex(&node_id),
+            ));
+            self.mark_acked();
+            Ok(Delivery::Acked)
+        } else {
+            self.unacked(&node_id, &oldest_record_id).await
+        }
+    }
+
+    /// Resets retry state after a matching acknowledgment.
+    fn mark_acked(&mut self) {
+        self.backoff.reset();
+        self.last_unavailable_log = None;
+    }
+
+    /// Records an unacknowledged attempt, logs a throttled `Uplink unavailable`
+    /// line, advances the backoff, and returns the retry delay.
+    async fn unacked(
+        &mut self,
+        node_id: &[u8; 16],
+        record_id: &[u8; 16],
+    ) -> Result<Delivery, SpoolError> {
+        let pending = self.spool.len().await?;
+        let retry_in = self.backoff.current();
+        let now = Instant::now();
+        let should_log = self
+            .last_unavailable_log
+            .is_none_or(|last| now.duration_since(last) >= UNAVAILABLE_LOG_INTERVAL);
+        if should_log {
+            self.log(&format!(
+                "Uplink unavailable for node={} record={}; retrying in {} ms (pending={pending})",
+                encode_hex(node_id),
+                encode_hex(record_id),
+                retry_in.as_millis(),
+            ));
+            self.last_unavailable_log = Some(now);
+        }
+        self.backoff.advance();
+        Ok(Delivery::Unacked { retry_in })
+    }
+}
+
+/// Returns the acknowledged record IDs when `payload` decodes as a version-2
+/// `Ack` for `node_id`.
+fn matching_ack_records(payload: &[u8], node_id: &[u8; 16]) -> Option<AckRecords> {
+    match decode_v2(payload) {
+        Ok(Message::Ack(ack)) if ack.node == NodeId(*node_id) => Some(ack.records),
+        _ => None,
     }
 }
 
 /// Returns `true` when `payload` decodes as a version-2 `Ack` for `node_id`
 /// whose `records` list contains `record_id`.
 fn ack_matches(payload: &[u8], node_id: &[u8; 16], record_id: &[u8; 16]) -> bool {
-    match decode_v2(payload) {
-        Ok(Message::Ack(ack)) => {
-            ack.node == NodeId(*node_id) && ack.records.as_slice().contains(&RecordId(*record_id))
-        }
-        _ => false,
-    }
+    matching_ack_records(payload, node_id)
+        .is_some_and(|records| records.as_slice().contains(&RecordId(*record_id)))
 }
 
-/// Zenoh-backed uplink that sends one stored telemetry frame per query.
+/// Zenoh-backed uplink that sends one stored telemetry frame or one
+/// same-node batch of concatenated frames per query.
 struct ZenohUplink<'a> {
     session: &'a zenoh::Session,
 }
@@ -719,6 +864,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         std::env::var(SPOOL_MAX_BYTES_ENV).ok(),
         std::env::var(FIELD_LINK_ENV).ok(),
         std::env::var(FIELD_LINK_OUT_ENV).ok(),
+        std::env::var(SPOOL_BATCH_MAX_ENV).ok(),
     )?;
     let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
     let mut spool = Spool::open(
@@ -729,7 +875,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     .await?;
     compact_spool_if_wasteful(&mut spool, &log).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
-    run(session, Gateway::new(spool, log), config.field_link).await
+    run(
+        session,
+        Gateway::new(spool, log, config.spool_batch_max),
+        config.field_link,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -798,7 +949,7 @@ mod tests {
         dir: &tempfile::TempDir,
         max_rows: usize,
     ) -> (Gateway, Arc<StdMutex<Vec<String>>>) {
-        gateway_with_caps(dir, max_rows, DEFAULT_SPOOL_MAX_BYTES).await
+        gateway_with_batch(dir, max_rows, DEFAULT_SPOOL_MAX_BYTES, 1).await
     }
 
     async fn gateway_with_caps(
@@ -806,11 +957,20 @@ mod tests {
         max_rows: usize,
         max_bytes: usize,
     ) -> (Gateway, Arc<StdMutex<Vec<String>>>) {
+        gateway_with_batch(dir, max_rows, max_bytes, 1).await
+    }
+
+    async fn gateway_with_batch(
+        dir: &tempfile::TempDir,
+        max_rows: usize,
+        max_bytes: usize,
+        batch_max: usize,
+    ) -> (Gateway, Arc<StdMutex<Vec<String>>>) {
         let (log, lines) = recording_logger();
         let spool = Spool::open(dir.path().join("spool.db"), max_rows, max_bytes)
             .await
             .expect("spool opens");
-        (Gateway::new(spool, log), lines)
+        (Gateway::new(spool, log, batch_max), lines)
     }
 
     /// Fake uplink that replays canned query results and records payloads.
@@ -845,11 +1005,13 @@ mod tests {
 
     #[test]
     fn default_spool_configuration_uses_repository_local_path_and_10k_rows() {
-        let config = parse_config(Vec::new(), None, None, None, None, None).unwrap();
+        let config = parse_config(Vec::new(), None, None, None, None, None, None).unwrap();
         assert_eq!(config.spool_path, PathBuf::from("nixy-gateway-spool.db"));
         assert_eq!(config.spool_max_rows, 10_000);
         assert_eq!(config.spool_max_bytes, 16 * 1024 * 1024);
         assert_eq!(config.spool_max_bytes, DEFAULT_SPOOL_MAX_BYTES);
+        assert_eq!(config.spool_batch_max, 1);
+        assert_eq!(config.spool_batch_max, DEFAULT_SPOOL_BATCH_MAX);
         assert_eq!(config.field_link, None);
     }
 
@@ -858,6 +1020,7 @@ mod tests {
         let from_env = parse_config(
             Vec::new(),
             Some("/tmp/env-spool.db".into()),
+            None,
             None,
             None,
             None,
@@ -878,6 +1041,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(from_flag.spool_path, PathBuf::from("/tmp/flag-spool.db"));
@@ -890,19 +1054,31 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(inline.spool_path, PathBuf::from("/tmp/inline.db"));
 
-        let empty_env =
-            parse_config(Vec::new(), Some(String::new()), None, None, None, None).unwrap();
+        let empty_env = parse_config(
+            Vec::new(),
+            Some(String::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(empty_env.spool_path, PathBuf::from(DEFAULT_SPOOL_PATH));
 
-        assert!(parse_config(["--spool".to_string()], None, None, None, None, None).is_err());
-        assert!(parse_config(["--spool=".to_string()], None, None, None, None, None).is_err());
+        assert!(parse_config(["--spool".to_string()], None, None, None, None, None, None).is_err());
+        assert!(
+            parse_config(["--spool=".to_string()], None, None, None, None, None, None).is_err()
+        );
         assert!(
             parse_config(
                 ["--spool".to_string(), String::new()],
+                None,
                 None,
                 None,
                 None,
@@ -915,13 +1091,15 @@ mod tests {
 
     #[test]
     fn spool_max_rows_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env = parse_config(Vec::new(), None, Some("42".into()), None, None, None).unwrap();
+        let from_env =
+            parse_config(Vec::new(), None, Some("42".into()), None, None, None, None).unwrap();
         assert_eq!(from_env.spool_max_rows, 42);
 
         let from_flag = parse_config(
             ["--spool-max-rows".to_string(), "7".to_string()],
             None,
             Some("42".into()),
+            None,
             None,
             None,
             None,
@@ -936,12 +1114,21 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(inline.spool_max_rows, 9);
 
-        let empty_env =
-            parse_config(Vec::new(), None, Some(String::new()), None, None, None).unwrap();
+        let empty_env = parse_config(
+            Vec::new(),
+            None,
+            Some(String::new()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(empty_env.spool_max_rows, DEFAULT_SPOOL_MAX_ROWS);
 
         for args in [
@@ -952,18 +1139,28 @@ mod tests {
             vec!["--spool-max-rows=".to_string()],
         ] {
             assert!(
-                parse_config(args.clone(), None, None, None, None, None).is_err(),
+                parse_config(args.clone(), None, None, None, None, None, None).is_err(),
                 "{args:?}"
             );
         }
-        assert!(parse_config(Vec::new(), None, Some("0".into()), None, None, None).is_err());
-        assert!(parse_config(Vec::new(), None, Some("abc".into()), None, None, None).is_err());
+        assert!(parse_config(Vec::new(), None, Some("0".into()), None, None, None, None).is_err());
+        assert!(
+            parse_config(Vec::new(), None, Some("abc".into()), None, None, None, None).is_err()
+        );
     }
 
     #[test]
     fn spool_max_bytes_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env =
-            parse_config(Vec::new(), None, None, Some("4096".into()), None, None).unwrap();
+        let from_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            Some("4096".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(from_env.spool_max_bytes, 4096);
 
         let from_flag = parse_config(
@@ -971,6 +1168,7 @@ mod tests {
             None,
             None,
             Some("4096".into()),
+            None,
             None,
             None,
         )
@@ -984,12 +1182,21 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(inline.spool_max_bytes, 512);
 
-        let empty_env =
-            parse_config(Vec::new(), None, None, Some(String::new()), None, None).unwrap();
+        let empty_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            Some(String::new()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(empty_env.spool_max_bytes, DEFAULT_SPOOL_MAX_BYTES);
 
         for args in [
@@ -1000,25 +1207,127 @@ mod tests {
             vec!["--spool-max-bytes=".to_string()],
         ] {
             assert!(
-                parse_config(args.clone(), None, None, None, None, None).is_err(),
+                parse_config(args.clone(), None, None, None, None, None, None).is_err(),
                 "{args:?}"
             );
         }
-        assert!(parse_config(Vec::new(), None, None, Some("0".into()), None, None).is_err());
-        assert!(parse_config(Vec::new(), None, None, Some("abc".into()), None, None).is_err());
+        assert!(parse_config(Vec::new(), None, None, Some("0".into()), None, None, None).is_err());
+        assert!(
+            parse_config(Vec::new(), None, None, Some("abc".into()), None, None, None).is_err()
+        );
+    }
+
+    #[test]
+    fn spool_batch_max_comes_from_flag_or_environment_with_flag_precedence() {
+        let default = parse_config(Vec::new(), None, None, None, None, None, None).unwrap();
+        assert_eq!(default.spool_batch_max, DEFAULT_SPOOL_BATCH_MAX);
+        assert_eq!(default.spool_batch_max, 1);
+
+        let from_env =
+            parse_config(Vec::new(), None, None, None, None, None, Some("16".into())).unwrap();
+        assert_eq!(from_env.spool_batch_max, 16);
+
+        let from_flag = parse_config(
+            ["--spool-batch-max".to_string(), "1".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("16".into()),
+        )
+        .unwrap();
+        assert_eq!(from_flag.spool_batch_max, 1);
+
+        let inline = parse_config(
+            ["--spool-batch-max=16".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inline.spool_batch_max, 16);
+
+        let empty_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(String::new()),
+        )
+        .unwrap();
+        assert_eq!(empty_env.spool_batch_max, DEFAULT_SPOOL_BATCH_MAX);
+
+        for args in [
+            vec!["--spool-batch-max".to_string()],
+            vec!["--spool-batch-max".to_string(), "0".to_string()],
+            vec!["--spool-batch-max=0".to_string()],
+            vec!["--spool-batch-max".to_string(), "17".to_string()],
+            vec!["--spool-batch-max=17".to_string()],
+            vec!["--spool-batch-max".to_string(), "abc".to_string()],
+            vec!["--spool-batch-max=abc".to_string()],
+            vec!["--spool-batch-max".to_string(), "1.5".to_string()],
+            vec!["--spool-batch-max".to_string(), "-1".to_string()],
+            vec!["--spool-batch-max=".to_string()],
+        ] {
+            assert!(
+                parse_config(args.clone(), None, None, None, None, None, None).is_err(),
+                "{args:?}"
+            );
+        }
+        for env in ["0", "17", "abc", "1.5", "-1"] {
+            assert!(
+                parse_config(
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(env.to_string())
+                )
+                .is_err(),
+                "{env}"
+            );
+        }
+
+        let error = parse_config(
+            ["--spool-batch-max=17".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("--spool-batch-max"), "error was: {error}");
     }
 
     #[test]
     fn unknown_flags_and_positional_arguments_are_rejected() {
         let error =
-            parse_config(["--bogus".to_string()], None, None, None, None, None).unwrap_err();
+            parse_config(["--bogus".to_string()], None, None, None, None, None, None).unwrap_err();
         assert!(
             error.contains("unknown edge-gateway option: --bogus"),
             "error was: {error}"
         );
 
-        let error =
-            parse_config(["positional".to_string()], None, None, None, None, None).unwrap_err();
+        let error = parse_config(
+            ["positional".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             error.contains("unexpected edge-gateway argument: positional"),
             "error was: {error}"
@@ -1033,6 +1342,7 @@ mod tests {
             None,
             None,
             Some("/tmp/env-in".into()),
+            None,
             None,
         )
         .unwrap();
@@ -1051,6 +1361,7 @@ mod tests {
             None,
             Some("/tmp/env-in".into()),
             Some("/tmp/env-out".into()),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1073,6 +1384,7 @@ mod tests {
             None,
             Some("/tmp/env-in".into()),
             Some("/tmp/env-out".into()),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1088,6 +1400,7 @@ mod tests {
                 "--field-link=/tmp/inline-in".to_string(),
                 "--field-link-out=/tmp/inline-out".to_string(),
             ],
+            None,
             None,
             None,
             None,
@@ -1111,6 +1424,7 @@ mod tests {
             None,
             Some("/tmp/env-in".into()),
             Some("/tmp/env-out".into()),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1128,6 +1442,7 @@ mod tests {
             None,
             Some(String::new()),
             Some(String::new()),
+            None,
         )
         .unwrap();
         assert_eq!(empty_env.field_link, None);
@@ -1144,13 +1459,14 @@ mod tests {
             vec!["--field-link-out".to_string(), String::new()],
         ] {
             assert!(
-                parse_config(args.clone(), None, None, None, None, None).is_err(),
+                parse_config(args.clone(), None, None, None, None, None, None).is_err(),
                 "{args:?}"
             );
         }
 
         let error = parse_config(
             ["--field-link-out".to_string(), "/tmp/out".to_string()],
+            None,
             None,
             None,
             None,
@@ -1163,8 +1479,16 @@ mod tests {
             "error was: {error}"
         );
 
-        let error =
-            parse_config(Vec::new(), None, None, None, None, Some("/tmp/out".into())).unwrap_err();
+        let error = parse_config(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            Some("/tmp/out".into()),
+            None,
+        )
+        .unwrap_err();
         assert!(
             error.contains("--field-link-out requires --field-link"),
             "error was: {error}"
@@ -1177,7 +1501,8 @@ mod tests {
                 None,
                 None,
                 Some(String::new()),
-                Some("/tmp/out".into())
+                Some("/tmp/out".into()),
+                None
             )
             .is_err()
         );
@@ -1582,6 +1907,215 @@ mod tests {
             ));
             assert_eq!(gateway.spool.len().await.unwrap(), 1);
         }
+    }
+
+    fn reading(node_byte: u8, record_byte: u8) -> Reading {
+        Reading {
+            node: NodeId([node_byte; 16]),
+            record: RecordId([record_byte; 16]),
+            temperature_centi_c: 2_000 + i16::from(record_byte),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_query_selects_same_node_rows_in_seq_order_and_deletes_acked_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway_with_batch(&dir, 10, DEFAULT_SPOOL_MAX_BYTES, 2).await;
+        let a1 = reading(1, 2);
+        let b1 = reading(9, 3);
+        let a2 = reading(1, 4);
+        let a3 = reading(1, 5);
+        for reading in [a1, b1, a2, a3] {
+            gateway
+                .spool_frame(&telemetry_frame(reading))
+                .await
+                .unwrap();
+        }
+        lines.lock().unwrap().clear();
+
+        let ack = ack_frame(a1.node, &[a1.record, a2.record]);
+        let uplink = FakeUplink::new([QueryResult::Replies(vec![UplinkReply::Payload(ack)])]);
+        assert_eq!(
+            gateway.deliver_next(&uplink).await.unwrap(),
+            Delivery::Acked
+        );
+
+        // Only the two lowest-seq rows for node A were sent, concatenated in
+        // seq order; node B's row and node A's third row were not sent.
+        assert_eq!(
+            uplink.queries(),
+            vec![[telemetry_frame(a1), telemetry_frame(a2)].concat()]
+        );
+        let mut remaining = Vec::new();
+        while let Some(row) = gateway.spool.next_pending().await.unwrap() {
+            remaining.push(row.record_id);
+            assert!(
+                gateway
+                    .spool
+                    .delete(&row.node_id, &row.record_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(remaining, vec![b1.record.0, a3.record.0]);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                format!("Batch query node={} records=2", hex(1)),
+                format!("Acked node={} record={} pending=3", hex(1), hex(2)),
+                format!("Acked node={} record={} pending=2", hex(1), hex(4)),
+                format!("Batch ack node={} records=2 pending=2", hex(1)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_partial_ack_deletes_only_listed_rows_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway_with_batch(&dir, 10, DEFAULT_SPOOL_MAX_BYTES, 16).await;
+        let a1 = reading(1, 2);
+        let a2 = reading(1, 3);
+        let a3 = reading(1, 4);
+        for reading in [a1, a2, a3] {
+            gateway
+                .spool_frame(&telemetry_frame(reading))
+                .await
+                .unwrap();
+        }
+        lines.lock().unwrap().clear();
+
+        // The ack lists the first and third selected records only.
+        let ack = ack_frame(a1.node, &[a1.record, a3.record]);
+        let uplink = FakeUplink::new([QueryResult::Replies(vec![UplinkReply::Payload(ack)])]);
+        assert_eq!(
+            gateway.deliver_next(&uplink).await.unwrap(),
+            Delivery::Acked
+        );
+        assert_eq!(
+            uplink.queries(),
+            vec![
+                [
+                    telemetry_frame(a1),
+                    telemetry_frame(a2),
+                    telemetry_frame(a3)
+                ]
+                .concat()
+            ]
+        );
+        assert_eq!(gateway.spool.len().await.unwrap(), 1);
+        assert_eq!(
+            gateway
+                .spool
+                .next_pending()
+                .await
+                .unwrap()
+                .unwrap()
+                .record_id,
+            a2.record.0
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                format!("Batch query node={} records=3", hex(1)),
+                format!("Acked node={} record={} pending=2", hex(1), hex(2)),
+                format!("Acked node={} record={} pending=1", hex(1), hex(4)),
+                format!("Batch ack node={} records=2 pending=1", hex(1)),
+            ]
+        );
+
+        // The remaining row is sent alone in the next batch query and acked.
+        lines.lock().unwrap().clear();
+        let ack = ack_frame(a2.node, &[a2.record]);
+        let uplink = FakeUplink::new([QueryResult::Replies(vec![UplinkReply::Payload(ack)])]);
+        assert_eq!(
+            gateway.deliver_next(&uplink).await.unwrap(),
+            Delivery::Acked
+        );
+        assert_eq!(uplink.queries(), vec![telemetry_frame(a2)]);
+        assert_eq!(gateway.spool.len().await.unwrap(), 0);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                format!("Batch query node={} records=1", hex(1)),
+                format!("Acked node={} record={} pending=0", hex(1), hex(3)),
+                format!("Batch ack node={} records=1 pending=0", hex(1)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_wrong_node_and_missing_ack_keep_all_rows_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway_with_batch(&dir, 10, DEFAULT_SPOOL_MAX_BYTES, 4).await;
+        let a1 = reading(1, 2);
+        let a2 = reading(1, 3);
+        for reading in [a1, a2] {
+            gateway
+                .spool_frame(&telemetry_frame(reading))
+                .await
+                .unwrap();
+        }
+        lines.lock().unwrap().clear();
+        let payload = [telemetry_frame(a1), telemetry_frame(a2)].concat();
+
+        let wrong_node = ack_frame(NodeId([9; 16]), &[a1.record, a2.record]);
+        let wrong_record = ack_frame(a1.node, &[RecordId([8; 16])]);
+        let uplink = FakeUplink::new([
+            QueryResult::Replies(vec![UplinkReply::Payload(wrong_node)]),
+            QueryResult::Replies(vec![UplinkReply::Payload(wrong_record)]),
+            QueryResult::Replies(vec![]),
+            QueryResult::Replies(vec![UplinkReply::Error]),
+            QueryResult::Failed,
+        ]);
+        for _ in 0..5 {
+            assert!(
+                matches!(
+                    gateway.deliver_next(&uplink).await.unwrap(),
+                    Delivery::Unacked { .. }
+                ),
+                "rows must stay pending"
+            );
+            assert_eq!(gateway.spool.len().await.unwrap(), 2);
+        }
+        assert_eq!(uplink.queries(), vec![payload; 5]);
+        let lines = lines.lock().unwrap();
+        let batch_queries = lines
+            .iter()
+            .filter(|line| line.starts_with("Batch query node="))
+            .count();
+        assert_eq!(batch_queries, 5);
+        assert!(lines.iter().all(|line| !line.starts_with("Batch ack")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Uplink unavailable"))
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_one_behaviour_matches_single_frame_m1_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gateway, lines) = gateway(&dir, 10).await;
+        assert_eq!(gateway.batch_max, 1);
+        let a1 = reading(1, 2);
+        let a2 = reading(1, 3);
+        gateway.spool_frame(&telemetry_frame(a1)).await.unwrap();
+        gateway.spool_frame(&telemetry_frame(a2)).await.unwrap();
+        lines.lock().unwrap().clear();
+
+        // Acking the first row sends only its frame, not a concatenated batch.
+        let ack = ack_frame(a1.node, &[a1.record]);
+        let uplink = FakeUplink::new([QueryResult::Replies(vec![UplinkReply::Payload(ack)])]);
+        assert_eq!(
+            gateway.deliver_next(&uplink).await.unwrap(),
+            Delivery::Acked
+        );
+        assert_eq!(uplink.queries(), vec![telemetry_frame(a1)]);
+        assert_eq!(gateway.spool.len().await.unwrap(), 1);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!("Acked node={} record={} pending=1", hex(1), hex(2))]
+        );
     }
 
     #[tokio::test]

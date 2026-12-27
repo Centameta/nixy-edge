@@ -9,9 +9,21 @@ nodes on a serial port or FIFO.
 - Subscribes to `bench/nodes/telemetry` and commits every valid version-1
   `Telemetry` frame to the spool before forwarding anything. Invalid and
   non-telemetry frames are logged and dropped.
-- Sends the lowest-`seq` pending frame unchanged on `bench/gateway/telemetry`
-  as a Zenoh `get` query with a 2 s timeout. One query is in flight at a time,
-  oldest first.
+- With the default batch size of 1, sends the lowest-`seq` pending frame
+  unchanged on `bench/gateway/telemetry` as a Zenoh `get` query with a 2 s
+  timeout. One query is in flight at a time, oldest first.
+- Batching: with `--spool-batch-max <n>` above 1, takes up to `n` lowest-`seq`
+  pending rows for the node of the oldest pending row (an ack names one node),
+  logs `Batch query node=<32 hex> records=<k>`, and sends their stored frames
+  concatenated in `seq` order in one query. A matching version-2 `Ack` deletes
+  every selected row whose record ID it lists, logging
+  `Acked node=<32 hex> record=<32 hex> pending=<m>` per deleted row and
+  `Batch ack node=<32 hex> records=<k> pending=<m>` once, where `k` is the
+  number of rows that ack deleted; unlisted rows stay pending. A missing,
+  wrong-node, or non-matching ack leaves all selected rows pending. The
+  default of 1 keeps the single-frame behaviour and log lines exactly as
+  above. Upgrade the fleet server before enabling a batch size above 1: an old
+  server rejects a multi-frame query as invalid and never acks it.
 - Deletes the row only after a reply decodes as a version-2 `Ack` whose node
   matches the row and whose `records` list contains the row's record ID. Any
   other reply (timeout, no reply, `reply_err`, malformed, wrong node, or a
@@ -77,11 +89,13 @@ gateway does not configure termios.
 | `--spool <path>` / `--spool=<path>` | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
 | `--spool-max-rows <n>` / `--spool-max-rows=<n>` | `NIXY_SPOOL_MAX_ROWS` | `10000` |
 | `--spool-max-bytes <n>` / `--spool-max-bytes=<n>` | `NIXY_SPOOL_MAX_BYTES` | `16777216` |
+| `--spool-batch-max <n>` / `--spool-batch-max=<n>` | `NIXY_SPOOL_BATCH_MAX` | `1` (allowed `1..=16`) |
 | `--field-link <path>` / `--field-link=<path>` | `NIXY_FIELD_LINK` | unset: no field link |
 | `--field-link-out <path>` / `--field-link-out=<path>` | `NIXY_FIELD_LINK_OUT` | the `--field-link` path |
 
 Flags win over environment variables. Empty flag values, missing flag values,
-zero `max_rows`, zero `max_bytes`, unknown flags, and `--field-link-out` (or
+zero `max_rows`, zero `max_bytes`, batch sizes outside `1..=16` (zero, above
+16, or non-integer), unknown flags, and `--field-link-out` (or
 `NIXY_FIELD_LINK_OUT`) without a field-link input path are rejected. Empty
 environment values are treated as unset. `ZENOH_CONFIG` selects the Zenoh
 configuration file as before.
