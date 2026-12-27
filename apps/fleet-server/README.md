@@ -6,13 +6,21 @@ recent readings over a loopback HTTP API.
 ## Ingest and acknowledgment
 
 - The server declares a Zenoh queryable on `bench/gateway/telemetry`; it is
-  the only telemetry ingest path. A query payload that does not decode as a
-  version-1 `Telemetry` frame is answered with `reply_err` and never stored.
-- The server commits each reading through `crates/storage` (or the in-memory
-  window when no database is configured) and replies with a version-2 `Ack` on
-  the same key only after the commit succeeds. A storage failure replies
-  `reply_err` and is never acknowledged; a duplicate `(node, record)` is still
-  acknowledged because the row is already durable.
+  the only telemetry ingest path. One query payload carries 1 to 16 version-1
+  `Telemetry` frames concatenated in order for a single node; each frame is
+  self-delimiting (version byte plus Postcard value) and split off with
+  `wire_protocol::decode_prefix`. An empty payload, more than 16 frames,
+  trailing garbage, a non-`Telemetry` frame, or frames that name different
+  nodes is answered with `reply_err` and never stored.
+- The server commits each reading in order through `crates/storage` (or the
+  in-memory window when no database is configured), logging one
+  `Committed node=<32 hex> record=<32 hex> outcome=<new|duplicate>` line per
+  record, and replies with a single version-2 `Ack` on the same key carrying
+  every record ID in query order only after all commits succeed. A storage
+  failure replies `reply_err` and acknowledges none of the batch; records
+  already committed stay durable and a retry reports them as duplicates. A
+  duplicate `(node, record)` is still acknowledged because the row is already
+  durable.
 - The gateway (`apps/edge-gateway`) keeps each record in its Turso spool until
   it decodes that ack, and deletes the spool row only after the ack. A timeout,
   error reply, or non-matching ack leaves the row pending for retry, and the
@@ -30,10 +38,11 @@ recent readings over a loopback HTTP API.
   Flags win over environment variables; empty flag values and unknown flags
   are rejected.
 - `--drop-first-ack` is bench-only fault injection: the first telemetry query
-  after startup is committed and then its ack reply is dropped (logging
-  `Bench fault: dropped ack node=<32 hex> record=<32 hex>`), so the replay
-  check can prove idempotent retry after a lost acknowledgment. Leave it off
-  outside the bench.
+  after startup is committed and then its ack reply is dropped. A single-record
+  query logs `Bench fault: dropped ack node=<32 hex> record=<32 hex>`; a batch
+  of `k > 1` records logs `Bench fault: dropped ack node=<32 hex> records=<k>`,
+  and the whole batch reply is dropped, so the replay check can prove
+  idempotent retry after a lost acknowledgment. Leave it off outside the bench.
 - A positional `host:port` sets the loopback HTTP bind address (default
   `127.0.0.1:8080`); non-loopback addresses are rejected.
 

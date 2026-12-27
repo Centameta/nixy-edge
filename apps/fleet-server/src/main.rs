@@ -25,7 +25,10 @@ use std::{
 use storage::{IngestOutcome, Storage, StorageError};
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::services::ServeDir;
-use wire_protocol::{Ack, AckRecords, Message, NodeId, Reading, ReportingConfig, decode, encode};
+use wire_protocol::{
+    Ack, AckRecords, MAX_ACK_RECORDS, Message, NodeId, Reading, ReportingConfig, decode,
+    decode_prefix, encode,
+};
 
 const HISTORY_LIMIT: usize = 128;
 const STALE_AFTER: Duration = Duration::from_secs(5);
@@ -42,8 +45,9 @@ const TELEMETRY_KEY: &str = "bench/gateway/telemetry";
 const CONFIG_KEY: &str = "bench/nodes/config";
 /// Zenoh key on which nodes publish confirmed `AppliedConfig` messages.
 const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
-/// Length in bytes of a version-2 acknowledgment frame carrying one record ID.
-const ACK_FRAME_LEN: usize = 1 + 1 + 16 + 1 + 16;
+/// Maximum length in bytes of a version-2 acknowledgment frame carrying
+/// [`MAX_ACK_RECORDS`] record IDs.
+const ACK_FRAME_MAX_LEN: usize = 1 + 1 + 16 + 1 + MAX_ACK_RECORDS * 16;
 
 type SharedState = Arc<FleetState>;
 type SharedConfig = Arc<Mutex<ConfigState>>;
@@ -177,6 +181,17 @@ struct FleetState {
     last_received: StdMutex<Option<Instant>>,
     drop_first_ack: bool,
     first_ack_dropped: AtomicBool,
+    /// Test-only fault that fails one ingest after `ok_ingests` successes.
+    #[cfg(test)]
+    ingest_fault: StdMutex<Option<IngestFault>>,
+}
+
+/// Test-only single-shot ingest failure injected into a [`FleetState`].
+#[cfg(test)]
+struct IngestFault {
+    ok_ingests: usize,
+    ingests: usize,
+    error: StorageError,
 }
 
 impl FleetState {
@@ -200,11 +215,30 @@ impl FleetState {
             last_received: StdMutex::new(None),
             drop_first_ack,
             first_ack_dropped: AtomicBool::new(false),
+            #[cfg(test)]
+            ingest_fault: StdMutex::new(None),
         }
     }
 
     /// Commits `reading`, refreshing freshness only when a new row is stored.
     async fn ingest(&self, reading: Reading) -> Result<IngestOutcome, StorageError> {
+        #[cfg(test)]
+        {
+            let mut fault = self
+                .ingest_fault
+                .lock()
+                .expect("ingest fault mutex poisoned");
+            let fire = fault
+                .as_ref()
+                .is_some_and(|pending| pending.ingests >= pending.ok_ingests);
+            if fire {
+                let pending = fault.take().expect("ingest fault is present");
+                return Err(pending.error);
+            }
+            if let Some(pending) = fault.as_mut() {
+                pending.ingests += 1;
+            }
+        }
         let outcome = match &self.backend {
             Backend::Memory(history) => {
                 let mut history = history.lock().await;
@@ -297,20 +331,43 @@ fn outcome_label(outcome: IngestOutcome) -> &'static str {
     }
 }
 
-/// Encodes a version-2 acknowledgment frame carrying one committed record.
-fn encode_ack(reading: Reading) -> Vec<u8> {
-    let records =
-        AckRecords::from_slice(&[reading.record]).expect("one record always fits in an ack");
-    let mut buffer = [0u8; ACK_FRAME_LEN];
-    encode(
-        &Message::Ack(Ack {
-            node: reading.node,
-            records,
-        }),
-        &mut buffer,
-    )
-    .expect("a 35-byte buffer holds one ack record")
-    .to_vec()
+/// Encodes one version-2 acknowledgment frame carrying every committed record.
+fn encode_ack(readings: &[Reading]) -> Vec<u8> {
+    let node = readings
+        .first()
+        .expect("a telemetry batch carries at least one reading")
+        .node;
+    let mut records = AckRecords::new();
+    for reading in readings {
+        records
+            .push(reading.record)
+            .expect("a telemetry batch carries at most MAX_ACK_RECORDS readings");
+    }
+    let mut buffer = [0u8; ACK_FRAME_MAX_LEN];
+    encode(&Message::Ack(Ack { node, records }), &mut buffer)
+        .expect("the ack buffer holds MAX_ACK_RECORDS record ids")
+        .to_vec()
+}
+
+/// Formats the `--drop-first-ack` fault line for a dropped batch reply.
+fn dropped_ack_line(readings: &[Reading]) -> String {
+    let node = encode_hex(
+        &readings
+            .first()
+            .expect("a telemetry batch carries at least one reading")
+            .node
+            .0,
+    );
+    match readings {
+        [reading] => format!(
+            "Bench fault: dropped ack node={node} record={}",
+            encode_hex(&reading.record.0)
+        ),
+        many => format!(
+            "Bench fault: dropped ack node={node} records={}",
+            many.len()
+        ),
+    }
 }
 
 /// Reply produced by the telemetry query handler.
@@ -318,11 +375,11 @@ fn encode_ack(reading: Reading) -> Vec<u8> {
 enum QueryReply {
     /// Reply on the telemetry key with these encoded version-2 `Ack` bytes.
     Ack(Vec<u8>),
-    /// Bench fault: the reading was committed but the reply is dropped.
+    /// Bench fault: the batch was committed but the reply is dropped.
     DropAck,
-    /// The payload was not a valid version-1 telemetry frame.
+    /// The payload was not 1..=16 version-1 telemetry frames for one node.
     InvalidTelemetry,
-    /// The durable commit failed; the query is never acknowledged.
+    /// A durable commit failed; the query is never acknowledged.
     StorageError,
 }
 
@@ -342,28 +399,51 @@ async fn commit_and_log(
     Ok(outcome)
 }
 
-/// Decodes one query payload, commits it, and only then builds the reply.
+/// Decodes 1..=16 concatenated version-1 `Telemetry` frames for one node.
+///
+/// Returns `None` for an empty payload, more than [`MAX_ACK_RECORDS`] frames,
+/// trailing garbage, a non-telemetry frame, or frames that name different
+/// nodes.
+fn decode_telemetry_batch(payload: &[u8]) -> Option<Vec<Reading>> {
+    let mut readings: Vec<Reading> = Vec::new();
+    let mut remaining = payload;
+    while !remaining.is_empty() {
+        if readings.len() == MAX_ACK_RECORDS {
+            return None;
+        }
+        let Ok((Message::Telemetry(reading), rest)) = decode_prefix(remaining) else {
+            return None;
+        };
+        if let Some(first) = readings.first()
+            && first.node != reading.node
+        {
+            return None;
+        }
+        readings.push(reading);
+        remaining = rest;
+    }
+    if readings.is_empty() {
+        return None;
+    }
+    Some(readings)
+}
+
+/// Decodes 1..=16 telemetry frames, commits each, and only then builds the reply.
 async fn handle_telemetry_query(state: &FleetState, payload: &[u8], log: &Logger) -> QueryReply {
-    let Ok(Message::Telemetry(reading)) = decode(payload) else {
+    let Some(readings) = decode_telemetry_batch(payload) else {
         return QueryReply::InvalidTelemetry;
     };
-    match commit_and_log(state, reading, log).await {
-        Ok(_) => {
-            if state.take_drop_first_ack() {
-                log(&format!(
-                    "Bench fault: dropped ack node={} record={}",
-                    encode_hex(&reading.node.0),
-                    encode_hex(&reading.record.0),
-                ));
-                return QueryReply::DropAck;
-            }
-            QueryReply::Ack(encode_ack(reading))
-        }
-        Err(error) => {
+    for reading in &readings {
+        if let Err(error) = commit_and_log(state, *reading, log).await {
             log(&format!("Storage ingest failed: {error}"));
-            QueryReply::StorageError
+            return QueryReply::StorageError;
         }
     }
+    if state.take_drop_first_ack() {
+        log(&dropped_ack_line(&readings));
+        return QueryReply::DropAck;
+    }
+    QueryReply::Ack(encode_ack(&readings))
 }
 
 struct ConfigState {
@@ -649,11 +729,20 @@ mod tests {
         }
     }
 
-    fn telemetry_frame(reading: Reading) -> Vec<u8> {
+    fn batch_frame(readings: &[Reading]) -> Vec<u8> {
+        let mut payload = Vec::new();
         let mut buffer = [0u8; 64];
-        encode(&Message::Telemetry(reading), &mut buffer)
-            .expect("telemetry fits in 64 bytes")
-            .to_vec()
+        for reading in readings {
+            payload.extend_from_slice(
+                encode(&Message::Telemetry(*reading), &mut buffer)
+                    .expect("telemetry fits in 64 bytes"),
+            );
+        }
+        payload
+    }
+
+    fn telemetry_frame(reading: Reading) -> Vec<u8> {
+        batch_frame(&[reading])
     }
 
     fn recording_logger() -> (Logger, Arc<StdMutex<Vec<String>>>) {
@@ -671,10 +760,14 @@ mod tests {
         format!("{byte:02x}").repeat(16)
     }
 
-    fn expected_ack(reading: Reading) -> Message {
+    fn expected_ack(readings: &[Reading]) -> Message {
+        let records: Vec<RecordId> = readings.iter().map(|reading| reading.record).collect();
         Message::Ack(Ack {
-            node: reading.node,
-            records: AckRecords::from_slice(&[reading.record]).expect("one record fits"),
+            node: readings
+                .first()
+                .expect("a telemetry batch carries at least one reading")
+                .node,
+            records: AckRecords::from_slice(&records).expect("batch fits in one ack"),
         })
     }
 
@@ -763,10 +856,10 @@ mod tests {
     #[test]
     fn ack_encoding_is_v2_single_record_35_bytes() {
         let reading = sample(2, 2000);
-        let encoded = encode_ack(reading);
+        let encoded = encode_ack(&[reading]);
         assert_eq!(encoded.len(), 35);
         assert_eq!(encoded[0], VERSION_V2);
-        assert_eq!(decode_v2(&encoded).unwrap(), expected_ack(reading));
+        assert_eq!(decode_v2(&encoded).unwrap(), expected_ack(&[reading]));
         assert_eq!(
             decode(&encoded),
             Err(WireError::UnsupportedVersion(VERSION_V2))
@@ -788,7 +881,7 @@ mod tests {
 
         // The row is already committed by the time the ack bytes exist.
         assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
-        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(reading));
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&[reading]));
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(
@@ -819,8 +912,264 @@ mod tests {
             handle_telemetry_query(&state, &frame, &log).await,
             QueryReply::InvalidTelemetry
         );
+        assert_eq!(
+            handle_telemetry_query(&state, b"", &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        let reading = sample(2, 2000);
+        let mut trailing = telemetry_frame(reading);
+        trailing.extend_from_slice(b"garbage");
+        assert_eq!(
+            handle_telemetry_query(&state, &trailing, &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        let frame_bytes = telemetry_frame(reading);
+        assert_eq!(
+            handle_telemetry_query(&state, &frame_bytes[..frame_bytes.len() - 1], &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        let ack_frame = encode_ack(&[reading]);
+        assert_eq!(
+            handle_telemetry_query(&state, &ack_frame, &log).await,
+            QueryReply::InvalidTelemetry
+        );
         assert!(state.recent_readings().await.unwrap().is_empty());
         assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn query_handler_commits_many_frames_and_acks_all_record_ids_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false);
+        let (log, lines) = recording_logger();
+        let readings = [sample(2, 2000), sample(3, 2001), sample(4, 2002)];
+
+        let reply = handle_telemetry_query(&state, &batch_frame(&readings), &log).await;
+        let QueryReply::Ack(bytes) = reply else {
+            panic!("expected ack reply, got {reply:?}");
+        };
+        assert_eq!(bytes.len(), 1 + 1 + 16 + 1 + readings.len() * 16);
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&readings));
+        assert_eq!(state.recent_readings().await.unwrap(), readings);
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), readings.len());
+        for (line, reading) in lines.iter().zip(&readings) {
+            assert_eq!(
+                line,
+                &format!(
+                    "Committed node={} record={} outcome=new",
+                    hex(1),
+                    hex(reading.record.0[0])
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sixteen_frame_batch_commits_all_and_acks_sixteen_record_ids() {
+        let state = FleetState::memory(false);
+        let (log, lines) = recording_logger();
+        let readings: Vec<Reading> = (1..=16u8).map(|byte| sample(byte, 2000)).collect();
+
+        let reply = handle_telemetry_query(&state, &batch_frame(&readings), &log).await;
+        let QueryReply::Ack(bytes) = reply else {
+            panic!("expected ack reply, got {reply:?}");
+        };
+        assert_eq!(bytes.len(), ACK_FRAME_MAX_LEN);
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&readings));
+        assert_eq!(state.recent_readings().await.unwrap(), readings);
+        assert_eq!(lines.lock().unwrap().len(), MAX_ACK_RECORDS);
+    }
+
+    #[tokio::test]
+    async fn seventeen_frame_batch_is_rejected_without_committing() {
+        let state = FleetState::memory(false);
+        let (log, lines) = recording_logger();
+        let readings: Vec<Reading> = (1..=17u8).map(|byte| sample(byte, 2000)).collect();
+
+        assert_eq!(
+            handle_telemetry_query(&state, &batch_frame(&readings), &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        assert!(state.recent_readings().await.unwrap().is_empty());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_node_batch_is_rejected_without_committing() {
+        let state = FleetState::memory(false);
+        let (log, lines) = recording_logger();
+        let first = sample(2, 2000);
+        let other = Reading {
+            node: NodeId([2; 16]),
+            record: RecordId([3; 16]),
+            temperature_centi_c: 2001,
+        };
+
+        assert_eq!(
+            handle_telemetry_query(&state, &batch_frame(&[first, other]), &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        assert!(state.recent_readings().await.unwrap().is_empty());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_batch_is_acked_with_all_record_ids_and_does_not_refresh_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false);
+        let (log, lines) = recording_logger();
+        let readings = [sample(2, 2000), sample(3, 2001)];
+        let payload = batch_frame(&readings);
+
+        let first = handle_telemetry_query(&state, &payload, &log).await;
+        assert!(matches!(first, QueryReply::Ack(_)));
+
+        let stale_at = Instant::now();
+        let old = stale_at
+            .checked_sub(Duration::from_secs(10))
+            .expect("monotonic clock is older than ten seconds");
+        state.note_received(old);
+
+        let duplicate = handle_telemetry_query(&state, &payload, &log).await;
+        let QueryReply::Ack(bytes) = duplicate else {
+            panic!("expected ack reply, got {duplicate:?}");
+        };
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&readings));
+        assert_eq!(state.recent_readings().await.unwrap(), readings);
+        assert_eq!(*state.last_received.lock().unwrap(), Some(old));
+        assert_eq!(state.telemetry_status(stale_at), "stale");
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(2))
+        );
+        assert_eq!(
+            lines[1],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(3))
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "Committed node={} record={} outcome=duplicate",
+                hex(1),
+                hex(2)
+            )
+        );
+        assert_eq!(
+            lines[3],
+            format!(
+                "Committed node={} record={} outcome=duplicate",
+                hex(1),
+                hex(3)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_error_on_later_batch_record_acks_none_and_retry_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false);
+        let (log, lines) = recording_logger();
+        let readings = [sample(2, 2000), sample(3, 2001)];
+        let payload = batch_frame(&readings);
+        *state.ingest_fault.lock().unwrap() = Some(IngestFault {
+            ok_ingests: 1,
+            ingests: 0,
+            error: StorageError::MissingParent {
+                path: dir.path().join("missing").join("fleet.db"),
+                parent: dir.path().join("missing"),
+            },
+        });
+
+        assert_eq!(
+            handle_telemetry_query(&state, &payload, &log).await,
+            QueryReply::StorageError
+        );
+        // The first record is durable, the second was never committed, and no
+        // acknowledgment exists for either.
+        assert_eq!(state.recent_readings().await.unwrap(), vec![readings[0]]);
+
+        let reply = handle_telemetry_query(&state, &payload, &log).await;
+        let QueryReply::Ack(bytes) = reply else {
+            panic!("expected ack reply after the retry, got {reply:?}");
+        };
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&readings));
+        assert_eq!(state.recent_readings().await.unwrap(), readings);
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(2))
+        );
+        assert!(
+            lines[1].starts_with("Storage ingest failed: "),
+            "line was: {}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "Committed node={} record={} outcome=duplicate",
+                hex(1),
+                hex(2)
+            )
+        );
+        assert_eq!(
+            lines[3],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_first_ack_drops_whole_batch_and_logs_multi_record_fault_line() {
+        let state = FleetState::memory(true);
+        let (log, lines) = recording_logger();
+        let readings = [sample(2, 2000), sample(3, 2001), sample(4, 2002)];
+        let payload = batch_frame(&readings);
+
+        assert_eq!(
+            handle_telemetry_query(&state, &payload, &log).await,
+            QueryReply::DropAck
+        );
+        assert_eq!(state.recent_readings().await.unwrap(), readings);
+
+        let reply = handle_telemetry_query(&state, &payload, &log).await;
+        let QueryReply::Ack(bytes) = reply else {
+            panic!("expected ack reply, got {reply:?}");
+        };
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&readings));
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 7);
+        for (line, record_byte) in lines[..3].iter().zip([2u8, 3, 4]) {
+            assert_eq!(
+                line,
+                &format!(
+                    "Committed node={} record={} outcome=new",
+                    hex(1),
+                    hex(record_byte)
+                )
+            );
+        }
+        assert_eq!(
+            lines[3],
+            format!("Bench fault: dropped ack node={} records=3", hex(1))
+        );
+        for (line, record_byte) in lines[4..].iter().zip([2u8, 3, 4]) {
+            assert_eq!(
+                line,
+                &format!(
+                    "Committed node={} record={} outcome=duplicate",
+                    hex(1),
+                    hex(record_byte)
+                )
+            );
+        }
     }
 
     #[tokio::test]
@@ -844,7 +1193,7 @@ mod tests {
         let QueryReply::Ack(bytes) = duplicate else {
             panic!("expected ack reply, got {duplicate:?}");
         };
-        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(reading));
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(&[reading]));
         assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
         assert_eq!(*state.last_received.lock().unwrap(), Some(old));
         assert_eq!(state.telemetry_status(stale_at), "stale");

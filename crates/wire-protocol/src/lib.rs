@@ -8,7 +8,9 @@
 //! decoder rejects version-2 frames with [`WireError::UnsupportedVersion`].
 //!
 //! The UART field link wraps the same Postcard frames in line-delimited ASCII
-//! hex frames; see [`encode_uart_line`] and [`decode_uart_line`].
+//! hex frames; see [`encode_uart_line`] and [`decode_uart_line`]. Batched
+//! queries concatenate version-1 frames in one payload; [`decode_prefix`]
+//! splits one frame from the front of a slice without allocating.
 #![no_std]
 
 use core::{fmt, num::NonZeroU32};
@@ -268,6 +270,29 @@ pub fn encode<'a>(message: &Message, buffer: &'a mut [u8]) -> Result<&'a [u8], W
         .map_err(WireError::Codec)
 }
 
+/// Decode one version-1 message from the front of a slice.
+///
+/// Returns the decoded message and the bytes that follow it. Those bytes may
+/// hold more concatenated version-1 frames or trailing data; validating them
+/// is the caller's job, so extra bytes are not an error here.
+///
+/// # Errors
+///
+/// Rejects missing or unsupported versions (including version-2 frames),
+/// malformed or truncated messages, and version-2 variants.
+pub fn decode_prefix(bytes: &[u8]) -> Result<(Message, &[u8]), WireError> {
+    let (&version, body) = bytes.split_first().ok_or(WireError::MissingVersion)?;
+    if version != VERSION {
+        return Err(WireError::UnsupportedVersion(version));
+    }
+
+    let (message, remaining) = postcard::take_from_bytes(body).map_err(WireError::Codec)?;
+    if matches!(message, Message::Ack(_)) {
+        return Err(WireError::UnsupportedVariant);
+    }
+    Ok((message, remaining))
+}
+
 /// Decode exactly one version-1 message.
 ///
 /// Version-2 frames (including [`Message::Ack`]) are rejected with
@@ -278,17 +303,9 @@ pub fn encode<'a>(message: &Message, buffer: &'a mut [u8]) -> Result<&'a [u8], W
 /// Rejects missing or unsupported versions, malformed messages, version-2
 /// variants, and trailing data.
 pub fn decode(bytes: &[u8]) -> Result<Message, WireError> {
-    let (&version, body) = bytes.split_first().ok_or(WireError::MissingVersion)?;
-    if version != VERSION {
-        return Err(WireError::UnsupportedVersion(version));
-    }
-
-    let (message, remaining) = postcard::take_from_bytes(body).map_err(WireError::Codec)?;
+    let (message, remaining) = decode_prefix(bytes)?;
     if !remaining.is_empty() {
         return Err(WireError::TrailingBytes);
-    }
-    if matches!(message, Message::Ack(_)) {
-        return Err(WireError::UnsupportedVariant);
     }
     Ok(message)
 }
@@ -474,6 +491,134 @@ mod tests {
         );
         assert_eq!(
             decode(&[VERSION_V2]),
+            Err(WireError::UnsupportedVersion(VERSION_V2))
+        );
+    }
+
+    fn telemetry_message(record_byte: u8, temperature_centi_c: i16) -> Message {
+        Message::Telemetry(Reading {
+            node: NODE,
+            record: RecordId([record_byte; 16]),
+            temperature_centi_c,
+        })
+    }
+
+    #[test]
+    fn decode_prefix_splits_one_two_and_sixteen_concatenated_frames() {
+        let mut payload = [0u8; MAX_ACK_RECORDS * 64];
+        let mut scratch = [0u8; 64];
+        for count in [1usize, 2, MAX_ACK_RECORDS] {
+            let mut expected = [telemetry_message(1, 0); MAX_ACK_RECORDS];
+            let mut total = 0;
+            for (index, slot) in expected.iter_mut().enumerate().take(count) {
+                let message = telemetry_message(
+                    u8::try_from(index + 1).unwrap(),
+                    2_000 + i16::try_from(index).unwrap(),
+                );
+                *slot = message;
+                let encoded = encode(&message, &mut scratch).unwrap();
+                payload[total..total + encoded.len()].copy_from_slice(encoded);
+                total += encoded.len();
+            }
+
+            let mut remaining = &payload[..total];
+            let mut decoded = 0;
+            while !remaining.is_empty() {
+                let (message, rest) = decode_prefix(remaining).unwrap();
+                assert_eq!(message, expected[decoded], "frame {decoded} of {count}");
+                assert!(
+                    rest.len() < remaining.len(),
+                    "frame {decoded} of {count} must consume bytes"
+                );
+                decoded += 1;
+                remaining = rest;
+            }
+            assert_eq!(decoded, count);
+            if count == 1 {
+                assert_eq!(decode(&payload[..total]), Ok(expected[0]));
+            } else {
+                assert_eq!(decode(&payload[..total]), Err(WireError::TrailingBytes));
+            }
+        }
+    }
+
+    #[test]
+    fn decode_prefix_rejects_empty_truncated_v2_and_v1_framed_ack_frames() {
+        assert_eq!(decode_prefix(&[]), Err(WireError::MissingVersion));
+
+        let frame = telemetry_message(2, -5);
+        let mut scratch = [0u8; 64];
+        let encoded = encode(&frame, &mut scratch).unwrap();
+        assert_eq!(decode_prefix(encoded), Ok((frame, &[][..])));
+        for length in 1..encoded.len() {
+            assert!(
+                matches!(decode_prefix(&encoded[..length]), Err(WireError::Codec(_))),
+                "truncated frame of length {length} must be rejected"
+            );
+        }
+
+        let ack_frame = ack(&[RECORD_A]);
+        let mut ack_buffer = [0u8; 35];
+        let encoded_ack = encode(&ack_frame, &mut ack_buffer).unwrap();
+        assert_eq!(
+            decode_prefix(encoded_ack),
+            Err(WireError::UnsupportedVersion(VERSION_V2))
+        );
+
+        let mut v1_framed_ack = [0u8; 35];
+        v1_framed_ack.copy_from_slice(encoded_ack);
+        v1_framed_ack[0] = VERSION;
+        assert_eq!(
+            decode_prefix(&v1_framed_ack),
+            Err(WireError::UnsupportedVariant)
+        );
+    }
+
+    #[test]
+    fn decode_prefix_returns_trailing_bytes_for_the_caller_to_reject() {
+        let first = telemetry_message(2, -5);
+        let second = telemetry_message(3, 10);
+        let mut scratch = [0u8; 64];
+        let mut payload = [0u8; 128];
+        let mut total = 0;
+        for message in [first, second] {
+            let encoded = encode(&message, &mut scratch).unwrap();
+            payload[total..total + encoded.len()].copy_from_slice(encoded);
+            total += encoded.len();
+        }
+
+        let (message, remaining) = decode_prefix(&payload[..total]).unwrap();
+        assert_eq!(message, first);
+        let (message, remaining) = decode_prefix(remaining).unwrap();
+        assert_eq!(message, second);
+        assert!(remaining.is_empty());
+        assert_eq!(decode(&payload[..total]), Err(WireError::TrailingBytes));
+        let frames_total = total;
+
+        payload[total] = b'x';
+        total += 1;
+        let (message, remaining) = decode_prefix(&payload[..total]).unwrap();
+        assert_eq!(message, first);
+        let (message, remaining) = decode_prefix(remaining).unwrap();
+        assert_eq!(message, second);
+        assert_eq!(remaining, &b"x"[..]);
+        assert_eq!(
+            decode_prefix(remaining),
+            Err(WireError::UnsupportedVersion(b'x'))
+        );
+        assert_eq!(decode(&payload[..total]), Err(WireError::TrailingBytes));
+
+        let ack_frame = ack(&[RECORD_A]);
+        let mut ack_buffer = [0u8; 35];
+        let encoded_ack = encode(&ack_frame, &mut ack_buffer).unwrap();
+        payload[frames_total..frames_total + encoded_ack.len()].copy_from_slice(encoded_ack);
+        let total = frames_total + encoded_ack.len();
+        let (message, remaining) = decode_prefix(&payload[..total]).unwrap();
+        assert_eq!(message, first);
+        let (message, remaining) = decode_prefix(remaining).unwrap();
+        assert_eq!(message, second);
+        assert_eq!(
+            decode_prefix(remaining),
             Err(WireError::UnsupportedVersion(VERSION_V2))
         );
     }
