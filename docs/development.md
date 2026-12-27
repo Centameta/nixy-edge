@@ -93,9 +93,12 @@ from upstream; these checks do not initialize or require it.
 ## Running the local bench
 
 `bash bench/check.sh` builds and launches all three processes, verifies the
-first two readings via HTTP using `curl`, then stops the processes. Pass
-`--dashboard` after building the dashboard to check that its HTML is served.
-Run one bench per machine at a time; the Zenoh router uses TCP port `17447`.
+first two readings via HTTP using `curl`, then stops the processes. It passes
+a per-run temporary `--spool` path to the gateway and `--db` path to the fleet
+server, so runs stay isolated and leave no spool or database file in the
+repository root. Pass `--dashboard` after building the dashboard to check that
+its HTML is served. Run one bench per machine at a time; the Zenoh router uses
+TCP port `17447`.
 
 `bash bench/check-config.sh` exercises the remote reporting-interval path.
 The fleet server publishes desired configurations on the Zenoh key
@@ -106,6 +109,12 @@ only node-confirmed applied configurations. The check verifies that a desired
 interval changes node cadence and that a stale revision neither appears as
 applied nor changes cadence.
 
+`bash bench/check-readiness.sh` holds the gateway and node up for three
+seconds without a fleet server, checks that the gateway logged
+`Relaying node telemetry` and stayed up, then starts the server and waits for
+readings to reach `/readings`. All three checks use a fresh `mktemp -d`
+directory for `--spool` and `--db` and remove it on exit.
+
 Build from the repository root:
 
 ```sh
@@ -115,18 +124,42 @@ cargo build --locked --bins
 
 Then run these from the repository root in separate terminals:
 
-1. `ZENOH_CONFIG=bench/gateway.json5 ./target/debug/edge-gateway`
-2. `ZENOH_CONFIG=bench/client.json5 ./target/debug/fleet-server`
+1. `ZENOH_CONFIG=bench/gateway.json5 ./target/debug/edge-gateway --spool /tmp/nixy-spool.db`
+2. `ZENOH_CONFIG=bench/client.json5 ./target/debug/fleet-server --db /tmp/nixy-fleet.db`
 3. `ZENOH_CONFIG=bench/client.json5 ./target/debug/node-sim`
+
+The gateway spools every valid node frame in embedded Turso and sends it on
+`bench/gateway/telemetry` as a Zenoh `get` query. The fleet server's queryable
+commits the reading and replies with a version-2 `Ack` only after the commit
+succeeds; the gateway deletes the spool row only after it decodes that ack.
+Unacknowledged rows stay pending and retry with backoff, so stopping the fleet
+server leaves records in the spool and starting it again replays them oldest
+first without duplicate rows.
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--spool <path>` / `--spool=<path>` (gateway) | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
+| `--spool-max-rows <n>` / `--spool-max-rows=<n>` (gateway) | `NIXY_SPOOL_MAX_ROWS` | `10000` |
+| `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: latest 128 readings in memory |
+| `--drop-first-ack` (fleet server) | — | off |
+
+Flags win over environment variables; empty flag values, zero `max_rows`, and
+unknown flags are rejected. When the spool reaches `--spool-max-rows`, the
+oldest rows by `seq` are evicted in the same transaction as a new insert and
+logged. `--drop-first-ack` is bench-only fault injection: the first telemetry
+query after startup is committed and then its ack reply is dropped, exercising
+the idempotent retry; leave it off outside the bench. The `/tmp` paths above
+persist between runs; use fresh paths or remove the files for a clean bench.
 
 Open `http://127.0.0.1:8080/` for the live dashboard. Stop `node-sim` to
 see the stale warning after five seconds, then restart it to resume the
 live display. Use
 `curl --fail http://127.0.0.1:8080/readings` for the raw API, which returns the
 original 16-byte `node` and `record` IDs and `temperature_centi_c`. The
-simulator starts its sequence again when restarted; the server keeps only
-the latest 128 readings in memory. The bundled configurations bind to
-loopback and are for local testing, not deployment.
+simulator starts its sequence again when restarted; `/readings` serves only
+the latest 128 readings (from SQLite when `--db` is set, otherwise from
+memory). The bundled configurations bind to loopback and are for local
+testing, not deployment.
 
 If the browser refuses the connection after a successful smoke check, start
 the manual bench above: the check uses a temporary HTTP port and stops its
@@ -144,14 +177,20 @@ This link redirects to the fleet server on port `8082`, which must be ON.
 The manual bench still uses port `8080`; only the controller's own processes
 appear in the simulator.
 
+The controller creates a per-run temporary directory and passes `--spool` and
+`--db` paths inside it to the managed gateway and server (it logs `Bench data
+directory: <path>` at startup). The same paths are reused across restarts
+within a run, so a managed server that is turned OFF and ON keeps its committed
+readings; a new controller run starts with an empty spool and database.
+
 Try turning the fleet server OFF with the managed dashboard open. The
 dashboard reports that the API is unavailable; the simulator remains
 available. Turn the server ON and data resumes without restarting the other
 two components. Turning the STM32 or gateway OFF leaves the dashboard up,
 but telemetry becomes stale after five seconds without readings. The
 dashboard reports telemetry freshness and API reachability; the simulator
-reports local process state, not hardware health. OFF is abrupt process termination;
-stopping the server clears in-memory readings.
+reports local process state, not hardware health. OFF is abrupt process
+termination.
 
 The Gateway card controls the native gateway process, not an emulated
 Raspberry Pi. Raspberry Pi is the first hardware target. The loopback bench
@@ -175,7 +214,8 @@ without clearing recent readings, and that restarting it restores live data.
    native workspace checks passing and add package-specific target checks
    when firmware or WASM packages land.
 
-After the live-data bench, add durable gateway and server storage. Use the
+The gateway spool and fleet SQLite store from the M1 slice are documented
+under [Running the local bench](#running-the-local-bench). Use the
 [M1 acceptance criteria](architecture.md#milestones) to verify the whole path.
 
 ## Adding a sensor or gateway link

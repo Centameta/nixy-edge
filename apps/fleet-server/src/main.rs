@@ -470,33 +470,6 @@ async fn ingest_applied(
     }
 }
 
-async fn ingest(
-    session: &zenoh::Session,
-    state: SharedState,
-    log: &Logger,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let subscriber = session.declare_subscriber(TELEMETRY_KEY).await?;
-
-    loop {
-        let sample = subscriber.recv_async().await?;
-        match decode(&sample.payload().to_bytes()) {
-            Ok(Message::Telemetry(reading)) => {
-                if let Err(error) = commit_and_log(&state, reading, log).await {
-                    eprintln!(
-                        "Failed to commit telemetry on {}: {error}",
-                        sample.key_expr()
-                    );
-                }
-            }
-            Ok(_) => eprintln!("Ignoring non-telemetry message on {}", sample.key_expr()),
-            Err(error) => eprintln!(
-                "Ignoring invalid telemetry on {}: {error}",
-                sample.key_expr()
-            ),
-        }
-    }
-}
-
 async fn serve_queries(
     session: &zenoh::Session,
     state: SharedState,
@@ -640,7 +613,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     eprintln!("Fleet HTTP API listening on {}", listener.local_addr()?);
 
     tokio::select! {
-        result = ingest(&session, Arc::clone(&state), &log) => result,
         result = serve_queries(&session, Arc::clone(&state), &log) => result,
         result = ingest_applied(&session, config) => result,
         result = async { axum::serve(listener, app).await } => Ok(result?),
