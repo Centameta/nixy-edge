@@ -25,6 +25,7 @@ bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
 bash bench/check-capacity.sh
+bash bench/check-batch.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -164,6 +165,20 @@ SQLite sidecars stay under a fixed-run 512 KiB bound (`wc -c`). It prints
 `Capacity bench passed: byte cap kept 8 of 12 records (4 evicted, spool N
 bytes), row cap kept 4 of 8 records (4 evicted, spool M bytes), 0 duplicates`.
 
+`bash bench/check-batch.sh` exercises 16-record batching and the lost-ack
+retry. It starts the gateway with `--spool-batch-max 16` and no fleet server
+while `node-sim` publishes, waits for at least 20 `Spooled` records, stops the
+node, then starts the fleet server with `--db` and `--drop-first-ack`. The
+first 16-record batch is committed and its ack dropped, so the gateway retries
+it and the server logs `outcome=duplicate` only for that batch's records; the
+remaining records replay as a smaller batch. It asserts a `Batch query` and a
+`Batch ack` with `records >= 2`, a matching multi-record `Bench fault: dropped
+ack ... records=16` line, duplicate outcomes only for the faulted batch's
+records, an `Acked` line for every spooled record, and every spooled record in
+`/readings` exactly once with zero duplicates. It prints `Batch bench passed:
+N records committed, 16-record batch faulted and retried (16 duplicate
+outcomes), M batch acks, 0 duplicates`.
+
 The field link uses line-delimited ASCII hex frames, `<KIND> <hex-payload>\r\n`:
 `TELEMETRY` (node to gateway), `CONFIG` (gateway to node), `APPLIED` (node to
 gateway), and the reserved `ACK` (version-2 payload). Lowercase hex is emitted
@@ -192,21 +207,26 @@ commits the reading and replies with a version-2 `Ack` only after the commit
 succeeds; the gateway deletes the spool row only after it decodes that ack.
 Unacknowledged rows stay pending and retry with backoff, so stopping the fleet
 server leaves records in the spool and starting it again replays them oldest
-first without duplicate rows.
+first without duplicate rows. With `--spool-batch-max` above 1 the gateway
+sends up to that many lowest-`seq` pending frames for the oldest row's node in
+one query, logging `Batch query` and `Batch ack` lines and deleting every row
+listed in the matching version-2 ack; unlisted rows stay pending.
 
 | Flag | Environment | Default |
 | --- | --- | --- |
 | `--spool <path>` / `--spool=<path>` (gateway) | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
 | `--spool-max-rows <n>` / `--spool-max-rows=<n>` (gateway) | `NIXY_SPOOL_MAX_ROWS` | `10000` |
 | `--spool-max-bytes <n>` / `--spool-max-bytes=<n>` (gateway) | `NIXY_SPOOL_MAX_BYTES` | `16777216` |
+| `--spool-batch-max <n>` / `--spool-batch-max=<n>` (gateway) | `NIXY_SPOOL_BATCH_MAX` | `1` (allowed `1..=16`) |
 | `--field-link <path>` / `--field-link=<path>` (gateway) | `NIXY_FIELD_LINK` | unset: no field link |
 | `--field-link-out <path>` / `--field-link-out=<path>` (gateway) | `NIXY_FIELD_LINK_OUT` | the `--field-link` path |
 | `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window |
 | `--drop-first-ack` (fleet server) | — | off |
 
 Flags win over environment variables; empty flag values, zero `max_rows` or
-`max_bytes`, unknown flags, and `--field-link-out` without `--field-link` are
-rejected, and empty environment values are treated as unset. A new insert
+`max_bytes`, batch sizes outside `1..=16` (zero, above 16, or non-integer),
+unknown flags, and `--field-link-out` without `--field-link` are rejected, and
+empty environment values are treated as unset. A new insert
 evicts the oldest rows by `seq` in the same transaction until both
 `--spool-max-rows` and `--spool-max-bytes` hold, logging each eviction with the
 cap that caused it (`(spool max_rows=<n>)` or `(spool max_bytes=<m>)`). A
