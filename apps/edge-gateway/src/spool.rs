@@ -5,7 +5,9 @@
 //! the source-assigned `(node_id, record_id)` pair so replayed frames
 //! deduplicate without a clock. A row cap and a payload-byte cap evict the
 //! oldest rows by insertion sequence in the same transaction as the insert,
-//! and [`Spool::compact`] reclaims freed pages with `VACUUM`.
+//! and [`Spool::compact`] reclaims freed pages with `VACUUM`. Batched delivery
+//! selects the lowest-`seq` rows for the oldest row's node with
+//! [`Spool::next_pending_batch`].
 
 use std::error::Error;
 use std::fmt;
@@ -481,14 +483,43 @@ impl Spool {
         else {
             return Ok(None);
         };
-        let path = &self.path;
-        Ok(Some(SpoolRow {
-            node_id: blob_id(&row, 0, path, "node_id")?,
-            record_id: blob_id(&row, 1, path, "record_id")?,
-            payload: blob(&row, 2, path, "payload")?,
-            received_at_ms: integer(&row, 3, path, "received_at_ms")?,
-            committed_at_ms: integer(&row, 4, path, "committed_at_ms")?,
-        }))
+        Ok(Some(decode_row(&row, &self.path)?))
+    }
+
+    /// Returns up to `limit` pending rows with the lowest `seq` for the node of
+    /// the oldest pending row, in `seq` order.
+    ///
+    /// An acknowledgment names one node, so a batch never mixes nodes: the
+    /// oldest pending row chooses the node and later rows for other nodes are
+    /// skipped. An empty spool yields an empty batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpoolError::Sqlite`] when the query fails or
+    /// [`SpoolError::CorruptRow`] when a stored column has an unexpected type
+    /// or length.
+    pub async fn next_pending_batch(&self, limit: usize) -> Result<Vec<SpoolRow>, SpoolError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT node_id, record_id, payload, received_at_ms, committed_at_ms \
+                 FROM spool \
+                 WHERE node_id = (SELECT node_id FROM spool ORDER BY seq LIMIT 1) \
+                 ORDER BY seq LIMIT ?1",
+                (limit,),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        {
+            batch.push(decode_row(&row, &self.path)?);
+        }
+        Ok(batch)
     }
 
     /// Deletes the row keyed by `(node_id, record_id)`.
@@ -700,6 +731,16 @@ async fn evict_oldest_for_bytes(
     Ok(())
 }
 
+fn decode_row(row: &turso::Row, path: &Path) -> Result<SpoolRow, SpoolError> {
+    Ok(SpoolRow {
+        node_id: blob_id(row, 0, path, "node_id")?,
+        record_id: blob_id(row, 1, path, "record_id")?,
+        payload: blob(row, 2, path, "payload")?,
+        received_at_ms: integer(row, 3, path, "received_at_ms")?,
+        committed_at_ms: integer(row, 4, path, "committed_at_ms")?,
+    })
+}
+
 fn blob_id(
     row: &turso::Row,
     index: usize,
@@ -874,6 +915,70 @@ mod tests {
         assert!(spool.delete(&NODE, &record(2)).await.unwrap());
         assert_eq!(spool.next_pending().await.unwrap(), None);
         assert_eq!(spool.len().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn next_pending_batch_selects_lowest_seq_rows_for_the_oldest_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = open_spool(&dir, 10).await;
+        let other = [9u8; 16];
+        let committed = [(NODE, 1u8), (other, 2), (NODE, 3), (NODE, 4), (other, 5)];
+        for (node, byte) in committed {
+            spool
+                .commit(
+                    &node,
+                    &record(byte),
+                    &telemetry_payload(byte, 2000),
+                    i64::from(byte),
+                    i64::from(byte) + 10,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Up to limit rows for the oldest row's node, in seq order.
+        let batch = spool.next_pending_batch(2).await.unwrap();
+        assert_eq!(
+            batch.iter().map(|row| row.record_id).collect::<Vec<_>>(),
+            vec![record(1), record(3)]
+        );
+        assert!(batch.iter().all(|row| row.node_id == NODE));
+        assert_eq!(batch[0].payload, telemetry_payload(1, 2000));
+        assert_eq!(batch[0].received_at_ms, 1);
+        assert_eq!(batch[0].committed_at_ms, 11);
+        assert_eq!(batch[1].payload, telemetry_payload(3, 2000));
+
+        let full = spool.next_pending_batch(16).await.unwrap();
+        assert_eq!(
+            full.iter().map(|row| row.record_id).collect::<Vec<_>>(),
+            vec![record(1), record(3), record(4)]
+        );
+
+        // Deleting the oldest node's rows moves the batch to the next node.
+        for byte in [1u8, 3, 4] {
+            assert!(spool.delete(&NODE, &record(byte)).await.unwrap());
+        }
+        let next = spool.next_pending_batch(16).await.unwrap();
+        assert_eq!(
+            next.iter().map(|row| row.record_id).collect::<Vec<_>>(),
+            vec![record(2), record(5)]
+        );
+        assert!(next.iter().all(|row| row.node_id == other));
+        assert_eq!(
+            spool
+                .next_pending_batch(1)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.record_id)
+                .collect::<Vec<_>>(),
+            vec![record(2)]
+        );
+
+        for byte in [2u8, 5] {
+            assert!(spool.delete(&other, &record(byte)).await.unwrap());
+        }
+        assert!(spool.next_pending_batch(16).await.unwrap().is_empty());
     }
 
     #[tokio::test]
