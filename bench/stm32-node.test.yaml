@@ -32,4 +32,15 @@ assertions:
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000028827"
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000038827"
       - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000048827"
+  # First boot persisted the next prefix into slot A of the last 1 KiB flash
+  # page: magic "NIXY" (0x5958494E little-endian) at 0x0801_FC00 and prefix 1
+  # at 0x0801_FC08. The golden frame above still carries prefix 0.
+  - memory_value:
+      address: 0x0801FC00
+      expected_value: 0x5958494E
+      size: 4
+  - memory_value:
+      address: 0x0801FC08
+      expected_value: 1
+      size: 4
   - expected_stop_reason: assertions_passed

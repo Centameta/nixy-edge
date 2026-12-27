@@ -32,6 +32,47 @@ acknowledges with `APPLIED <hex>` and applies (new reporting interval takes
 effect immediately). There is no executor dependency and no debug text on
 USART2.
 
+## Boot-prefix identity
+
+The last 1 KiB flash page (`0x0801_FC00..0x0801_FFFF`) holds two 32-byte
+boot-prefix slots at `0x0801_FC00` (A) and `0x0801_FC20` (B). Each slot holds
+a 20-byte record: magic `NIXYBOOT` (8 bytes ASCII), the boot prefix as a
+little-endian `u64` (8 bytes), and the IEEE CRC-32 of magic+prefix
+(little-endian, 4 bytes). The layout, encoding, validation, and boot
+selection are pure logic in `src/identity.rs`; `src/flash.rs` holds the
+STM32F103 FPEC sequence (unlock `KEYR`, clear status flags, `PER`/`AR`/`STRT`
+page erase when needed, 16-bit half-word programming with `PG`, lock).
+
+At boot the firmware reads both slots. A slot is valid when the magic matches
+and the CRC checks; `current` is the highest valid prefix (blank flash means
+prefix 0), which becomes this boot's record prefix, and `next = current + 1`
+is persisted by `src/flash.rs` before the first telemetry frame. With one
+valid slot, `next` is programmed into the other slot when it is blank. With
+two valid slots, the page is erased and slot A is programmed. Blank flash
+programs `1` into slot A. A torn (non-blank, invalid) slot cannot be
+programmed over on the F1 FPEC, so it is reclaimed by erasing the page and
+programming slot A while the valid slot's prefix stays this boot's `current`;
+the next boot then alternates from a clean page.
+
+After programming, the slot is read back and verified for magic, CRC, and
+prefix. A failed write or verification halts the node without emitting any
+telemetry (fail closed), so a record id is never reused with a new value. The
+page is erased at most once per two boots (1 KiB page, ~10k erase cycles on
+the F1 datasheet order) — acceptable for a bench node and a wear risk to
+revisit for long-lived deployments.
+
+The LabWired script asserts slot A holds magic `NIXY` (`0x0801_FC00` =
+`0x5958494E`) and prefix 1 (`0x0801_FC08` = 1) after first boot, while the
+first telemetry frame stays the golden packet (prefix 0, sequence 1). Host
+tests cover the slot logic without a board:
+
+```sh
+cargo test --locked -p stm32-node
+```
+
+Repeated-boot persistence and flash wear are covered by the host slot tests
+and the physical two-boot check in M2-14.
+
 Then run the same firmware on the physical board and verify telemetry reaches
 the gateway on a Raspberry Pi after adding a field adapter. Signed firmware
 updates and rollback are a later milestone.
