@@ -37,4 +37,5 @@ jobs:
             bash bench/check-field-link.sh
             bash bench/check-capacity.sh
             bash bench/check-batch.sh
+            bash bench/check-restart.sh
           '

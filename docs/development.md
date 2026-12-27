@@ -26,6 +26,7 @@ bash bench/check-replay.sh
 bash bench/check-field-link.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
+bash bench/check-restart.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -178,6 +179,20 @@ records, an `Acked` line for every spooled record, and every spooled record in
 `/readings` exactly once with zero duplicates. It prints `Batch bench passed:
 N records committed, 16-record batch faulted and retried (16 duplicate
 outcomes), M batch acks, 0 duplicates`.
+
+`bash bench/check-restart.sh` exercises record identity and durability across
+restarts. It commits a baseline of at least twelve records from `node-sim`
+with `NIXY_RECORD_PREFIX=0`, then restarts the node with the same prefix and
+stops it after a few re-emitted records: the fleet server must log
+`outcome=duplicate`, add no rows, and leave the `/readings` rows and
+temperatures unchanged. Restarting the node with a fresh prefix must add new
+rows, and a full reboot — killing the fleet server while a third prefix
+publishes into the spool, then killing the node and gateway and restarting
+them with the same `--spool` and `--db` — must keep the committed rows, replay
+the pending records exactly once, and serve a fourth prefix live. It prints
+`Restart bench passed: N baseline records committed, D duplicate outcomes with
+reused prefix, F fresh-prefix records, P pending replayed once after reboot, L
+live records, 0 duplicates`.
 
 The field link uses line-delimited ASCII hex frames, `<KIND> <hex-payload>\r\n`:
 `TELEMETRY` (node to gateway), `CONFIG` (gateway to node), `APPLIED` (node to
