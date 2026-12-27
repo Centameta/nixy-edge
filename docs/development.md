@@ -157,7 +157,7 @@ first without duplicate rows.
 | --- | --- | --- |
 | `--spool <path>` / `--spool=<path>` (gateway) | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
 | `--spool-max-rows <n>` / `--spool-max-rows=<n>` (gateway) | `NIXY_SPOOL_MAX_ROWS` | `10000` |
-| `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: latest 128 readings in memory |
+| `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window |
 | `--drop-first-ack` (fleet server) | — | off |
 
 Flags win over environment variables; empty flag values, zero `max_rows`, and
@@ -192,9 +192,9 @@ live display. Use
 `curl --fail http://127.0.0.1:8080/readings` for the raw API, which returns the
 original 16-byte `node` and `record` IDs and `temperature_centi_c`. The
 simulator starts its sequence again when restarted; `/readings` serves only
-the latest 128 readings (from SQLite when `--db` is set, otherwise from
-memory). The bundled configurations bind to loopback and are for local
-testing, not deployment.
+the latest 128 readings (from SQLite when `--db` is set, otherwise from the
+in-process window). The bundled configurations bind to loopback and are for
+local testing, not deployment.
 
 If the browser refuses the connection after a successful smoke check, start
 the manual bench above: the check uses a temporary HTTP port and stops its
@@ -265,8 +265,8 @@ For the first supported device on a new link:
    retries or reconnects using captured non-sensitive frames or fixtures.
 3. Keep the existing Zenoh bench passing. On hardware, cut the sensor link
    and gateway uplink separately: sensor-link loss stops new input; uplink
-   loss should still allow collection and, once durable buffering lands,
-   replay after recovery. Record which behavior was simulated and which
+   loss should still allow collection, durable buffering, and replay after
+   recovery. Record which behavior was simulated and which
    was verified on the device.
 
 ## Preparing a field deployment

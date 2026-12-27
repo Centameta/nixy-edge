@@ -9,14 +9,15 @@ informs the roadmap.
 and fleet server run locally. The Rust/WASM dashboard displays their live
 readings. A separate local simulator page can stop and restart the three
 bench processes. A separate STM32 firmware smoke test reads a modeled BME280
-in LabWired. Storage is in memory; offline replay and hardware deployment
-are still planned.
+in LabWired. Storage is durable: the gateway spools telemetry in embedded
+Turso and the fleet server commits readings to SQLite, with replay after an
+outage. Hardware deployment is still planned.
 
 ## Rust-first fleet architecture
 
 nixy-edge implements the edge tier of Centameta's [Unified Rust-First Fleet & AI Architectural Blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html). Collection and the safety-critical runtime stay in Rust and NixOS, with the local bench and a shared versioned wire codec proving the data path end to end.
 
-The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. Durable storage, MQTT/J1939 vehicle buses, signed OTA, and the blueprint's cloud and AI layers remain roadmap work; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
+The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. MQTT/J1939 vehicle buses, signed OTA, and the blueprint's cloud and AI layers remain roadmap work; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
 
 ## Monorepo layout
 
@@ -24,14 +25,14 @@ The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetr
 apps/
   bench-controller/          Local simulator page and process controls
   node-sim/src/main.rs       Simulated node (implemented)
-  edge-gateway/src/main.rs   Zenoh relay (implemented); Pi storage and replay planned
-  fleet-server/src/main.rs   HTTP readings API (implemented); durable ingestion planned
+  edge-gateway/src/main.rs   Zenoh relay with Turso spool and replay (implemented)
+  fleet-server/src/main.rs   HTTP readings API with SQLite store (implemented)
   dashboard/src/main.rs      Rust/WASM live bench dashboard (implemented)
   model-trainer/src/main.rs  Offline training and model export
 crates/
   circuit-core/src/lib.rs    Circuit Netlist 1.0 JSON schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
-  storage/src/lib.rs         Rust database access and cloud SQL migrations
+  storage/src/lib.rs         SQLite reading store with versioned migrations (implemented)
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server
 firmware/
@@ -40,7 +41,7 @@ hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh configuration and live-data check
+bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```
