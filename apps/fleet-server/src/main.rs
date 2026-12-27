@@ -1,8 +1,7 @@
-//! Receives gateway telemetry and exposes a bounded history over HTTP, optionally
-//! backed by an append-only file so readings survive restarts. Also publishes
-//! desired reporting configurations and tracks node-confirmed applied configs.
-
-mod history_store;
+//! Receives gateway telemetry, acknowledges durable commits, and exposes a
+//! bounded recent history over HTTP backed by SQLite when `--db` is set. Also
+//! publishes desired reporting configurations and tracks node-confirmed
+//! applied configs.
 
 use axum::{
     Json, Router,
@@ -10,7 +9,6 @@ use axum::{
     http::{StatusCode, header::CACHE_CONTROL},
     routing::get,
 };
-use history_store::HistoryStore;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -18,26 +16,39 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use storage::{IngestOutcome, Storage, StorageError};
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::services::ServeDir;
-use wire_protocol::{Message, NodeId, Reading, ReportingConfig, decode, encode};
+use wire_protocol::{Ack, AckRecords, Message, NodeId, Reading, ReportingConfig, decode, encode};
 
 const HISTORY_LIMIT: usize = 128;
 const STALE_AFTER: Duration = Duration::from_secs(5);
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
-const HISTORY_FILE_FLAG: &str = "--history-file";
-const HISTORY_PATH_ENV: &str = "NIXY_HISTORY_PATH";
+const DB_FLAG: &str = "--db";
+const DB_INLINE_FLAG: &str = "--db=";
+const DB_PATH_ENV: &str = "NIXY_DB_PATH";
+const DROP_FIRST_ACK_FLAG: &str = "--drop-first-ack";
 /// Environment variable that overrides the repository root for locating the dashboard.
 const NIXY_ROOT_ENV: &str = "NIXY_ROOT";
+/// Zenoh key carrying telemetry queries from the gateway and ack replies from the server.
+const TELEMETRY_KEY: &str = "bench/gateway/telemetry";
 /// Zenoh key on which the fleet server publishes desired `ReportingConfig` messages.
 const CONFIG_KEY: &str = "bench/nodes/config";
 /// Zenoh key on which nodes publish confirmed `AppliedConfig` messages.
 const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
-type SharedHistory = Arc<Mutex<History>>;
+/// Length in bytes of a version-2 acknowledgment frame carrying one record ID.
+const ACK_FRAME_LEN: usize = 1 + 1 + 16 + 1 + 16;
+
+type SharedState = Arc<FleetState>;
 type SharedConfig = Arc<Mutex<ConfigState>>;
+/// Sink for fleet-server log lines; production writes each line to stderr.
+type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Relative components from the repository root to the built dashboard assets.
 const DASHBOARD_DIST: [&str; 3] = ["apps", "dashboard", "dist"];
@@ -127,27 +138,14 @@ fn resolve_dashboard_dir() -> Result<PathBuf, String> {
     resolve_dashboard_dir_with(&resolve_repo_root()?)
 }
 
+/// In-memory reading window used when no database is configured.
 #[derive(Default)]
-struct History {
+struct MemoryHistory {
     readings: VecDeque<Reading>,
     seen: BTreeSet<([u8; 16], [u8; 16])>,
-    last_received: Option<Instant>,
-    store: Option<HistoryStore>,
 }
 
-impl History {
-    /// Builds a history from previously loaded readings without re-appending them.
-    fn with_store(store: HistoryStore, loaded: impl IntoIterator<Item = Reading>) -> Self {
-        let mut history = Self {
-            store: Some(store),
-            ..Self::default()
-        };
-        for reading in loaded {
-            history.insert(reading);
-        }
-        history
-    }
-
+impl MemoryHistory {
     /// Inserts a deduplicated reading, returning whether it was accepted.
     fn insert(&mut self, reading: Reading) -> bool {
         let key = (reading.node.0, reading.record.0);
@@ -163,27 +161,207 @@ impl History {
         self.readings.push_back(reading);
         true
     }
+}
 
-    fn record(&mut self, reading: Reading, received_at: Instant) {
-        if !self.insert(reading) {
-            return;
-        }
-        self.last_received = Some(received_at);
-        if let Some(store) = &mut self.store
-            && let Err(error) = store.append(&reading)
-        {
-            eprintln!(
-                "Failed to append reading to history file {}: {error}",
-                store.path().display()
-            );
+/// Storage backend for committed readings.
+enum Backend {
+    /// Bounded in-memory window used when `--db` and `NIXY_DB_PATH` are unset.
+    Memory(Arc<Mutex<MemoryHistory>>),
+    /// Durable SQLite store configured with `--db` or `NIXY_DB_PATH`.
+    Sqlite(Arc<StdMutex<Storage>>),
+}
+
+/// Shared ingestion state: reading store, freshness marker, and bench fault toggle.
+struct FleetState {
+    backend: Backend,
+    last_received: StdMutex<Option<Instant>>,
+    drop_first_ack: bool,
+    first_ack_dropped: AtomicBool,
+}
+
+impl FleetState {
+    fn memory(drop_first_ack: bool) -> Self {
+        Self::new(
+            Backend::Memory(Arc::new(Mutex::new(MemoryHistory::default()))),
+            drop_first_ack,
+        )
+    }
+
+    fn sqlite(storage: Storage, drop_first_ack: bool) -> Self {
+        Self::new(
+            Backend::Sqlite(Arc::new(StdMutex::new(storage))),
+            drop_first_ack,
+        )
+    }
+
+    fn new(backend: Backend, drop_first_ack: bool) -> Self {
+        Self {
+            backend,
+            last_received: StdMutex::new(None),
+            drop_first_ack,
+            first_ack_dropped: AtomicBool::new(false),
         }
     }
 
+    /// Commits `reading`, refreshing freshness only when a new row is stored.
+    async fn ingest(&self, reading: Reading) -> Result<IngestOutcome, StorageError> {
+        let outcome = match &self.backend {
+            Backend::Memory(history) => {
+                let mut history = history.lock().await;
+                if history.insert(reading) {
+                    IngestOutcome::Inserted
+                } else {
+                    IngestOutcome::Duplicate
+                }
+            }
+            Backend::Sqlite(storage) => {
+                let storage = Arc::clone(storage);
+                let received_at_ms = now_unix_ms();
+                tokio::task::spawn_blocking(move || {
+                    storage
+                        .lock()
+                        .expect("storage mutex poisoned")
+                        .ingest(reading, received_at_ms)
+                })
+                .await
+                .expect("storage task panicked")?
+            }
+        };
+        if outcome == IngestOutcome::Inserted {
+            self.note_received(Instant::now());
+        }
+        Ok(outcome)
+    }
+
+    /// Returns the most recent readings in ascending insertion order.
+    async fn recent_readings(&self) -> Result<Vec<Reading>, StorageError> {
+        match &self.backend {
+            Backend::Memory(history) => Ok(history.lock().await.readings.iter().copied().collect()),
+            Backend::Sqlite(storage) => {
+                let storage = Arc::clone(storage);
+                tokio::task::spawn_blocking(move || {
+                    storage
+                        .lock()
+                        .expect("storage mutex poisoned")
+                        .recent(HISTORY_LIMIT)
+                })
+                .await
+                .expect("storage task panicked")
+            }
+        }
+    }
+
+    fn note_received(&self, received_at: Instant) {
+        *self.last_received.lock().expect("freshness mutex poisoned") = Some(received_at);
+    }
+
     fn telemetry_status(&self, now: Instant) -> &'static str {
-        match self.last_received {
+        match *self.last_received.lock().expect("freshness mutex poisoned") {
             None => "waiting",
-            Some(received_at) if now.duration_since(received_at) >= STALE_AFTER => "stale",
+            Some(received_at) if now.saturating_duration_since(received_at) >= STALE_AFTER => {
+                "stale"
+            }
             Some(_) => "live",
+        }
+    }
+
+    /// Returns `true` exactly once when `--drop-first-ack` is enabled.
+    fn take_drop_first_ack(&self) -> bool {
+        self.drop_first_ack && !self.first_ack_dropped.swap(true, Ordering::SeqCst)
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Formats a 16-byte identifier as 32 lowercase hex characters.
+fn encode_hex(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn outcome_label(outcome: IngestOutcome) -> &'static str {
+    match outcome {
+        IngestOutcome::Inserted => "new",
+        IngestOutcome::Duplicate => "duplicate",
+    }
+}
+
+/// Encodes a version-2 acknowledgment frame carrying one committed record.
+fn encode_ack(reading: Reading) -> Vec<u8> {
+    let records =
+        AckRecords::from_slice(&[reading.record]).expect("one record always fits in an ack");
+    let mut buffer = [0u8; ACK_FRAME_LEN];
+    encode(
+        &Message::Ack(Ack {
+            node: reading.node,
+            records,
+        }),
+        &mut buffer,
+    )
+    .expect("a 35-byte buffer holds one ack record")
+    .to_vec()
+}
+
+/// Reply produced by the telemetry query handler.
+#[derive(Debug, PartialEq, Eq)]
+enum QueryReply {
+    /// Reply on the telemetry key with these encoded version-2 `Ack` bytes.
+    Ack(Vec<u8>),
+    /// Bench fault: the reading was committed but the reply is dropped.
+    DropAck,
+    /// The payload was not a valid version-1 telemetry frame.
+    InvalidTelemetry,
+    /// The durable commit failed; the query is never acknowledged.
+    StorageError,
+}
+
+/// Commits `reading` and logs the outcome required by the replay checks.
+async fn commit_and_log(
+    state: &FleetState,
+    reading: Reading,
+    log: &Logger,
+) -> Result<IngestOutcome, StorageError> {
+    let outcome = state.ingest(reading).await?;
+    log(&format!(
+        "Committed node={} record={} outcome={}",
+        encode_hex(&reading.node.0),
+        encode_hex(&reading.record.0),
+        outcome_label(outcome),
+    ));
+    Ok(outcome)
+}
+
+/// Decodes one query payload, commits it, and only then builds the reply.
+async fn handle_telemetry_query(state: &FleetState, payload: &[u8], log: &Logger) -> QueryReply {
+    let Ok(Message::Telemetry(reading)) = decode(payload) else {
+        return QueryReply::InvalidTelemetry;
+    };
+    match commit_and_log(state, reading, log).await {
+        Ok(_) => {
+            if state.take_drop_first_ack() {
+                log(&format!(
+                    "Bench fault: dropped ack node={} record={}",
+                    encode_hex(&reading.node.0),
+                    encode_hex(&reading.record.0),
+                ));
+                return QueryReply::DropAck;
+            }
+            QueryReply::Ack(encode_ack(reading))
+        }
+        Err(error) => {
+            log(&format!("Storage ingest failed: {error}"));
+            QueryReply::StorageError
         }
     }
 }
@@ -294,17 +472,21 @@ async fn ingest_applied(
 
 async fn ingest(
     session: &zenoh::Session,
-    history: SharedHistory,
+    state: SharedState,
+    log: &Logger,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let subscriber = session
-        .declare_subscriber("bench/gateway/telemetry")
-        .await?;
+    let subscriber = session.declare_subscriber(TELEMETRY_KEY).await?;
 
     loop {
         let sample = subscriber.recv_async().await?;
         match decode(&sample.payload().to_bytes()) {
             Ok(Message::Telemetry(reading)) => {
-                history.lock().await.record(reading, Instant::now());
+                if let Err(error) = commit_and_log(&state, reading, log).await {
+                    eprintln!(
+                        "Failed to commit telemetry on {}: {error}",
+                        sample.key_expr()
+                    );
+                }
             }
             Ok(_) => eprintln!("Ignoring non-telemetry message on {}", sample.key_expr()),
             Err(error) => eprintln!(
@@ -315,51 +497,88 @@ async fn ingest(
     }
 }
 
-async fn readings(State(history): State<SharedHistory>) -> impl axum::response::IntoResponse {
-    let history = history.lock().await;
-    (
+async fn serve_queries(
+    session: &zenoh::Session,
+    state: SharedState,
+    log: &Logger,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let queryable = session.declare_queryable(TELEMETRY_KEY).await?;
+    loop {
+        let query = queryable.recv_async().await?;
+        let payload: Vec<u8> = query
+            .payload()
+            .map(|bytes| bytes.to_bytes().into_owned())
+            .unwrap_or_default();
+        match handle_telemetry_query(&state, &payload, log).await {
+            QueryReply::Ack(bytes) => {
+                if let Err(error) = query.reply(TELEMETRY_KEY, bytes).await {
+                    log(&format!("Failed to send ack reply: {error}"));
+                }
+            }
+            QueryReply::DropAck => {}
+            QueryReply::InvalidTelemetry => {
+                if let Err(error) = query.reply_err(b"invalid telemetry").await {
+                    log(&format!("Failed to send invalid telemetry reply: {error}"));
+                }
+            }
+            QueryReply::StorageError => {
+                if let Err(error) = query.reply_err(b"storage error").await {
+                    log(&format!("Failed to send storage error reply: {error}"));
+                }
+            }
+        }
+    }
+}
+
+async fn readings(
+    State(state): State<SharedState>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
+    let readings = state.recent_readings().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read readings: {error}"),
+        )
+    })?;
+    Ok((
         [
             (CACHE_CONTROL.as_str(), "no-store"),
-            (
-                "x-telemetry-status",
-                history.telemetry_status(Instant::now()),
-            ),
+            ("x-telemetry-status", state.telemetry_status(Instant::now())),
         ],
-        Json(history.readings.iter().copied().collect::<Vec<_>>()),
-    )
+        Json(readings),
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     addr: SocketAddr,
-    history_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    drop_first_ack: bool,
 }
 
 fn parse_config(
     args: impl IntoIterator<Item = String>,
-    env_history_path: Option<String>,
+    env_db_path: Option<String>,
 ) -> Result<Config, String> {
     let mut addr = None;
-    let mut history_path = None;
+    let mut db_path = None;
+    let mut drop_first_ack = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == HISTORY_FILE_FLAG {
+        if arg == DB_FLAG {
             let value = args
                 .next()
-                .ok_or_else(|| format!("{HISTORY_FILE_FLAG} requires a file path"))?;
+                .ok_or_else(|| format!("{DB_FLAG} requires a database path"))?;
             if value.is_empty() {
-                return Err(format!(
-                    "{HISTORY_FILE_FLAG} requires a non-empty file path"
-                ));
+                return Err(format!("{DB_FLAG} requires a non-empty database path"));
             }
-            history_path = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix("--history-file=") {
+            db_path = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix(DB_INLINE_FLAG) {
             if value.is_empty() {
-                return Err(format!(
-                    "{HISTORY_FILE_FLAG} requires a non-empty file path"
-                ));
+                return Err(format!("{DB_FLAG} requires a non-empty database path"));
             }
-            history_path = Some(PathBuf::from(value));
+            db_path = Some(PathBuf::from(value));
+        } else if arg == DROP_FIRST_ACK_FLAG {
+            drop_first_ack = true;
         } else if arg.starts_with('-') {
             return Err(format!("unknown fleet-server option: {arg}"));
         } else if addr.is_some() {
@@ -371,23 +590,21 @@ fn parse_config(
             );
         }
     }
-    let history_path = history_path.or_else(|| {
-        env_history_path
+    let db_path = db_path.or_else(|| {
+        env_db_path
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     });
     Ok(Config {
         addr: addr.unwrap_or_else(|| DEFAULT_ADDR.parse().expect("default bind address is valid")),
-        history_path,
+        db_path,
+        drop_first_ack,
     })
 }
 
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let config = parse_config(
-        std::env::args().skip(1),
-        std::env::var(HISTORY_PATH_ENV).ok(),
-    )?;
+    let config = parse_config(std::env::args().skip(1), std::env::var(DB_PATH_ENV).ok())?;
     let addr = config.addr;
     if !addr.ip().is_loopback() {
         return Err("the bench HTTP API must bind to a loopback address".into());
@@ -395,24 +612,24 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Resolve the dashboard assets before touching the network or Zenoh so a
     // missing directory fails startup immediately with the resolved path.
     let dashboard_dir = resolve_dashboard_dir()?;
-    let history = match config.history_path {
-        Some(path) => {
-            let (store, loaded) = HistoryStore::open(&path, HISTORY_LIMIT)?;
-            History::with_store(store, loaded)
-        }
-        None => History::default(),
+    let state = match config.db_path {
+        Some(path) => Arc::new(FleetState::sqlite(
+            Storage::open(&path)?,
+            config.drop_first_ack,
+        )),
+        None => Arc::new(FleetState::memory(config.drop_first_ack)),
     };
+    let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
     let listener = TcpListener::bind(addr).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let config_publisher = session.declare_publisher(CONFIG_KEY).await?;
-    let history = Arc::new(Mutex::new(history));
     let config = Arc::new(Mutex::new(ConfigState {
         publisher: config_publisher,
         applied: BTreeMap::new(),
     }));
     let readings_app = Router::new()
         .route("/readings", get(readings))
-        .with_state(Arc::clone(&history));
+        .with_state(Arc::clone(&state));
     let config_app = Router::new()
         .route("/config", get(configs).post(post_config))
         .with_state(Arc::clone(&config));
@@ -423,7 +640,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     eprintln!("Fleet HTTP API listening on {}", listener.local_addr()?);
 
     tokio::select! {
-        result = ingest(&session, history) => result,
+        result = ingest(&session, Arc::clone(&state), &log) => result,
+        result = serve_queries(&session, Arc::clone(&state), &log) => result,
         result = ingest_applied(&session, config) => result,
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
@@ -432,7 +650,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_protocol::{NodeId, RecordId};
+    use wire_protocol::{RecordId, VERSION_V2, WireError, decode_v2};
 
     #[test]
     fn preview_fixture_uses_fleet_history_readings() {
@@ -445,7 +663,7 @@ mod tests {
         ))
         .unwrap();
         assert!(fixture.telemetry.len() > 1);
-        let mut history = History::default();
+        let mut history = MemoryHistory::default();
         for reading in fixture.telemetry {
             assert!(history.insert(reading), "duplicate preview reading");
         }
@@ -459,75 +677,111 @@ mod tests {
         }
     }
 
-    #[test]
-    fn telemetry_becomes_stale_without_new_readings_and_recovers_on_receipt() {
-        let mut history = History::default();
+    fn telemetry_frame(reading: Reading) -> Vec<u8> {
+        let mut buffer = [0u8; 64];
+        encode(&Message::Telemetry(reading), &mut buffer)
+            .expect("telemetry fits in 64 bytes")
+            .to_vec()
+    }
+
+    fn recording_logger() -> (Logger, Arc<StdMutex<Vec<String>>>) {
+        let lines = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let logger: Logger = Arc::new(move |line| {
+            sink.lock()
+                .expect("log mutex poisoned")
+                .push(line.to_string());
+        });
+        (logger, lines)
+    }
+
+    fn hex(byte: u8) -> String {
+        format!("{byte:02x}").repeat(16)
+    }
+
+    fn expected_ack(reading: Reading) -> Message {
+        Message::Ack(Ack {
+            node: reading.node,
+            records: AckRecords::from_slice(&[reading.record]).expect("one record fits"),
+        })
+    }
+
+    #[tokio::test]
+    async fn telemetry_becomes_stale_without_new_readings_and_recovers_on_receipt() {
+        let state = FleetState::memory(false);
+        let (log, _lines) = recording_logger();
         let start = Instant::now();
-        let reading = sample(2, 2000);
-        assert_eq!(history.telemetry_status(start), "waiting");
-        history.record(reading, start);
+        assert_eq!(state.telemetry_status(start), "waiting");
+        state.note_received(start);
         assert_eq!(
-            history.telemetry_status(start + Duration::from_millis(4_999)),
+            state.telemetry_status(start + Duration::from_millis(4_999)),
             "live"
         );
-        let stale_at = start + Duration::from_secs(5);
-        assert_eq!(history.telemetry_status(stale_at), "stale");
-        assert_eq!(history.readings.back(), Some(&reading));
-        let recovery = sample(3, 2001);
-        history.record(recovery, stale_at);
-        assert_eq!(history.telemetry_status(stale_at), "live");
-        assert_eq!(history.readings.len(), 2);
-        assert_eq!(history.readings.back(), Some(&recovery));
+        assert_eq!(
+            state.telemetry_status(start + Duration::from_secs(5)),
+            "stale"
+        );
+
+        let reading = sample(2, 2000);
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert_eq!(state.telemetry_status(Instant::now()), "live");
+        assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
     }
 
     #[test]
     fn repeated_node_and_record_pair_is_stored_once() {
-        let mut history = History::default();
-        let start = Instant::now();
+        let mut history = MemoryHistory::default();
         let reading = sample(2, 2000);
-        history.record(reading, start);
-        history.record(reading, start + Duration::from_secs(1));
+        assert!(history.insert(reading));
+        assert!(!history.insert(reading));
         assert_eq!(history.readings.len(), 1);
         assert_eq!(history.readings.back(), Some(&reading));
     }
 
     #[test]
     fn distinct_record_ids_from_the_same_node_are_both_stored() {
-        let mut history = History::default();
-        let start = Instant::now();
+        let mut history = MemoryHistory::default();
         let first = sample(2, 2000);
         let second = sample(3, 2001);
-        history.record(first, start);
-        history.record(second, start + Duration::from_secs(1));
+        assert!(history.insert(first));
+        assert!(history.insert(second));
         assert_eq!(history.readings.len(), 2);
         assert_eq!(history.readings.front(), Some(&first));
         assert_eq!(history.readings.back(), Some(&second));
     }
 
-    #[test]
-    fn duplicate_does_not_make_a_stale_history_live() {
-        let mut history = History::default();
-        let start = Instant::now();
-        let reading = sample(2, 2000);
-        history.record(reading, start);
-        let stale_at = start + Duration::from_secs(5);
-        assert_eq!(history.telemetry_status(stale_at), "stale");
-        history.record(reading, stale_at);
-        assert_eq!(history.telemetry_status(stale_at), "stale");
-        assert_eq!(history.readings.len(), 1);
+    #[tokio::test]
+    async fn duplicate_does_not_make_a_stale_history_live() {
+        let state = FleetState::memory(false);
+        let (log, _lines) = recording_logger();
+        let frame = telemetry_frame(sample(2, 2000));
+        let reply = handle_telemetry_query(&state, &frame, &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+
+        let stale_at = Instant::now();
+        let old = stale_at
+            .checked_sub(Duration::from_secs(10))
+            .expect("monotonic clock is older than ten seconds");
+        state.note_received(old);
+        assert_eq!(state.telemetry_status(stale_at), "stale");
+
+        let reply = handle_telemetry_query(&state, &frame, &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert_eq!(state.telemetry_status(stale_at), "stale");
+        assert_eq!(state.recent_readings().await.unwrap().len(), 1);
     }
 
     #[test]
     fn seen_pairs_are_pruned_with_the_retained_history() {
-        let mut history = History::default();
-        let start = Instant::now();
+        let mut history = MemoryHistory::default();
         for record_byte in 1..=u8::try_from(HISTORY_LIMIT).unwrap() {
-            history.record(sample(record_byte, 2000), start);
+            assert!(history.insert(sample(record_byte, 2000)));
         }
         assert_eq!(history.readings.len(), HISTORY_LIMIT);
         assert_eq!(history.seen.len(), HISTORY_LIMIT);
         let oldest = sample(1, 2000);
-        history.record(sample(0, 2000), start);
+        assert!(history.insert(sample(0, 2000)));
         assert_eq!(history.readings.len(), HISTORY_LIMIT);
         assert_eq!(history.seen.len(), HISTORY_LIMIT);
         assert!(!history.seen.contains(&(oldest.node.0, oldest.record.0)));
@@ -535,90 +789,307 @@ mod tests {
     }
 
     #[test]
-    fn positional_bind_address_still_parses_without_history_configuration() {
+    fn ack_encoding_is_v2_single_record_35_bytes() {
+        let reading = sample(2, 2000);
+        let encoded = encode_ack(reading);
+        assert_eq!(encoded.len(), 35);
+        assert_eq!(encoded[0], VERSION_V2);
+        assert_eq!(decode_v2(&encoded).unwrap(), expected_ack(reading));
+        assert_eq!(
+            decode(&encoded),
+            Err(WireError::UnsupportedVersion(VERSION_V2))
+        );
+    }
+
+    #[tokio::test]
+    async fn query_handler_commits_before_acking() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false);
+        let (log, lines) = recording_logger();
+        let reading = sample(2, 2000);
+
+        assert!(state.recent_readings().await.unwrap().is_empty());
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        let QueryReply::Ack(bytes) = reply else {
+            panic!("expected ack reply, got {reply:?}");
+        };
+
+        // The row is already committed by the time the ack bytes exist.
+        assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(reading));
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn query_handler_rejects_invalid_and_non_telemetry_payloads() {
+        let state = FleetState::memory(false);
+        let (log, lines) = recording_logger();
+
+        assert_eq!(
+            handle_telemetry_query(&state, b"not a frame", &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        let mut buffer = [0u8; 64];
+        let config = ReportingConfig {
+            node: NodeId([1; 16]),
+            revision: NonZeroU32::new(1).unwrap(),
+            interval_ms: NonZeroU32::new(250).unwrap(),
+        };
+        let frame = encode(&Message::DesiredConfig(config), &mut buffer)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            handle_telemetry_query(&state, &frame, &log).await,
+            QueryReply::InvalidTelemetry
+        );
+        assert!(state.recent_readings().await.unwrap().is_empty());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_returns_ack_with_one_row_and_no_freshness_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false);
+        let (log, lines) = recording_logger();
+        let reading = sample(2, 2000);
+        let frame = telemetry_frame(reading);
+
+        let first = handle_telemetry_query(&state, &frame, &log).await;
+        assert!(matches!(first, QueryReply::Ack(_)));
+
+        let stale_at = Instant::now();
+        let old = stale_at
+            .checked_sub(Duration::from_secs(10))
+            .expect("monotonic clock is older than ten seconds");
+        state.note_received(old);
+
+        let duplicate = handle_telemetry_query(&state, &frame, &log).await;
+        let QueryReply::Ack(bytes) = duplicate else {
+            panic!("expected ack reply, got {duplicate:?}");
+        };
+        assert_eq!(decode_v2(&bytes).unwrap(), expected_ack(reading));
+        assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
+        assert_eq!(*state.last_received.lock().unwrap(), Some(old));
+        assert_eq!(state.telemetry_status(stale_at), "stale");
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(2))
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "Committed node={} record={} outcome=duplicate",
+                hex(1),
+                hex(2)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_first_ack_drops_exactly_first_committed_ack_and_logs_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), true);
+        let (log, lines) = recording_logger();
+        let first = sample(2, 2000);
+        let second = sample(3, 2001);
+
+        assert_eq!(
+            handle_telemetry_query(&state, &telemetry_frame(first), &log).await,
+            QueryReply::DropAck
+        );
+        // The first record is committed even though its ack is dropped.
+        assert_eq!(state.recent_readings().await.unwrap(), vec![first]);
+
+        let reply = handle_telemetry_query(&state, &telemetry_frame(second), &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert_eq!(state.recent_readings().await.unwrap(), vec![first, second]);
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(2))
+        );
+        assert_eq!(
+            lines[1],
+            format!("Bench fault: dropped ack node={} record={}", hex(1), hex(2))
+        );
+        assert_eq!(
+            lines[2],
+            format!("Committed node={} record={} outcome=new", hex(1), hex(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_first_ack_is_off_by_default() {
+        let state = FleetState::memory(false);
+        let (log, lines) = recording_logger();
+        let reply = handle_telemetry_query(&state, &telemetry_frame(sample(2, 2000)), &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.starts_with("Bench fault"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_backend_restart_keeps_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let first = sample(2, 2000);
+        let second = sample(3, 2001);
+        {
+            let state = FleetState::sqlite(Storage::open(&path).unwrap(), false);
+            let (log, _lines) = recording_logger();
+            for reading in [first, second] {
+                let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+                assert!(matches!(reply, QueryReply::Ack(_)));
+            }
+        }
+
+        let reopened = FleetState::sqlite(Storage::open(&path).unwrap(), false);
+        assert_eq!(
+            reopened.recent_readings().await.unwrap(),
+            vec![first, second]
+        );
+        assert_eq!(reopened.telemetry_status(Instant::now()), "waiting");
+    }
+
+    #[tokio::test]
+    async fn memory_backend_keeps_the_128_reading_window() {
+        let state = FleetState::memory(false);
+        let (log, _lines) = recording_logger();
+        for record_byte in 1..=u8::try_from(HISTORY_LIMIT + 1).unwrap() {
+            let reading = sample(record_byte, 2000);
+            let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+            assert!(matches!(reply, QueryReply::Ack(_)));
+        }
+        let readings = state.recent_readings().await.unwrap();
+        assert_eq!(readings.len(), HISTORY_LIMIT);
+        assert_eq!(readings.first(), Some(&sample(2, 2000)));
+        assert_eq!(
+            readings.last(),
+            Some(&sample(u8::try_from(HISTORY_LIMIT + 1).unwrap(), 2000))
+        );
+    }
+
+    #[tokio::test]
+    async fn readings_response_keeps_json_shape_and_headers() {
+        use axum::response::IntoResponse;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::sqlite(
+            Storage::open(dir.path().join("fleet.db")).unwrap(),
+            false,
+        ));
+        let (log, _lines) = recording_logger();
+        let reading = sample(2, 2000);
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+
+        let response = readings(State(Arc::clone(&state)))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(
+            response.headers()[CACHE_CONTROL].to_str().unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            response.headers()["x-telemetry-status"].to_str().unwrap(),
+            "live"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let axum::Json(parsed) = axum::Json::<Vec<Reading>>::from_bytes(&body).unwrap();
+        assert_eq!(parsed, vec![reading]);
+    }
+
+    #[test]
+    fn positional_bind_address_still_parses_without_db_configuration() {
         let config = parse_config(["127.0.0.1:9090".to_string()], None).unwrap();
         assert_eq!(config.addr, "127.0.0.1:9090".parse().unwrap());
-        assert_eq!(config.history_path, None);
+        assert_eq!(config.db_path, None);
+        assert!(!config.drop_first_ack);
 
         let default = parse_config(Vec::new(), None).unwrap();
         assert_eq!(default.addr, "127.0.0.1:8080".parse().unwrap());
-        assert_eq!(default.history_path, None);
+        assert_eq!(default.db_path, None);
+        assert!(!default.drop_first_ack);
     }
 
     #[test]
-    fn history_path_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env = parse_config(Vec::new(), Some("/tmp/env-history.log".into())).unwrap();
-        assert_eq!(
-            from_env.history_path,
-            Some(PathBuf::from("/tmp/env-history.log"))
-        );
+    fn db_path_comes_from_flag_or_environment_with_flag_precedence() {
+        let from_env = parse_config(Vec::new(), Some("/tmp/env-fleet.db".into())).unwrap();
+        assert_eq!(from_env.db_path, Some(PathBuf::from("/tmp/env-fleet.db")));
 
         let from_flag = parse_config(
             [
-                "--history-file".to_string(),
-                "/tmp/flag-history.log".to_string(),
+                "--db".to_string(),
+                "/tmp/flag-fleet.db".to_string(),
                 "127.0.0.1:0".to_string(),
             ],
-            Some("/tmp/env-history.log".into()),
+            Some("/tmp/env-fleet.db".into()),
         )
         .unwrap();
         assert_eq!(from_flag.addr, "127.0.0.1:0".parse().unwrap());
-        assert_eq!(
-            from_flag.history_path,
-            Some(PathBuf::from("/tmp/flag-history.log"))
-        );
+        assert_eq!(from_flag.db_path, Some(PathBuf::from("/tmp/flag-fleet.db")));
 
-        let inline = parse_config(["--history-file=/tmp/inline.log".to_string()], None).unwrap();
-        assert_eq!(inline.history_path, Some(PathBuf::from("/tmp/inline.log")));
+        let inline = parse_config(["--db=/tmp/inline.db".to_string()], None).unwrap();
+        assert_eq!(inline.db_path, Some(PathBuf::from("/tmp/inline.db")));
 
         let empty_env = parse_config(Vec::new(), Some(String::new())).unwrap();
-        assert_eq!(empty_env.history_path, None);
+        assert_eq!(empty_env.db_path, None);
+
+        assert!(parse_config(["--db".to_string()], None).is_err());
+        assert!(parse_config(["--db=".to_string()], None).is_err());
+        assert!(parse_config(["--db".to_string(), String::new()], None).is_err());
     }
 
     #[test]
-    fn file_backed_history_appends_only_accepted_readings_and_seeds_seen_on_reload() {
-        use crate::history_store::TempHistoryPath;
-
-        let temp = TempHistoryPath::new("history");
-        let start = Instant::now();
-        {
-            let (store, loaded) = HistoryStore::open(temp.path(), HISTORY_LIMIT).unwrap();
-            assert!(loaded.is_empty());
-            let mut history = History::with_store(store, loaded);
-            let first = sample(2, 2000);
-            history.record(first, start);
-            history.record(first, start + Duration::from_secs(1));
-            history.record(sample(3, 2001), start + Duration::from_secs(2));
-        }
-
-        let (store, loaded) = HistoryStore::open(temp.path(), HISTORY_LIMIT).unwrap();
-        assert_eq!(loaded, vec![sample(2, 2000), sample(3, 2001)]);
-
-        let mut reloaded = History::with_store(store, loaded);
-        assert_eq!(reloaded.readings.len(), 2);
+    fn unknown_and_removed_flags_are_rejected() {
+        let error = parse_config(["--bogus".to_string()], None).unwrap_err();
         assert!(
-            reloaded
-                .seen
-                .contains(&(sample(2, 2000).node.0, sample(2, 2000).record.0))
-        );
-        assert!(
-            reloaded
-                .seen
-                .contains(&(sample(3, 2001).node.0, sample(3, 2001).record.0))
+            error.contains("unknown fleet-server option: --bogus"),
+            "error was: {error}"
         );
 
-        // A duplicate of a reloaded reading is ignored and not re-appended.
-        reloaded.record(sample(2, 2000), start);
-        assert_eq!(reloaded.readings.len(), 2);
-        assert_eq!(reloaded.telemetry_status(start), "waiting");
+        let error = parse_config(
+            ["--history-file".to_string(), "/tmp/history.log".to_string()],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("unknown fleet-server option: --history-file"),
+            "error was: {error}"
+        );
+    }
 
-        let fresh = sample(4, 2002);
-        reloaded.record(fresh, start);
-        assert_eq!(reloaded.readings.len(), 3);
-        drop(reloaded);
-
-        let (_store, loaded) = HistoryStore::open(temp.path(), HISTORY_LIMIT).unwrap();
-        assert_eq!(loaded, vec![sample(2, 2000), sample(3, 2001), fresh]);
+    #[test]
+    fn drop_first_ack_flag_parses_with_db_path() {
+        let config = parse_config(
+            [
+                "--drop-first-ack".to_string(),
+                "--db".to_string(),
+                "/tmp/fleet.db".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(config.drop_first_ack);
+        assert_eq!(config.db_path, Some(PathBuf::from("/tmp/fleet.db")));
     }
 
     #[test]

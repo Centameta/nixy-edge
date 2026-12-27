@@ -105,7 +105,7 @@ fn telemetry_view(readings: Vec<Reading>) -> impl IntoView {
         <p class="temperature" id="latest-temperature">
             {latest.map(temperature).unwrap_or_else(|| "--".into())}
         </p>
-        <p class="muted">{format!("{} readings in server memory", readings.len())}</p>
+        <p class="muted">{format!("{} readings in recent history", readings.len())}</p>
         {chart.map(|(points, low, high)| view! {
             <svg viewBox="0 0 640 200" role="img" aria-label="Recent temperatures, oldest to newest">
                 <polyline points=points fill="none" stroke="currentColor"
