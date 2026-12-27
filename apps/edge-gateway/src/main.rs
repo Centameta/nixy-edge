@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use field_link::{FieldLinkPaths, Inbound};
-use spool::{CommitOutcome, Spool, SpoolError, SpoolRow};
+use spool::{CommitOutcome, EvictionReason, Spool, SpoolError, SpoolRow};
 use tokio::sync::mpsc;
 use wire_protocol::{Message, NodeId, RecordId, ReportingConfig, decode, decode_v2, encode};
 
@@ -33,12 +33,18 @@ const DEFAULT_SPOOL_PATH: &str = "nixy-gateway-spool.db";
 /// Default spool row cap when neither `--spool-max-rows` nor
 /// `NIXY_SPOOL_MAX_ROWS` is set.
 const DEFAULT_SPOOL_MAX_ROWS: usize = 10_000;
+/// Default spool payload-byte cap (16 MiB) when neither `--spool-max-bytes`
+/// nor `NIXY_SPOOL_MAX_BYTES` is set.
+const DEFAULT_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SPOOL_FLAG: &str = "--spool";
 const SPOOL_INLINE_FLAG: &str = "--spool=";
 const SPOOL_PATH_ENV: &str = "NIXY_SPOOL_PATH";
 const SPOOL_MAX_ROWS_FLAG: &str = "--spool-max-rows";
 const SPOOL_MAX_ROWS_INLINE_FLAG: &str = "--spool-max-rows=";
 const SPOOL_MAX_ROWS_ENV: &str = "NIXY_SPOOL_MAX_ROWS";
+const SPOOL_MAX_BYTES_FLAG: &str = "--spool-max-bytes";
+const SPOOL_MAX_BYTES_INLINE_FLAG: &str = "--spool-max-bytes=";
+const SPOOL_MAX_BYTES_ENV: &str = "NIXY_SPOOL_MAX_BYTES";
 const FIELD_LINK_FLAG: &str = "--field-link";
 const FIELD_LINK_INLINE_FLAG: &str = "--field-link=";
 const FIELD_LINK_ENV: &str = "NIXY_FIELD_LINK";
@@ -54,6 +60,9 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_millis(5_000);
 /// Minimum interval between `Uplink unavailable` log lines.
 const UNAVAILABLE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// Startup compaction slack: the spool is compacted when the file length
+/// exceeds `4 * live_payload_bytes + COMPACT_SLACK_BYTES`.
+const COMPACT_SLACK_BYTES: u64 = 65_536;
 
 /// Sink for gateway log lines; production writes each line to stderr.
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
@@ -81,6 +90,7 @@ fn encode_hex(bytes: &[u8; 16]) -> String {
 struct Config {
     spool_path: PathBuf,
     spool_max_rows: usize,
+    spool_max_bytes: usize,
     field_link: Option<FieldLinkPaths>,
 }
 
@@ -88,11 +98,13 @@ fn parse_config(
     args: impl IntoIterator<Item = String>,
     env_spool_path: Option<String>,
     env_spool_max_rows: Option<String>,
+    env_spool_max_bytes: Option<String>,
     env_field_link: Option<String>,
     env_field_link_out: Option<String>,
 ) -> Result<Config, String> {
     let mut spool_path = None;
     let mut spool_max_rows = None;
+    let mut spool_max_bytes = None;
     let mut field_link = None;
     let mut field_link_out = None;
     let mut args = args.into_iter();
@@ -117,6 +129,13 @@ fn parse_config(
             spool_max_rows = Some(parse_max_rows(&value, SPOOL_MAX_ROWS_FLAG)?);
         } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_ROWS_INLINE_FLAG) {
             spool_max_rows = Some(parse_max_rows(value, SPOOL_MAX_ROWS_FLAG)?);
+        } else if arg == SPOOL_MAX_BYTES_FLAG {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{SPOOL_MAX_BYTES_FLAG} requires a byte count"))?;
+            spool_max_bytes = Some(parse_max_bytes(&value, SPOOL_MAX_BYTES_FLAG)?);
+        } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_BYTES_INLINE_FLAG) {
+            spool_max_bytes = Some(parse_max_bytes(value, SPOOL_MAX_BYTES_FLAG)?);
         } else if arg == FIELD_LINK_FLAG {
             let value = args
                 .next()
@@ -171,6 +190,13 @@ fn parse_config(
             None => DEFAULT_SPOOL_MAX_ROWS,
         },
     };
+    let spool_max_bytes = match spool_max_bytes {
+        Some(bytes) => bytes,
+        None => match env_spool_max_bytes.filter(|value| !value.is_empty()) {
+            Some(value) => parse_max_bytes(&value, SPOOL_MAX_BYTES_ENV)?,
+            None => DEFAULT_SPOOL_MAX_BYTES,
+        },
+    };
     let field_link = field_link.or_else(|| {
         env_field_link
             .filter(|path| !path.is_empty())
@@ -198,6 +224,7 @@ fn parse_config(
     Ok(Config {
         spool_path,
         spool_max_rows,
+        spool_max_bytes,
         field_link,
     })
 }
@@ -210,6 +237,16 @@ fn parse_max_rows(value: &str, source: &str) -> Result<usize, String> {
         return Err(format!("{source} requires a row count greater than zero"));
     }
     Ok(rows)
+}
+
+fn parse_max_bytes(value: &str, source: &str) -> Result<usize, String> {
+    let bytes = value
+        .parse::<usize>()
+        .map_err(|error| format!("invalid {source} value {value:?}: {error}"))?;
+    if bytes == 0 {
+        return Err(format!("{source} requires a byte count greater than zero"));
+    }
+    Ok(bytes)
 }
 
 /// One reply received for a telemetry query.
@@ -319,17 +356,34 @@ impl Gateway {
                             encode_hex(&reading.record.0),
                         ));
                         for row in evicted {
+                            let cap = match row.reason {
+                                EvictionReason::MaxRows => {
+                                    format!("spool max_rows={}", self.spool.max_rows())
+                                }
+                                EvictionReason::MaxBytes => {
+                                    format!("spool max_bytes={}", self.spool.max_bytes())
+                                }
+                            };
                             self.log(&format!(
-                                "Evicted oldest node={} record={} (spool max_rows={})",
+                                "Evicted oldest node={} record={} ({cap})",
                                 encode_hex(&row.node_id),
                                 encode_hex(&row.record_id),
-                                self.spool.max_rows(),
                             ));
                         }
                     }
                     CommitOutcome::Duplicate => {
                         self.log(&format!(
                             "Duplicate node={} record={} ignored",
+                            encode_hex(&reading.node.0),
+                            encode_hex(&reading.record.0),
+                        ));
+                    }
+                    CommitOutcome::Rejected {
+                        payload_bytes,
+                        max_bytes,
+                    } => {
+                        self.log(&format!(
+                            "Spool rejected node={} record={}: payload {payload_bytes} bytes exceeds max_bytes={max_bytes}",
                             encode_hex(&reading.node.0),
                             encode_hex(&reading.record.0),
                         ));
@@ -636,18 +690,45 @@ async fn run(
     }
 }
 
+/// Compacts the spool at startup when the file is wasteful: more than
+/// `4 * live_payload_bytes + COMPACT_SLACK_BYTES` bytes long. Logs
+/// `Compacted spool <path> from <before> to <after> bytes` only when it runs.
+async fn compact_spool_if_wasteful(spool: &mut Spool, log: &Logger) -> Result<(), SpoolError> {
+    let path = spool.path().to_path_buf();
+    let before = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    let live = u64::try_from(spool.payload_bytes().await?).unwrap_or(u64::MAX);
+    let threshold = live.saturating_mul(4).saturating_add(COMPACT_SLACK_BYTES);
+    if before <= threshold {
+        return Ok(());
+    }
+    spool.compact().await?;
+    let after = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    log(&format!(
+        "Compacted spool {} from {before} to {after} bytes",
+        path.display()
+    ));
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let config = parse_config(
         std::env::args().skip(1),
         std::env::var(SPOOL_PATH_ENV).ok(),
         std::env::var(SPOOL_MAX_ROWS_ENV).ok(),
+        std::env::var(SPOOL_MAX_BYTES_ENV).ok(),
         std::env::var(FIELD_LINK_ENV).ok(),
         std::env::var(FIELD_LINK_OUT_ENV).ok(),
     )?;
-    let spool = Spool::open(&config.spool_path, config.spool_max_rows).await?;
-    let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
+    let mut spool = Spool::open(
+        &config.spool_path,
+        config.spool_max_rows,
+        config.spool_max_bytes,
+    )
+    .await?;
+    compact_spool_if_wasteful(&mut spool, &log).await?;
+    let session = zenoh::open(zenoh::Config::from_env()?).await?;
     run(session, Gateway::new(spool, log), config.field_link).await
 }
 
@@ -717,8 +798,16 @@ mod tests {
         dir: &tempfile::TempDir,
         max_rows: usize,
     ) -> (Gateway, Arc<StdMutex<Vec<String>>>) {
+        gateway_with_caps(dir, max_rows, DEFAULT_SPOOL_MAX_BYTES).await
+    }
+
+    async fn gateway_with_caps(
+        dir: &tempfile::TempDir,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> (Gateway, Arc<StdMutex<Vec<String>>>) {
         let (log, lines) = recording_logger();
-        let spool = Spool::open(dir.path().join("spool.db"), max_rows)
+        let spool = Spool::open(dir.path().join("spool.db"), max_rows, max_bytes)
             .await
             .expect("spool opens");
         (Gateway::new(spool, log), lines)
@@ -756,9 +845,11 @@ mod tests {
 
     #[test]
     fn default_spool_configuration_uses_repository_local_path_and_10k_rows() {
-        let config = parse_config(Vec::new(), None, None, None, None).unwrap();
+        let config = parse_config(Vec::new(), None, None, None, None, None).unwrap();
         assert_eq!(config.spool_path, PathBuf::from("nixy-gateway-spool.db"));
         assert_eq!(config.spool_max_rows, 10_000);
+        assert_eq!(config.spool_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(config.spool_max_bytes, DEFAULT_SPOOL_MAX_BYTES);
         assert_eq!(config.field_link, None);
     }
 
@@ -767,6 +858,7 @@ mod tests {
         let from_env = parse_config(
             Vec::new(),
             Some("/tmp/env-spool.db".into()),
+            None,
             None,
             None,
             None,
@@ -785,6 +877,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(from_flag.spool_path, PathBuf::from("/tmp/flag-spool.db"));
@@ -796,18 +889,21 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(inline.spool_path, PathBuf::from("/tmp/inline.db"));
 
-        let empty_env = parse_config(Vec::new(), Some(String::new()), None, None, None).unwrap();
+        let empty_env =
+            parse_config(Vec::new(), Some(String::new()), None, None, None, None).unwrap();
         assert_eq!(empty_env.spool_path, PathBuf::from(DEFAULT_SPOOL_PATH));
 
-        assert!(parse_config(["--spool".to_string()], None, None, None, None).is_err());
-        assert!(parse_config(["--spool=".to_string()], None, None, None, None).is_err());
+        assert!(parse_config(["--spool".to_string()], None, None, None, None, None).is_err());
+        assert!(parse_config(["--spool=".to_string()], None, None, None, None, None).is_err());
         assert!(
             parse_config(
                 ["--spool".to_string(), String::new()],
+                None,
                 None,
                 None,
                 None,
@@ -819,7 +915,7 @@ mod tests {
 
     #[test]
     fn spool_max_rows_comes_from_flag_or_environment_with_flag_precedence() {
-        let from_env = parse_config(Vec::new(), None, Some("42".into()), None, None).unwrap();
+        let from_env = parse_config(Vec::new(), None, Some("42".into()), None, None, None).unwrap();
         assert_eq!(from_env.spool_max_rows, 42);
 
         let from_flag = parse_config(
@@ -828,15 +924,24 @@ mod tests {
             Some("42".into()),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(from_flag.spool_max_rows, 7);
 
-        let inline =
-            parse_config(["--spool-max-rows=9".to_string()], None, None, None, None).unwrap();
+        let inline = parse_config(
+            ["--spool-max-rows=9".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(inline.spool_max_rows, 9);
 
-        let empty_env = parse_config(Vec::new(), None, Some(String::new()), None, None).unwrap();
+        let empty_env =
+            parse_config(Vec::new(), None, Some(String::new()), None, None, None).unwrap();
         assert_eq!(empty_env.spool_max_rows, DEFAULT_SPOOL_MAX_ROWS);
 
         for args in [
@@ -847,23 +952,73 @@ mod tests {
             vec!["--spool-max-rows=".to_string()],
         ] {
             assert!(
-                parse_config(args.clone(), None, None, None, None).is_err(),
+                parse_config(args.clone(), None, None, None, None, None).is_err(),
                 "{args:?}"
             );
         }
-        assert!(parse_config(Vec::new(), None, Some("0".into()), None, None).is_err());
-        assert!(parse_config(Vec::new(), None, Some("abc".into()), None, None).is_err());
+        assert!(parse_config(Vec::new(), None, Some("0".into()), None, None, None).is_err());
+        assert!(parse_config(Vec::new(), None, Some("abc".into()), None, None, None).is_err());
+    }
+
+    #[test]
+    fn spool_max_bytes_comes_from_flag_or_environment_with_flag_precedence() {
+        let from_env =
+            parse_config(Vec::new(), None, None, Some("4096".into()), None, None).unwrap();
+        assert_eq!(from_env.spool_max_bytes, 4096);
+
+        let from_flag = parse_config(
+            ["--spool-max-bytes".to_string(), "2048".to_string()],
+            None,
+            None,
+            Some("4096".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_flag.spool_max_bytes, 2048);
+
+        let inline = parse_config(
+            ["--spool-max-bytes=512".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inline.spool_max_bytes, 512);
+
+        let empty_env =
+            parse_config(Vec::new(), None, None, Some(String::new()), None, None).unwrap();
+        assert_eq!(empty_env.spool_max_bytes, DEFAULT_SPOOL_MAX_BYTES);
+
+        for args in [
+            vec!["--spool-max-bytes".to_string()],
+            vec!["--spool-max-bytes".to_string(), "0".to_string()],
+            vec!["--spool-max-bytes=0".to_string()],
+            vec!["--spool-max-bytes".to_string(), "abc".to_string()],
+            vec!["--spool-max-bytes=".to_string()],
+        ] {
+            assert!(
+                parse_config(args.clone(), None, None, None, None, None).is_err(),
+                "{args:?}"
+            );
+        }
+        assert!(parse_config(Vec::new(), None, None, Some("0".into()), None, None).is_err());
+        assert!(parse_config(Vec::new(), None, None, Some("abc".into()), None, None).is_err());
     }
 
     #[test]
     fn unknown_flags_and_positional_arguments_are_rejected() {
-        let error = parse_config(["--bogus".to_string()], None, None, None, None).unwrap_err();
+        let error =
+            parse_config(["--bogus".to_string()], None, None, None, None, None).unwrap_err();
         assert!(
             error.contains("unknown edge-gateway option: --bogus"),
             "error was: {error}"
         );
 
-        let error = parse_config(["positional".to_string()], None, None, None, None).unwrap_err();
+        let error =
+            parse_config(["positional".to_string()], None, None, None, None, None).unwrap_err();
         assert!(
             error.contains("unexpected edge-gateway argument: positional"),
             "error was: {error}"
@@ -872,8 +1027,15 @@ mod tests {
 
     #[test]
     fn field_link_paths_come_from_flags_or_environment_with_flag_precedence() {
-        let from_env =
-            parse_config(Vec::new(), None, None, Some("/tmp/env-in".into()), None).unwrap();
+        let from_env = parse_config(
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some("/tmp/env-in".into()),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             from_env.field_link,
             Some(FieldLinkPaths {
@@ -884,6 +1046,7 @@ mod tests {
 
         let both_env = parse_config(
             Vec::new(),
+            None,
             None,
             None,
             Some("/tmp/env-in".into()),
@@ -907,6 +1070,7 @@ mod tests {
             ],
             None,
             None,
+            None,
             Some("/tmp/env-in".into()),
             Some("/tmp/env-out".into()),
         )
@@ -928,6 +1092,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -941,6 +1106,7 @@ mod tests {
         // Each setting takes the flag over the environment independently.
         let mixed = parse_config(
             ["--field-link".to_string(), "/tmp/flag-in".to_string()],
+            None,
             None,
             None,
             Some("/tmp/env-in".into()),
@@ -957,6 +1123,7 @@ mod tests {
 
         let empty_env = parse_config(
             Vec::new(),
+            None,
             None,
             None,
             Some(String::new()),
@@ -977,13 +1144,14 @@ mod tests {
             vec!["--field-link-out".to_string(), String::new()],
         ] {
             assert!(
-                parse_config(args.clone(), None, None, None, None).is_err(),
+                parse_config(args.clone(), None, None, None, None, None).is_err(),
                 "{args:?}"
             );
         }
 
         let error = parse_config(
             ["--field-link-out".to_string(), "/tmp/out".to_string()],
+            None,
             None,
             None,
             None,
@@ -996,7 +1164,7 @@ mod tests {
         );
 
         let error =
-            parse_config(Vec::new(), None, None, None, Some("/tmp/out".into())).unwrap_err();
+            parse_config(Vec::new(), None, None, None, None, Some("/tmp/out".into())).unwrap_err();
         assert!(
             error.contains("--field-link-out requires --field-link"),
             "error was: {error}"
@@ -1007,8 +1175,9 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                None,
                 Some(String::new()),
-                Some("/tmp/out".into()),
+                Some("/tmp/out".into())
             )
             .is_err()
         );
@@ -1543,5 +1712,148 @@ mod tests {
         assert_eq!(gateway.deliver_next(&uplink).await.unwrap(), Delivery::Idle);
         assert!(uplink.queries().is_empty());
         assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spool_frame_logs_byte_cap_eviction_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame_bytes = telemetry_frame(sample(1, 2000)).len();
+        let max_bytes = frame_bytes * 2;
+        let (mut gateway, lines) = gateway_with_caps(&dir, 10, max_bytes).await;
+
+        for byte in 1..=3u8 {
+            gateway
+                .spool_frame(&telemetry_frame(sample(byte, 2000)))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(gateway.spool.len().await.unwrap(), 2);
+        assert_eq!(gateway.spool.payload_bytes().await.unwrap(), max_bytes);
+        assert_eq!(
+            gateway
+                .spool
+                .next_pending()
+                .await
+                .unwrap()
+                .unwrap()
+                .record_id,
+            sample(2, 2000).record.0
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                format!("Spooled node={} record={}", hex(1), hex(1)),
+                format!("Spooled node={} record={}", hex(1), hex(2)),
+                format!("Spooled node={} record={}", hex(1), hex(3)),
+                format!(
+                    "Evicted oldest node={} record={} (spool max_bytes={max_bytes})",
+                    hex(1),
+                    hex(1)
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_frame_logs_rejected_oversized_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let reading = sample(2, 2001);
+        let frame = telemetry_frame(reading);
+        let max_bytes = frame.len() - 1;
+        let (mut gateway, lines) = gateway_with_caps(&dir, 10, max_bytes).await;
+
+        gateway.spool_frame(&frame).await.unwrap();
+
+        assert_eq!(gateway.spool.len().await.unwrap(), 0);
+        assert_eq!(gateway.spool.next_pending().await.unwrap(), None);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!(
+                "Spool rejected node={} record={}: payload {} bytes exceeds max_bytes={max_bytes}",
+                hex(1),
+                hex(2),
+                frame.len()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_compaction_shrinks_wasteful_spool_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.db");
+        let payload = vec![0xab; 200];
+        let record_id = |index: u32| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            RecordId(bytes)
+        };
+        {
+            let mut spool = Spool::open(&path, 1_000, DEFAULT_SPOOL_MAX_BYTES)
+                .await
+                .unwrap();
+            for index in 0..500u32 {
+                spool
+                    .commit(&NODE.0, &record_id(index).0, &payload, 1, 1)
+                    .await
+                    .unwrap();
+            }
+            for index in 0..495u32 {
+                assert!(spool.delete(&NODE.0, &record_id(index).0).await.unwrap());
+            }
+            assert_eq!(spool.len().await.unwrap(), 5);
+        }
+
+        let mut spool = Spool::open(&path, 1_000, DEFAULT_SPOOL_MAX_BYTES)
+            .await
+            .unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            before > 4 * 1_000 + COMPACT_SLACK_BYTES,
+            "probe spool should be wasteful: {before} bytes"
+        );
+        let (log, lines) = recording_logger();
+        compact_spool_if_wasteful(&mut spool, &log).await.unwrap();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < before, "before={before} after={after}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!(
+                "Compacted spool {} from {before} to {after} bytes",
+                path.display()
+            )]
+        );
+
+        assert_eq!(spool.schema_version().await.unwrap(), spool::SCHEMA_VERSION);
+        assert_eq!(spool.len().await.unwrap(), 5);
+        assert_eq!(spool.payload_bytes().await.unwrap(), 1_000);
+        for index in 495..500u32 {
+            let row = spool.next_pending().await.unwrap().expect("kept row");
+            assert_eq!(row.record_id, record_id(index).0);
+            assert_eq!(row.payload, payload);
+            assert!(spool.delete(&NODE.0, &record_id(index).0).await.unwrap());
+        }
+        assert_eq!(spool.next_pending().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn startup_compaction_skips_a_compact_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.db");
+        let mut spool = Spool::open(&path, 10, DEFAULT_SPOOL_MAX_BYTES)
+            .await
+            .unwrap();
+        spool
+            .commit(&NODE.0, &[7; 16], &[0xab; 200], 1, 1)
+            .await
+            .unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        let (log, lines) = recording_logger();
+
+        compact_spool_if_wasteful(&mut spool, &log).await.unwrap();
+
+        assert!(lines.lock().unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+        assert_eq!(spool.len().await.unwrap(), 1);
     }
 }
