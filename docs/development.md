@@ -24,6 +24,7 @@ bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
+bash bench/check-capacity.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -149,6 +150,20 @@ during uplink outage, 0 duplicates`. The FIFO bench covers framing, spooling,
 config bridging, and reconnects; it does not exercise tty termios settings or
 UART hardware.
 
+`bash bench/check-capacity.sh` exercises the spool capacity caps under an
+uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte
+telemetry frames) the fleet server is stopped before `node-sim` publishes
+twelve records, so the gateway logs `Evicted oldest` lines for the four oldest
+records with `(spool max_bytes=288)`; the gateway is then restarted with the
+same spool and its startup line must report `pending=8`, and after the fleet
+server returns `/readings` must hold exactly the newest eight records once with
+no duplicates and no evicted record. The row-cap variant repeats this with
+`--spool-max-rows 4` and eight published records (`pending=4`, four evictions
+with `(spool max_rows=4)`). Both variants check that the spool database and its
+SQLite sidecars stay under a fixed-run 512 KiB bound (`wc -c`). It prints
+`Capacity bench passed: byte cap kept 8 of 12 records (4 evicted, spool N
+bytes), row cap kept 4 of 8 records (4 evicted, spool M bytes), 0 duplicates`.
+
 The field link uses line-delimited ASCII hex frames, `<KIND> <hex-payload>\r\n`:
 `TELEMETRY` (node to gateway), `CONFIG` (gateway to node), `APPLIED` (node to
 gateway), and the reserved `ACK` (version-2 payload). Lowercase hex is emitted
@@ -183,20 +198,27 @@ first without duplicate rows.
 | --- | --- | --- |
 | `--spool <path>` / `--spool=<path>` (gateway) | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
 | `--spool-max-rows <n>` / `--spool-max-rows=<n>` (gateway) | `NIXY_SPOOL_MAX_ROWS` | `10000` |
+| `--spool-max-bytes <n>` / `--spool-max-bytes=<n>` (gateway) | `NIXY_SPOOL_MAX_BYTES` | `16777216` |
 | `--field-link <path>` / `--field-link=<path>` (gateway) | `NIXY_FIELD_LINK` | unset: no field link |
 | `--field-link-out <path>` / `--field-link-out=<path>` (gateway) | `NIXY_FIELD_LINK_OUT` | the `--field-link` path |
 | `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window |
 | `--drop-first-ack` (fleet server) | — | off |
 
-Flags win over environment variables; empty flag values, zero `max_rows`,
-unknown flags, and `--field-link-out` without `--field-link` are rejected, and
-empty environment values are treated as unset. When the spool reaches
-`--spool-max-rows`, the oldest rows by `seq` are evicted in the same
-transaction as a new insert and logged. `--drop-first-ack` is bench-only fault
-injection: the first telemetry query after startup is committed and then its
-ack reply is dropped, exercising the idempotent retry; leave it off outside the
-bench. The `/tmp` paths above persist between runs; use fresh paths or remove
-the files for a clean bench.
+Flags win over environment variables; empty flag values, zero `max_rows` or
+`max_bytes`, unknown flags, and `--field-link-out` without `--field-link` are
+rejected, and empty environment values are treated as unset. A new insert
+evicts the oldest rows by `seq` in the same transaction until both
+`--spool-max-rows` and `--spool-max-bytes` hold, logging each eviction with the
+cap that caused it (`(spool max_rows=<n>)` or `(spool max_bytes=<m>)`). A
+duplicate insert evicts nothing, and a single payload larger than
+`--spool-max-bytes` is rejected without being stored. At startup the gateway
+compacts a wasteful spool (`VACUUM`) when the file length exceeds
+`4 * live_payload_bytes + 65536`, logging `Compacted spool <path> from <before>
+to <after> bytes`. `--drop-first-ack` is bench-only fault injection: the first
+telemetry query after startup is committed and then its ack reply is dropped,
+exercising the idempotent retry; leave it off outside the bench. The `/tmp`
+paths above persist between runs; use fresh paths or remove the files for a
+clean bench.
 
 To reproduce the outage and replay path by hand with the three terminals
 above:

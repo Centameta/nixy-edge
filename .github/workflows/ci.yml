@@ -35,4 +35,5 @@ jobs:
             bash bench/check-controller.sh
             bash bench/check-replay.sh
             bash bench/check-field-link.sh
+            bash bench/check-capacity.sh
           '
