@@ -186,10 +186,11 @@ promoted `crates/storage` workspace member. Rationale:
   its purpose as cloud database access and versioned SQL migrations.
 - The loopback bench and Ubuntu deployment must run without a database service
   for this slice; bundled SQLite needs no system library.
-- Decision 7 keeps Turso as the gateway spool choice and leaves fleet storage
-  open. Betting the fleet database on the same 0.x engine is not required, and
-  the store sits behind `crates/storage` so a PostgreSQL backend can replace it
-  later if the Ubuntu deployment needs a server database.
+- Decision 7 kept Turso as the gateway spool choice and left fleet storage
+  open; this plan decides it. Betting the fleet database on the same 0.x
+  engine is not required, and the store sits behind `crates/storage` so a
+  PostgreSQL backend can replace it later if the Ubuntu deployment needs a
+  server database.
 
 `crates/storage` API (documented, workspace lints apply):
 

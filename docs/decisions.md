@@ -54,8 +54,9 @@ simulator currently reuses its record sequence after restart. Neither is
 proof that replay works.
 
 The next bench slice is durable gateway buffering and idempotent server
-ingestion. Use embedded Turso for the gateway spool; fleet storage is
-still open (see decision 7). Preserve source record identity, make the
+ingestion. Use embedded Turso for the gateway spool; the fleet store is
+decided in decision 7 and section 11 (SQLite via `rusqlite` behind
+`crates/storage`). Preserve source record identity, make the
 server acknowledge only after a committed write, and remove buffered records
 only after that acknowledgment. Verify an outage by cutting the upstream
 path while collection continues, restarting the gateway, then checking that
