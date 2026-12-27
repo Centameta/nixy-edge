@@ -23,6 +23,7 @@ cargo xtask circuit-web
 bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 bash bench/check-replay.sh
+bash bench/check-field-link.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -132,6 +133,31 @@ prints `Replay bench passed: N records committed, M during outage, 0 duplicates,
 1 lost-ack retry`. All bench checks use a fresh `mktemp -d` directory for
 `--spool` and `--db` and remove it on exit.
 
+`bash bench/check-field-link.sh` exercises the optional UART field-link
+adapter over two FIFOs. It starts the gateway with `--field-link` and
+`--field-link-out` and drives the input FIFO as a fixture node: three
+`TELEMETRY` lines must reach `/readings` live; `POST /config` must produce the
+exact `CONFIG <hex>\r\n` line on the output FIFO and the fixture's `APPLIED`
+reply must appear in `GET /config`; closing the writer must make `/readings`
+stale after five seconds while the gateway stays up and the spool is
+unchanged; reopening the writer resumes live readings; and stopping the fleet
+server while the fixture keeps writing must spool records that replay once
+with zero duplicates after the server restarts with the same `--db`. It prints
+`Field-link bench passed: N records committed, config revision 1
+round-tripped, stale window observed with spool unchanged, M records spooled
+during uplink outage, 0 duplicates`. The FIFO bench covers framing, spooling,
+config bridging, and reconnects; it does not exercise tty termios settings or
+UART hardware.
+
+The field link uses line-delimited ASCII hex frames, `<KIND> <hex-payload>\r\n`:
+`TELEMETRY` (node to gateway), `CONFIG` (gateway to node), `APPLIED` (node to
+gateway), and the reserved `ACK` (version-2 payload). Lowercase hex is emitted
+and either case is accepted; kinds are exact uppercase. The payload is the
+Postcard frame from `crates/wire-protocol`, so the field link does not change
+the message wire versions. On a character device, set the line outside the
+gateway with `stty -F <port> 115200 cs8 -cstopb -parenb raw -echo`; the gateway
+opens the path as a raw byte stream.
+
 Build from the repository root:
 
 ```sh
@@ -157,16 +183,20 @@ first without duplicate rows.
 | --- | --- | --- |
 | `--spool <path>` / `--spool=<path>` (gateway) | `NIXY_SPOOL_PATH` | `nixy-gateway-spool.db` |
 | `--spool-max-rows <n>` / `--spool-max-rows=<n>` (gateway) | `NIXY_SPOOL_MAX_ROWS` | `10000` |
+| `--field-link <path>` / `--field-link=<path>` (gateway) | `NIXY_FIELD_LINK` | unset: no field link |
+| `--field-link-out <path>` / `--field-link-out=<path>` (gateway) | `NIXY_FIELD_LINK_OUT` | the `--field-link` path |
 | `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window |
 | `--drop-first-ack` (fleet server) | — | off |
 
-Flags win over environment variables; empty flag values, zero `max_rows`, and
-unknown flags are rejected. When the spool reaches `--spool-max-rows`, the
-oldest rows by `seq` are evicted in the same transaction as a new insert and
-logged. `--drop-first-ack` is bench-only fault injection: the first telemetry
-query after startup is committed and then its ack reply is dropped, exercising
-the idempotent retry; leave it off outside the bench. The `/tmp` paths above
-persist between runs; use fresh paths or remove the files for a clean bench.
+Flags win over environment variables; empty flag values, zero `max_rows`,
+unknown flags, and `--field-link-out` without `--field-link` are rejected, and
+empty environment values are treated as unset. When the spool reaches
+`--spool-max-rows`, the oldest rows by `seq` are evicted in the same
+transaction as a new insert and logged. `--drop-first-ack` is bench-only fault
+injection: the first telemetry query after startup is committed and then its
+ack reply is dropped, exercising the idempotent retry; leave it off outside the
+bench. The `/tmp` paths above persist between runs; use fresh paths or remove
+the files for a clean bench.
 
 To reproduce the outage and replay path by hand with the three terminals
 above:

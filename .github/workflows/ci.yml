@@ -34,4 +34,5 @@ jobs:
             bash bench/check.sh --dashboard
             bash bench/check-controller.sh
             bash bench/check-replay.sh
+            bash bench/check-field-link.sh
           '
