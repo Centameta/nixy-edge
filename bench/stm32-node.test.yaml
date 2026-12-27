@@ -3,12 +3,31 @@ inputs:
   firmware: ../target/thumbv7m-none-eabi/release/stm32-node
   system: stm32-node.system.yaml
 limits:
-  max_steps: 1000000
+  max_steps: 2000000
 stimuli:
   - target: { channel: temperature }
     trigger: at_start
     value: 31.5
+  # Step the temperature between record 1 and record 2 so ordered frames 2-4
+  # carry the changed value while record 1 stays byte-identical to the golden
+  # packet (node [2; 16], record 1, 3150 centi-C).
+  - target: { channel: temperature }
+    trigger: !after_cycles { cycles: 600000 }
+    value: 25.0
+uart_injections:
+  # DesiredConfig at start: node [2; 16], revision 1, interval 10 ms.
+  - uart: "uart2"
+    bytes: "CONFIG 010102020202020202020202020202020202010a\r\n"
+    trigger: at_start
 assertions:
-  # Wire v1: telemetry, node [2; 16], record 1, and 3150 centi-degrees.
+  # First frame: byte-identical to today's golden telemetry packet.
   - uart_contains: "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000019c31"
+  # The applied config echoes back as APPLIED.
+  - uart_contains: "APPLIED 010202020202020202020202020202020202010a"
+  # At least three ordered TELEMETRY frames with the changed temperature
+  # (2500 centi-C -> varint 8827), records 2-4.
+  - uart_ordered:
+      - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000028827"
+      - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000038827"
+      - "TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000048827"
   - expected_stop_reason: max_steps

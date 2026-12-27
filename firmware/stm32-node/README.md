@@ -21,9 +21,15 @@ The test sets the modeled BME280 to 31.5 °C before boot and checks the
 exact version-one telemetry bytes on USART2, printed as hex for the test
 console. This uses the full STM32F103RB model because the narrower chip-ID
 fixture lacks the debug control registers Embassy touches on startup.
-The firmware uses the Embassy blocking HAL and reads once per boot. The
-test does not establish periodic reporting, physical sensor accuracy,
-stable record identity across restarts, or a gateway UART protocol.
+The firmware uses the Embassy blocking HAL and reads once per boot.
+Periodic reporting runs every interval (default 10 ms): each frame is
+`TELEMETRY <hex>\r\n` with an incrementing record id, and the boot frame is
+byte-identical to the golden packet in `docs/m2-hardware-recovery.md`.
+A field-link UART protocol runs on the same USART2: `CONFIG <hex>\r\n`
+installs a higher-revision `DesiredConfig` for node `[2; 16]`, which the node
+acknowledges with `APPLIED <hex>` and applies (new reporting interval takes
+effect immediately). There is no executor dependency and no debug text on
+USART2.
 
 Then run the same firmware on the physical board and verify telemetry reaches
 the gateway on a Raspberry Pi after adding a field adapter. Signed firmware
