@@ -1,0 +1,67 @@
+name: Quality
+
+# Runs scripts/quality.py: the eight checks and targets in QUALITY.md.
+# Fails on a new serious problem or on a score that is worse than
+# quality/baseline.json. Existing low scores do not fail it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_LLVM_COV_VERSION: "0.9.4"
+  GITLEAKS_VERSION: "v8.21.2"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/ci-changes.sh "$EVENT" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history
+          persist-credentials: false
+      # rust-toolchain.toml pins the toolchain and targets; rustup installs them.
+      - run: rustup show active-toolchain && rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: quality
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install check tools
+        run: |
+          command -v cargo-deny >/dev/null || cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+          command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
+          GOBIN="$HOME/go/bin" go install "github.com/zricethezav/gitleaks/v8@$GITLEAKS_VERSION"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: python3 scripts/quality.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: target/quality/report.json
+          if-no-files-found: ignore

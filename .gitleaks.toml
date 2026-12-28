@@ -1,0 +1,15 @@
+# gitleaks settings for scripts/quality.py. Default rules, plus paths that are
+# never secrets. Add a path here only with a reason, and say so in the PR.
+title = "nixy-edge quality checks"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Build output, and vendored LabWired fixtures flagged as generic-api-key that hold register keys, a firmware hash and Arduino includes (checked Dec 28, 2026). The (^|/) prefix also matches the subtree's own history paths."
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)crates/core/tests/fixtures/peripherals/manifest\.json$''',
+    '''(^|/)examples/luckfox-pico-mini-a-linux/evidence/production-boot-2026-10-12\.json$''',
+    '''(^|/)tests/fixtures/rtf/uno_feeder/uno_feeder\.ino$''',
+]
