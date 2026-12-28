@@ -47,13 +47,13 @@ mod env {
 
 /// Command-line flags accepted by [`parse_config`].
 mod flag {
-    pub const STORE: &str = "--store";
-    pub const STORE_MAX_ROWS: &str = "--store-max-rows";
-    pub const STORE_MAX_BYTES: &str = "--store-max-bytes";
-    pub const HISTORY_MAX_ROWS: &str = "--history-max-rows";
-    pub const HISTORY_MAX_BYTES: &str = "--history-max-bytes";
-    pub const BATCH_MAX: &str = "--batch-max";
-    pub const UI_DIR: &str = "--ui-dir";
+    pub const STORE: &str = "store";
+    pub const STORE_MAX_ROWS: &str = "store-max-rows";
+    pub const STORE_MAX_BYTES: &str = "store-max-bytes";
+    pub const HISTORY_MAX_ROWS: &str = "history-max-rows";
+    pub const HISTORY_MAX_BYTES: &str = "history-max-bytes";
+    pub const BATCH_MAX: &str = "batch-max";
+    pub const UI_DIR: &str = "ui-dir";
 }
 
 /// Configuration resolved from flags, environment, and built-in defaults.
@@ -109,101 +109,112 @@ impl Env {
     }
 }
 
+/// Parses CLI flags plus environment overrides: flags win over env,
+/// empty values are rejected for flags and treated as unset for env,
+/// unknown flags and unexpected positionals are rejected, every cap is
+/// positive, `--batch-max` is `1..=16`, and the listen address must be
+/// loopback.
 fn parse_config(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Config, String> {
-    let mut store_path: Option<String> = None;
-    let mut store_max_rows: Option<usize> = None;
-    let mut store_max_bytes: Option<usize> = None;
-    let mut history_max_rows: Option<usize> = None;
-    let mut history_max_bytes: Option<usize> = None;
-    let mut batch_max: Option<usize> = None;
-    let mut ui_dir: Option<String> = None;
-    let mut positional: Option<String> = None;
-
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    let mut pending = PendingConfig::default();
+    let args: Vec<String> = args.into_iter().collect();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
         if let Some((flag, value)) = arg.split_once('=') {
-            match flag {
-                flag::STORE => store_path = Some(require_non_empty(flag, value)?),
-                flag::STORE_MAX_ROWS => store_max_rows = Some(parse_positive(flag, value)?),
-                flag::STORE_MAX_BYTES => store_max_bytes = Some(parse_positive(flag, value)?),
-                flag::HISTORY_MAX_ROWS => history_max_rows = Some(parse_positive(flag, value)?),
-                flag::HISTORY_MAX_BYTES => history_max_bytes = Some(parse_positive(flag, value)?),
-                flag::BATCH_MAX => batch_max = Some(parse_batch_max(flag, value)?),
-                flag::UI_DIR => ui_dir = Some(require_non_empty(flag, value)?),
-                _ => return Err(format!("unknown mobile-gateway option: {arg}")),
-            }
-            continue;
-        }
-        match arg.as_str() {
-            flag::STORE => {
-                store_path = Some(require_next_non_empty(&mut args, flag::STORE)?);
-            }
-            flag::STORE_MAX_ROWS => {
-                store_max_rows = Some(require_next_positive(&mut args, flag::STORE_MAX_ROWS)?);
-            }
-            flag::STORE_MAX_BYTES => {
-                store_max_bytes = Some(require_next_positive(&mut args, flag::STORE_MAX_BYTES)?);
-            }
-            flag::HISTORY_MAX_ROWS => {
-                history_max_rows = Some(require_next_positive(&mut args, flag::HISTORY_MAX_ROWS)?);
-            }
-            flag::HISTORY_MAX_BYTES => {
-                history_max_bytes =
-                    Some(require_next_positive(&mut args, flag::HISTORY_MAX_BYTES)?);
-            }
-            flag::BATCH_MAX => {
-                batch_max = Some(require_next_batch_max(&mut args, flag::BATCH_MAX)?);
-            }
-            flag::UI_DIR => {
-                ui_dir = Some(require_next_non_empty(&mut args, flag::UI_DIR)?);
-            }
-            arg => {
-                if positional.is_some() {
-                    return Err(format!("unexpected mobile-gateway argument: {arg}"));
-                }
-                if arg.starts_with('-') {
-                    return Err(format!("unknown mobile-gateway option: {arg}"));
-                }
-                positional = Some(arg.to_string());
-            }
+            apply_flag(&mut pending, flag.trim_start_matches('-'), value)?;
+        } else if let Some(flag) = arg.strip_prefix("--") {
+            let value = args
+                .get(index)
+                .cloned()
+                .ok_or_else(|| format!("--{flag} expects a value"))?;
+            index += 1;
+            apply_flag(&mut pending, flag, &value)?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown mobile-gateway option: {arg}"));
+        } else {
+            apply_positional(&mut pending, arg)?;
         }
     }
+    finish_config(pending, env)
+}
 
-    let store_path: &str = store_path
-        .as_deref()
-        .or(env.store_path.as_deref().filter(|value| !value.is_empty()))
-        .unwrap_or(DEFAULT_STORE_PATH);
-    let store_path = PathBuf::from(store_path);
+/// Parsed but not yet resolved against environment defaults.
+#[derive(Debug, Default)]
+struct PendingConfig {
+    store_path: Option<String>,
+    store_max_rows: Option<usize>,
+    store_max_bytes: Option<usize>,
+    history_max_rows: Option<usize>,
+    history_max_bytes: Option<usize>,
+    batch_max: Option<usize>,
+    ui_dir: Option<String>,
+    addr: Option<String>,
+}
+
+fn apply_flag(pending: &mut PendingConfig, flag: &str, value: &str) -> Result<(), String> {
+    match flag {
+        flag::STORE => pending.store_path = Some(require_non_empty(flag, value)?),
+        flag::STORE_MAX_ROWS => pending.store_max_rows = Some(parse_positive(flag, value)?),
+        flag::STORE_MAX_BYTES => pending.store_max_bytes = Some(parse_positive(flag, value)?),
+        flag::HISTORY_MAX_ROWS => pending.history_max_rows = Some(parse_positive(flag, value)?),
+        flag::HISTORY_MAX_BYTES => pending.history_max_bytes = Some(parse_positive(flag, value)?),
+        flag::BATCH_MAX => pending.batch_max = Some(parse_batch_max(flag, value)?),
+        flag::UI_DIR => pending.ui_dir = Some(require_non_empty(flag, value)?),
+        _ => return Err(format!("unknown mobile-gateway option: --{flag}")),
+    }
+    Ok(())
+}
+
+fn apply_positional(pending: &mut PendingConfig, arg: &str) -> Result<(), String> {
+    if pending.addr.is_some() {
+        return Err(format!("unexpected mobile-gateway argument: {arg}"));
+    }
+    pending.addr = Some(arg.to_string());
+    Ok(())
+}
+
+fn finish_config(pending: PendingConfig, env: &Env) -> Result<Config, String> {
+    let store_path = PathBuf::from(
+        pending
+            .store_path
+            .as_deref()
+            .or(env.store_path.as_deref().filter(|value| !value.is_empty()))
+            .unwrap_or(DEFAULT_STORE_PATH),
+    );
     let store_max_rows = resolve_cap(
-        store_max_rows,
+        pending.store_max_rows,
         env.store_max_rows.as_deref(),
         store::DEFAULT_STORE_MAX_ROWS,
         env::STORE_MAX_ROWS,
     )?;
     let store_max_bytes = resolve_cap(
-        store_max_bytes,
+        pending.store_max_bytes,
         env.store_max_bytes.as_deref(),
         store::DEFAULT_STORE_MAX_BYTES,
         env::STORE_MAX_BYTES,
     )?;
     let history_max_rows = resolve_cap(
-        history_max_rows,
+        pending.history_max_rows,
         env.history_max_rows.as_deref(),
         store::DEFAULT_HISTORY_MAX_ROWS,
         env::HISTORY_MAX_ROWS,
     )?;
     let history_max_bytes = resolve_cap(
-        history_max_bytes,
+        pending.history_max_bytes,
         env.history_max_bytes.as_deref(),
         store::DEFAULT_HISTORY_MAX_BYTES,
         env::HISTORY_MAX_BYTES,
     )?;
-    let batch_max = resolve_batch_max(batch_max, env.batch_max.as_deref(), env::BATCH_MAX)?;
-    let ui_dir: &str = ui_dir
-        .as_deref()
-        .or(env.ui_dir.as_deref().filter(|value| !value.is_empty()))
-        .unwrap_or(DEFAULT_UI_DIR);
-    let addr_string = positional.unwrap_or_else(|| DEFAULT_ADDR.to_string());
+    let batch_max = resolve_batch_max(pending.batch_max, env.batch_max.as_deref(), env::BATCH_MAX)?;
+    let ui_dir = PathBuf::from(
+        pending
+            .ui_dir
+            .as_deref()
+            .or(env.ui_dir.as_deref().filter(|value| !value.is_empty()))
+            .unwrap_or(DEFAULT_UI_DIR),
+    );
+    let addr_string = pending.addr.as_deref().unwrap_or(DEFAULT_ADDR).to_string();
     let addr = addr_string
         .parse::<std::net::SocketAddr>()
         .map_err(|_| format!("invalid mobile-gateway listen address: {addr_string}"))?;
@@ -220,7 +231,7 @@ fn parse_config(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Con
         history_max_rows,
         history_max_bytes,
         batch_max,
-        ui_dir: PathBuf::from(ui_dir),
+        ui_dir,
         addr,
     })
 }
@@ -231,16 +242,6 @@ fn require_non_empty(flag: &str, value: &str) -> Result<String, String> {
     } else {
         Ok(value.to_string())
     }
-}
-
-fn require_next_non_empty<I>(args: &mut I, flag: &str) -> Result<String, String>
-where
-    I: Iterator<Item = String>,
-{
-    let value = args
-        .next()
-        .ok_or_else(|| format!("{flag} expects a value"))?;
-    require_non_empty(flag, &value)
 }
 
 fn parse_positive(source: &str, value: &str) -> Result<usize, String> {
@@ -263,26 +264,6 @@ fn parse_batch_max(source: &str, value: &str) -> Result<usize, String> {
     } else {
         Ok(number)
     }
-}
-
-fn require_next_positive<I>(args: &mut I, flag: &str) -> Result<usize, String>
-where
-    I: Iterator<Item = String>,
-{
-    let value = args
-        .next()
-        .ok_or_else(|| format!("{flag} expects a value"))?;
-    parse_positive(flag, &value)
-}
-
-fn require_next_batch_max<I>(args: &mut I, flag: &str) -> Result<usize, String>
-where
-    I: Iterator<Item = String>,
-{
-    let value = args
-        .next()
-        .ok_or_else(|| format!("{flag} expects a value"))?;
-    parse_batch_max(flag, &value)
 }
 
 fn resolve_cap(
