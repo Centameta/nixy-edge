@@ -36,12 +36,12 @@ crates/
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server
 firmware/
-  stm32-node/src/main.rs     Embassy firmware (one-shot LabWired smoke)
+  stm32-node/src/main.rs     Embassy firmware: periodic telemetry, UART field-link protocol, boot-prefix identity (LabWired smoke; physical validation pending)
 hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh)
+bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-capacity.sh, check-batch.sh, check-restart.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```
