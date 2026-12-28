@@ -1,7 +1,8 @@
 name: Workspace
 
-# Pull request commits are covered by `pull_request`; limiting `push` to `main`
-# avoids a second identical matrix that competes for scarce macOS runners.
+# Linux only: the project does not require macOS checks for now, and hosted
+# macOS runners often never start. `docs/development.md` lists the same checks
+# for running by hand.
 on:
   push:
     branches: [main]
@@ -14,35 +15,126 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  check:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # Decides which jobs a pull request needs. Pushes to main run everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      circuit: ${{ steps.filter.outputs.circuit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/ci-changes.sh "$EVENT" >> "$GITHUB_OUTPUT"
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      - name: Validate workspace and cross-target protocol
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop --no-update-lock-file -c {0}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
+      - run: cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
+      - run: cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
+      - run: cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
+
+  simulation:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --no-update-lock-file -c bash -e {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      # The LabWired build depends only on the vendored tree and the toolchain,
+      # so an exact key is enough and there is no fallback key.
+      - id: key
+        shell: bash
+        run: echo "tree=$(git rev-parse HEAD:third_party/labwired)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: target/labwired-build
+          key: labwired-${{ runner.os }}-${{ steps.key.outputs.tree }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml', '.cargo/config.toml', 'xtask/src/main.rs') }}
+      # Cargo compares source times with build times, and a checkout sets every
+      # file to now. The key above already ties the cache to these sources.
+      - shell: bash
+        run: find third_party/labwired -exec touch -h -d 2020-01-01T00:00:00Z {} +
+      - run: cargo xtask circuit-check
+      - run: cargo xtask firmware-check
+
+  circuit-web:
+    needs: changes
+    if: needs.changes.outputs.circuit == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --no-update-lock-file -c bash -e {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop --no-update-lock-file -c {0}
+          cache-directories: ~/.cache/trunk
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask circuit-web
+
+  bench:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --no-update-lock-file -c bash -e {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop --no-update-lock-file -c {0}
+          cache-directories: ~/.cache/trunk
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cd apps/dashboard && trunk build --locked
+      - run: bash bench/check.sh --dashboard
+      - run: bash bench/check-controller.sh
+      - run: bash bench/check-replay.sh
+      - run: bash bench/check-field-link.sh
+      - run: bash bench/check-capacity.sh
+      - run: bash bench/check-batch.sh
+      - run: bash bench/check-restart.sh
+
+  # One result to look at before merging. Skipped jobs are fine; failed or
+  # cancelled ones are not, and `changes` must have succeeded.
+  check:
+    needs: [changes, rust, simulation, circuit-web, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          nix develop --no-update-lock-file -c bash -e -c '
-            cargo fmt --all --check
-            cargo clippy --workspace --locked --all-targets -- -D warnings
-            cargo test --workspace --locked
-            cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
-            cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
-            cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
-            cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
-            cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
-            (cd apps/dashboard && trunk build --locked)
-            cargo xtask circuit-check
-            cargo xtask firmware-check
-            cargo xtask circuit-web
-            bash bench/check.sh --dashboard
-            bash bench/check-controller.sh
-            bash bench/check-replay.sh
-            bash bench/check-field-link.sh
-            bash bench/check-capacity.sh
-            bash bench/check-batch.sh
-            bash bench/check-restart.sh
-          '
+          echo "changes=$CHANGES all=$RESULTS"
+          [[ "$CHANGES" == success ]]
+          [[ "$RESULTS" != *failure* && "$RESULTS" != *cancelled* ]]
