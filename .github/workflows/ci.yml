@@ -68,14 +68,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       # The LabWired build depends only on the vendored tree and the toolchain,
-      # so an exact key is enough and there is no fallback key.
+      # so an exact key is enough and there is no fallback key. If xtask changes
+      # the build flags, Cargo notices and rebuilds.
       - id: key
         shell: bash
         run: echo "tree=$(git rev-parse HEAD:third_party/labwired)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: target/labwired-build
-          key: labwired-${{ runner.os }}-${{ steps.key.outputs.tree }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml', '.cargo/config.toml', 'xtask/src/main.rs') }}
+          key: labwired-${{ runner.os }}-${{ steps.key.outputs.tree }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml') }}
       # Cargo compares source times with build times, and a checkout sets every
       # file to now. The key above already ties the cache to these sources.
       - shell: bash
