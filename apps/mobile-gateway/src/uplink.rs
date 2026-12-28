@@ -13,9 +13,10 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use crate::SharedStore;
 use crate::hex;
 use crate::now_unix_ms;
-use crate::store::{Logger, Store, StoreError};
+use crate::store::{Logger, StoreError};
 use wire_protocol::{AckRecords, Message, NodeId, RecordId, decode_v2};
 
 /// Zenoh key the fleet server serves telemetry queryables on.
@@ -32,7 +33,6 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
 pub const UNAVAILABLE_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A successful server reply keeps the uplink online for this long.
-#[allow(dead_code)] // Read by GET /api/status (M3-6).
 pub const ONLINE_FRESHNESS: Duration = Duration::from_secs(5);
 
 /// Exponential backoff between delivery attempts.
@@ -84,7 +84,6 @@ pub struct UplinkStatus {
     last_reply: StdMutex<Option<Instant>>,
 }
 
-#[allow(dead_code)] // `is_online`/`label` are read by GET /api/status (M3-6).
 impl UplinkStatus {
     /// Creates an offline status with no reply seen yet.
     pub fn new() -> Self {
@@ -218,7 +217,7 @@ pub enum Delivery {
 /// backoff, and the latest server-reply freshness used for `online`/`offline`
 /// status.
 pub struct Gateway {
-    store: Store,
+    store: SharedStore,
     log: Logger,
     batch_max: usize,
     backoff: Backoff,
@@ -227,8 +226,9 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Builds the upload state machine over `store`.
-    pub fn new(store: Store, log: Logger, batch_max: usize) -> Self {
+    /// Builds the upload state machine over a store shared with the HTTP API
+    /// and config subscribers.
+    pub fn with_shared(store: SharedStore, log: Logger, batch_max: usize) -> Self {
         Self {
             store,
             log,
@@ -239,14 +239,9 @@ impl Gateway {
         }
     }
 
-    /// Returns the owned store.
-    pub fn store(&self) -> &Store {
+    /// Returns the shared handle to the durable store.
+    pub fn store(&self) -> &SharedStore {
         &self.store
-    }
-
-    /// Returns the owned store mutably for telemetry ingestion.
-    pub fn store_mut(&mut self) -> &mut Store {
-        &mut self.store
     }
 
     /// Returns the configured maximum batch size.
@@ -258,7 +253,6 @@ impl Gateway {
     ///
     /// The HTTP status endpoint added in M3-6 reads this state; M3-5 records
     /// successful replies into it.
-    #[allow(dead_code)]
     pub fn uplink_status(&self) -> &Arc<UplinkStatus> {
         &self.uplink_status
     }
@@ -276,7 +270,10 @@ impl Gateway {
         uplink: &impl Uplink,
         now: Instant,
     ) -> Result<Delivery, StoreError> {
-        let rows = self.store.next_pending_batch(self.batch_max).await?;
+        let rows = {
+            let store = self.store.lock().await;
+            store.next_pending_batch(self.batch_max).await?
+        };
         let Some(oldest) = rows.first() else {
             return Ok(Delivery::Idle);
         };
@@ -313,24 +310,27 @@ impl Gateway {
             }
         }
 
-        let mut deleted = 0usize;
-        let mut pending = self.store.pending_count().await?;
-        for row in &rows {
-            if acked_records.contains(&RecordId(row.record_id))
-                && self
-                    .store
-                    .ack(&row.node_id, &row.record_id, now_unix_ms())
-                    .await?
-            {
-                deleted += 1;
-                pending = self.store.pending_count().await?;
-                (self.log)(&format!(
-                    "Acked node={} record={} pending={pending}",
-                    hex(&row.node_id),
-                    hex(&row.record_id)
-                ));
+        let (deleted, pending) = {
+            let mut store = self.store.lock().await;
+            let mut deleted = 0usize;
+            let mut pending = store.pending_count().await?;
+            for row in &rows {
+                if acked_records.contains(&RecordId(row.record_id))
+                    && store
+                        .ack(&row.node_id, &row.record_id, now_unix_ms())
+                        .await?
+                {
+                    deleted += 1;
+                    pending = store.pending_count().await?;
+                    (self.log)(&format!(
+                        "Acked node={} record={} pending={pending}",
+                        hex(&row.node_id),
+                        hex(&row.record_id)
+                    ));
+                }
             }
-        }
+            (deleted, pending)
+        };
 
         if deleted > 0 {
             if self.batch_max > 1 {
@@ -343,20 +343,19 @@ impl Gateway {
             self.last_unavailable_log = None;
             Ok(Delivery::Acked)
         } else {
-            self.record_unack(NodeId(node_id), RecordId(oldest_record_id), now)
-                .await
+            Ok(self.record_unack(NodeId(node_id), RecordId(oldest_record_id), now, pending))
         }
     }
 
     /// Records an unacknowledged attempt, logs a throttled `Uplink
     /// unavailable` line, advances the backoff, and returns the retry delay.
-    async fn record_unack(
+    fn record_unack(
         &mut self,
         node_id: NodeId,
         record_id: RecordId,
         now: Instant,
-    ) -> Result<Delivery, StoreError> {
-        let pending = self.store.pending_count().await?;
+        pending: usize,
+    ) -> Delivery {
         let retry_in = self.backoff.current();
         let should_log = self
             .last_unavailable_log
@@ -371,17 +370,22 @@ impl Gateway {
             self.last_unavailable_log = Some(now);
         }
         self.backoff.advance();
-        Ok(Delivery::Unacked { retry_in })
+        Delivery::Unacked { retry_in }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{self, CommitOutcome};
+    use crate::store::{self, CommitOutcome, Store};
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
+    use tokio::sync::Mutex;
     use wire_protocol::{Ack, AckRecords, Message, Reading, encode};
+
+    fn shared(store: Store) -> SharedStore {
+        Arc::new(Mutex::new(store))
+    }
 
     const NODE: NodeId = NodeId([1; 16]);
     const OTHER: NodeId = NodeId([2; 16]);
@@ -497,8 +501,13 @@ mod tests {
         commit_for(store, NODE, record, temperature_centi_c).await;
     }
 
-    async fn pending_count(store: &Store) -> usize {
-        store.pending_count().await.expect("pending count")
+    async fn pending_count(store: &SharedStore) -> usize {
+        store
+            .lock()
+            .await
+            .pending_count()
+            .await
+            .expect("pending count")
     }
 
     #[test]
@@ -543,7 +552,7 @@ mod tests {
         )
         .await
         .expect("store opens");
-        let mut gateway = Gateway::new(store, log, 4);
+        let mut gateway = Gateway::with_shared(shared(store), log, 4);
         let uplink = FakeUplink::new(vec![]);
         assert_eq!(
             gateway
@@ -576,7 +585,7 @@ mod tests {
         commit(&mut store, record(0xa2), 22).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 2);
+        let mut gateway = Gateway::with_shared(shared(store), log, 2);
         let uplink = FakeUplink::new(vec![
             QueryResult::Replies(vec![UplinkReply::Payload(ack_reply(
                 NODE,
@@ -660,7 +669,7 @@ mod tests {
         commit(&mut store, record(0xa3), 23).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 3);
+        let mut gateway = Gateway::with_shared(shared(store), log, 3);
         let uplink = FakeUplink::new(vec![QueryResult::Replies(vec![UplinkReply::Payload(
             ack_reply(NODE, &[record(0xa1), record(0xa3)]),
         )])]);
@@ -706,7 +715,7 @@ mod tests {
         commit(&mut store, record(0xa1), 21).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 4);
+        let mut gateway = Gateway::with_shared(shared(store), log, 4);
         let uplink = FakeUplink::new(vec![QueryResult::Replies(vec![UplinkReply::Payload(
             ack_reply(OTHER, &[record(0xa1)]),
         )])]);
@@ -741,7 +750,7 @@ mod tests {
         commit(&mut store, record(0xa1), 21).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 4);
+        let mut gateway = Gateway::with_shared(shared(store), log, 4);
         let uplink = FakeUplink::new(vec![
             // No reply at all.
             QueryResult::Replies(vec![]),
@@ -789,7 +798,7 @@ mod tests {
         commit(&mut store, record(0xa1), 21).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 4);
+        let mut gateway = Gateway::with_shared(shared(store), log, 4);
         let uplink = FakeUplink::new(vec![QueryResult::Failed; 6]);
         let attempts = [
             (t0, Duration::from_millis(500)),
@@ -833,7 +842,7 @@ mod tests {
         commit(&mut store, record(0xa2), 22).await;
 
         let t0 = Instant::now();
-        let mut gateway = Gateway::new(store, log, 4);
+        let mut gateway = Gateway::with_shared(shared(store), log, 4);
         assert_eq!(gateway.uplink_status().label(t0), "offline");
         // First failure: the oldest row (0xa1) is unacked, backoff starts at 500 ms.
         let uplink = FakeUplink::new(vec![QueryResult::Failed]);

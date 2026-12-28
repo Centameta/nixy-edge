@@ -1,34 +1,45 @@
-//! `mobile-gateway` binary (M3-5).
+//! `mobile-gateway` binary (M3-6).
 //!
-//! Ingests node telemetry from Zenoh into the local durable store and spools
-//! it to the fleet server with ack-after-commit and exponential retry. The
-//! HTTP API itself is served in M3-6; this milestone parses the CLI,
-//! validates the configured loopback address, and prints the bind line.
+//! Ingests node telemetry from Zenoh into the local durable store, spools it to
+//! the fleet server with ack-after-commit and exponential retry, caches desired
+//! and applied node config from Zenoh, and serves the loopback HTTP API plus the
+//! PWA static files.
 
+mod http;
 mod uplink;
 
-#[allow(dead_code)] // M3-5 wires telemetry ingest/upload; the config-request and
-// config-state store API is consumed by the HTTP API (M3-6) and config queue (M3-7).
+#[allow(dead_code)] // M3-7 consumes the remaining config-request queue store API.
 mod store;
 
 use std::error::Error;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use http::{ApiState, LocalStatus};
 use store::{CommitOutcome, Logger, Store, StoreCaps, StoreError};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tokio::time::sleep_until;
 use uplink::{Delivery, Gateway, ZenohUplink};
 use wire_protocol::{MAX_ACK_RECORDS, Message, decode};
 
+/// Store handle shared between the Zenoh tasks and the HTTP API.
+pub(crate) type SharedStore = Arc<Mutex<Store>>;
+
 /// Zenoh key nodes publish v1 `Telemetry` frames on.
 const NODE_TELEMETRY_KEY: &str = "bench/nodes/telemetry";
+/// Zenoh key the fleet server publishes desired `ReportingConfig` messages on.
+const NODE_CONFIG_KEY: &str = "bench/nodes/config";
+/// Zenoh key nodes publish confirmed `AppliedConfig` messages on.
+const NODE_CONFIG_APPLIED_KEY: &str = "bench/nodes/config-applied";
 
 /// Default durable store path.
 const DEFAULT_STORE_PATH: &str = "nixy-mobile.db";
 /// Default HTTP bind address (loopback only).
 const DEFAULT_ADDR: &str = "127.0.0.1:8083";
-/// Default static file directory, consumed by the HTTP server in M3-6.
+/// Default static file directory served for the PWA.
 const DEFAULT_UI_DIR: &str = "apps/mobile-ui/dist";
 /// Default maximum records per telemetry query.
 const DEFAULT_BATCH_MAX: usize = 1;
@@ -76,8 +87,7 @@ pub(crate) struct Config {
     pub history_max_bytes: usize,
     /// Largest telemetry batch sent in one query (`1..=16`).
     pub batch_max: usize,
-    /// Static file directory, read by the HTTP server in M3-6.
-    #[allow(dead_code)] // Consumed by the HTTP static file server in M3-6.
+    /// Static file directory served for the PWA.
     pub ui_dir: PathBuf,
     /// Loopback HTTP bind address.
     pub addr: std::net::SocketAddr,
@@ -218,11 +228,7 @@ fn finish_config(pending: PendingConfig, env: &Env) -> Result<Config, String> {
     let addr = addr_string
         .parse::<std::net::SocketAddr>()
         .map_err(|_| format!("invalid mobile-gateway listen address: {addr_string}"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "the mobile gateway HTTP API must bind to a loopback address, got {addr}"
-        ));
-    }
+    http::ensure_loopback(addr)?;
 
     Ok(Config {
         store_path,
@@ -306,10 +312,11 @@ pub(crate) fn now_unix_ms() -> i64 {
 
 /// Formats the two startup log lines: the relay line and the HTTP bind line.
 pub(crate) async fn startup_lines(
-    store: &Store,
+    store: &SharedStore,
     batch_max: usize,
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
 ) -> Result<Vec<String>, StoreError> {
+    let store = store.lock().await;
     let pending = store.pending_count().await?;
     let history = store.history_count().await?;
     Ok(vec![
@@ -322,7 +329,7 @@ pub(crate) async fn startup_lines(
 }
 
 /// Encodes a 16-byte id as lowercase hex.
-fn hex(id: &[u8; 16]) -> String {
+pub(crate) fn hex(id: &[u8; 16]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(32);
@@ -333,7 +340,11 @@ fn hex(id: &[u8; 16]) -> String {
 }
 
 /// Decodes one Zenoh sample and commits it to the store, logging the outcome.
-async fn commit_frame(store: &mut Store, log: &Logger, frame: &[u8]) -> Result<(), StoreError> {
+///
+/// Returns `true` only when a new record row was stored; duplicates, rejected
+/// oversize payloads, non-telemetry messages, and invalid frames return
+/// `false`.
+async fn commit_frame(store: &mut Store, log: &Logger, frame: &[u8]) -> Result<bool, StoreError> {
     let received_at_ms = now_unix_ms();
     match decode(frame) {
         Ok(Message::Telemetry(reading)) => {
@@ -349,45 +360,151 @@ async fn commit_frame(store: &mut Store, log: &Logger, frame: &[u8]) -> Result<(
                 )
                 .await?
             {
-                CommitOutcome::Stored { .. } => log(&format!(
-                    "Spooled node={} record={}",
-                    hex(&reading.node.0),
-                    hex(&reading.record.0)
-                )),
-                CommitOutcome::Duplicate => log(&format!(
-                    "Duplicate node={} record={} ignored",
-                    hex(&reading.node.0),
-                    hex(&reading.record.0)
-                )),
+                CommitOutcome::Stored { .. } => {
+                    log(&format!(
+                        "Spooled node={} record={}",
+                        hex(&reading.node.0),
+                        hex(&reading.record.0)
+                    ));
+                    Ok(true)
+                }
+                CommitOutcome::Duplicate => {
+                    log(&format!(
+                        "Duplicate node={} record={} ignored",
+                        hex(&reading.node.0),
+                        hex(&reading.record.0)
+                    ));
+                    Ok(false)
+                }
                 // The store logs rejected oversize payloads itself.
-                CommitOutcome::Rejected { .. } => {}
+                CommitOutcome::Rejected { .. } => Ok(false),
             }
         }
-        Ok(_) => log(&format!(
-            "Ignoring non-telemetry message on {NODE_TELEMETRY_KEY}"
-        )),
-        Err(error) => log(&format!(
-            "Ignoring invalid telemetry on {NODE_TELEMETRY_KEY}: {error}"
-        )),
+        Ok(_) => {
+            log(&format!(
+                "Ignoring non-telemetry message on {NODE_TELEMETRY_KEY}"
+            ));
+            Ok(false)
+        }
+        Err(error) => {
+            log(&format!(
+                "Ignoring invalid telemetry on {NODE_TELEMETRY_KEY}: {error}"
+            ));
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
-/// Runs the gateway until the process exits: drains the upload queue,
-/// then alternates between telemetry ingest and scheduled retry attempts.
-async fn run(
-    session: zenoh::Session,
-    mut gateway: Gateway,
-    addr: std::net::SocketAddr,
-    log: Logger,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let nodes = session.declare_subscriber(NODE_TELEMETRY_KEY).await?;
-    let uplink = ZenohUplink::new(&session);
+/// Default subscriber handler used for every Zenoh sample subscription.
+type SampleSubscriber =
+    zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>;
 
-    for line in startup_lines(gateway.store(), gateway.batch_max(), addr).await? {
-        log(&line);
+/// Which config cache a Zenoh subscription feeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigKind {
+    /// `bench/nodes/config` — desired revisions from the fleet server.
+    Desired,
+    /// `bench/nodes/config-applied` — node-confirmed applied revisions.
+    Applied,
+}
+
+impl ConfigKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Desired => NODE_CONFIG_KEY,
+            Self::Applied => NODE_CONFIG_APPLIED_KEY,
+        }
     }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::Desired => "desired",
+            Self::Applied => "applied",
+        }
+    }
+}
+
+/// Applies one decoded config sample to `config_state`, logging whether the
+/// cache changed or the incoming revision was older than the cached one.
+async fn apply_config_sample(
+    store: &SharedStore,
+    kind: ConfigKind,
+    message: Message,
+    log: &Logger,
+) -> Result<bool, StoreError> {
+    let config = match (kind, message) {
+        (ConfigKind::Desired, Message::DesiredConfig(config))
+        | (ConfigKind::Applied, Message::AppliedConfig(config)) => config,
+        _ => {
+            log(&format!("Ignoring non-config message on {}", kind.key()));
+            return Ok(false);
+        }
+    };
+    let node_hex = hex(&config.node.0);
+    let revision = i64::from(config.revision.get());
+    let interval_ms = i64::from(config.interval_ms.get());
+    let updated = {
+        let mut guard = store.lock().await;
+        if kind == ConfigKind::Desired {
+            guard
+                .record_desired_config(&config.node.0, revision, interval_ms, now_unix_ms())
+                .await?
+        } else {
+            guard
+                .record_applied_config(&config.node.0, revision, interval_ms, now_unix_ms())
+                .await?
+        }
+    };
+    if updated {
+        log(&format!(
+            "Cached {} config node={node_hex} revision={} interval_ms={}",
+            kind.label(),
+            config.revision.get(),
+            config.interval_ms.get()
+        ));
+    } else {
+        log(&format!(
+            "Ignoring stale {} config node={node_hex} revision={}",
+            kind.label(),
+            config.revision.get()
+        ));
+    }
+    Ok(updated)
+}
+
+/// Consumes one config subscription until the process exits.
+async fn ingest_config_samples(
+    subscriber: SampleSubscriber,
+    store: SharedStore,
+    kind: ConfigKind,
+    log: Logger,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    loop {
+        let sample = subscriber.recv_async().await?;
+        let payload = sample.payload().to_bytes();
+        match decode(&payload) {
+            Ok(message) => {
+                if let Err(error) = apply_config_sample(&store, kind, message, &log).await {
+                    log(&format!("Storing {} config failed: {error}", kind.label()));
+                }
+            }
+            Err(error) => log(&format!(
+                "Ignoring invalid {} config on {}: {error}",
+                kind.label(),
+                kind.key()
+            )),
+        }
+    }
+}
+
+/// Runs telemetry ingest and oldest-first upload until the process exits.
+async fn telemetry_and_upload(
+    nodes: SampleSubscriber,
+    uplink: ZenohUplink<'_>,
+    mut gateway: Gateway,
+    log: Logger,
+    local_status: Arc<LocalStatus>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut retry_at: Option<Instant> = None;
     loop {
         while retry_at.is_none_or(|at| Instant::now() >= at) {
@@ -406,10 +523,60 @@ async fn run(
         tokio::select! {
             sample = nodes.recv_async() => {
                 let sample = sample?;
-                commit_frame(gateway.store_mut(), &log, &sample.payload().to_bytes()).await?;
+                let payload = sample.payload().to_bytes();
+                let stored = {
+                    let mut store = gateway.store().lock().await;
+                    commit_frame(&mut store, &log, &payload).await?
+                };
+                if stored {
+                    local_status.note_commit(Instant::now());
+                }
             }
             () = wait_until(retry_at) => {}
         }
+    }
+}
+
+/// Runs the gateway until the process exits: serves the HTTP API and PWA,
+/// drains the upload queue, ingests telemetry, and caches config updates.
+async fn run(
+    session: zenoh::Session,
+    store: SharedStore,
+    batch_max: usize,
+    addr: SocketAddr,
+    ui_dir: PathBuf,
+    log: Logger,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    http::ensure_loopback(addr)?;
+    let telemetry = session.declare_subscriber(NODE_TELEMETRY_KEY).await?;
+    let desired = session.declare_subscriber(NODE_CONFIG_KEY).await?;
+    let applied = session.declare_subscriber(NODE_CONFIG_APPLIED_KEY).await?;
+    let uplink = ZenohUplink::new(&session);
+    let listener = TcpListener::bind(addr).await?;
+    let listen_addr = listener.local_addr()?;
+    let local_status = Arc::new(LocalStatus::new());
+    let gateway = Gateway::with_shared(Arc::clone(&store), log.clone(), batch_max);
+    let caps = store.lock().await.caps();
+    let state = ApiState::new(
+        Arc::clone(&store),
+        Arc::clone(gateway.uplink_status()),
+        Arc::clone(&local_status),
+        caps,
+    );
+
+    for line in startup_lines(&store, gateway.batch_max(), listen_addr).await? {
+        log(&line);
+    }
+
+    let app = http::router(state, &ui_dir);
+    tokio::select! {
+        result = axum::serve(listener, app) => {
+            result?;
+            Ok(())
+        }
+        result = telemetry_and_upload(telemetry, uplink, gateway, log.clone(), local_status) => result,
+        result = ingest_config_samples(desired, Arc::clone(&store), ConfigKind::Desired, log.clone()) => result,
+        result = ingest_config_samples(applied, store, ConfigKind::Applied, log) => result,
     }
 }
 
@@ -425,6 +592,9 @@ async fn wait_until(deadline: Option<Instant>) {
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let config = parse_config(std::env::args().skip(1), &Env::from_process())?;
+    // Resolve the PWA directory before touching the store or Zenoh so a
+    // missing index.html fails startup immediately with the resolved path.
+    let ui_dir = http::resolve_ui_dir(&config.ui_dir)?;
     let log: Logger = Arc::new(|line| eprintln!("{line}"));
     let store = Store::open(
         &config.store_path,
@@ -437,14 +607,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         log.clone(),
     )
     .await?;
+    let store: SharedStore = Arc::new(Mutex::new(store));
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
-    run(
-        session,
-        Gateway::new(store, log.clone(), config.batch_max),
-        config.addr,
-        log,
-    )
-    .await
+    run(session, store, config.batch_max, config.addr, ui_dir, log).await
 }
 
 #[cfg(test)]
@@ -730,6 +895,8 @@ mod tests {
             .ack(&NODE.0, &record(0xa1).0, now_unix_ms())
             .await
             .expect("ack");
+        let path = store.path().to_path_buf();
+        let store: SharedStore = Arc::new(Mutex::new(store));
 
         let lines = startup_lines(&store, 4, "127.0.0.1:8083".parse().unwrap())
             .await
@@ -738,7 +905,7 @@ mod tests {
             lines[0],
             format!(
                 "Mobile gateway relaying node telemetry through store {} (pending=1, history=1, batch_max=4)",
-                store.path().display()
+                path.display()
             )
         );
         assert_eq!(
@@ -751,6 +918,8 @@ mod tests {
     async fn startup_log_line_format_on_empty_store() {
         let dir = temp_store();
         let store = open_store(&dir).await;
+        let path = store.path().to_path_buf();
+        let store: SharedStore = Arc::new(Mutex::new(store));
         let lines = startup_lines(&store, 1, "[::1]:9000".parse().unwrap())
             .await
             .expect("lines");
@@ -758,7 +927,7 @@ mod tests {
             lines[0],
             format!(
                 "Mobile gateway relaying node telemetry through store {} (pending=0, history=0, batch_max=1)",
-                store.path().display()
+                path.display()
             )
         );
         assert_eq!(lines[1], "Mobile gateway HTTP API listening on [::1]:9000");
@@ -777,14 +946,18 @@ mod tests {
         .expect("store opens");
         let frame = telemetry_frame(record(0xa1), 21);
 
-        commit_frame(&mut store, &log, &frame)
-            .await
-            .expect("first commit");
+        assert!(
+            commit_frame(&mut store, &log, &frame)
+                .await
+                .expect("first commit")
+        );
         assert_eq!(store.pending_count().await.expect("pending"), 1);
 
-        commit_frame(&mut store, &log, &frame)
-            .await
-            .expect("duplicate commit");
+        assert!(
+            !commit_frame(&mut store, &log, &frame)
+                .await
+                .expect("duplicate commit")
+        );
         assert_eq!(store.pending_count().await.expect("pending"), 1);
 
         let lines = lines.lock().unwrap().clone();
@@ -835,6 +1008,105 @@ mod tests {
                 .any(|line| { line == "Ignoring non-telemetry message on bench/nodes/telemetry" })
         );
         assert_eq!(store.pending_count().await.expect("pending count"), 0);
+    }
+
+    fn reporting_config(revision: u32, interval_ms: u32) -> wire_protocol::ReportingConfig {
+        wire_protocol::ReportingConfig {
+            node: NODE,
+            revision: std::num::NonZeroU32::new(revision).unwrap(),
+            interval_ms: std::num::NonZeroU32::new(interval_ms).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn config_samples_update_cache_and_ignore_older_revisions() {
+        let dir = temp_store();
+        let store: SharedStore = Arc::new(Mutex::new(open_store(&dir).await));
+        let (log, lines) = log_capture();
+
+        assert!(
+            apply_config_sample(
+                &store,
+                ConfigKind::Desired,
+                Message::DesiredConfig(reporting_config(2, 500)),
+                &log
+            )
+            .await
+            .expect("desired 2")
+        );
+        assert!(
+            !apply_config_sample(
+                &store,
+                ConfigKind::Desired,
+                Message::DesiredConfig(reporting_config(1, 1000)),
+                &log
+            )
+            .await
+            .expect("stale desired 1")
+        );
+        assert!(
+            apply_config_sample(
+                &store,
+                ConfigKind::Applied,
+                Message::AppliedConfig(reporting_config(3, 250)),
+                &log
+            )
+            .await
+            .expect("applied 3")
+        );
+        assert!(
+            !apply_config_sample(
+                &store,
+                ConfigKind::Applied,
+                Message::AppliedConfig(reporting_config(2, 1000)),
+                &log
+            )
+            .await
+            .expect("stale applied 2")
+        );
+
+        let state = store.lock().await.config_state().await.expect("state");
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].node_id, NODE.0);
+        assert_eq!(state[0].desired_revision, Some(2));
+        assert_eq!(state[0].desired_interval_ms, Some(500));
+        assert_eq!(state[0].applied_revision, Some(3));
+        assert_eq!(state[0].applied_interval_ms, Some(250));
+
+        let lines = lines.lock().unwrap().clone();
+        assert!(lines.iter().any(|line| {
+            line == "Cached desired config node=01010101010101010101010101010101 revision=2 interval_ms=500"
+        }));
+        assert!(lines.iter().any(|line| {
+            line == "Ignoring stale desired config node=01010101010101010101010101010101 revision=1"
+        }));
+        assert!(lines.iter().any(|line| {
+            line == "Cached applied config node=01010101010101010101010101010101 revision=3 interval_ms=250"
+        }));
+        assert!(lines.iter().any(|line| {
+            line == "Ignoring stale applied config node=01010101010101010101010101010101 revision=2"
+        }));
+    }
+
+    #[tokio::test]
+    async fn non_config_messages_are_ignored_without_touching_cache() {
+        let dir = temp_store();
+        let store: SharedStore = Arc::new(Mutex::new(open_store(&dir).await));
+        let (log, lines) = log_capture();
+
+        let applied_on_desired_key = Message::AppliedConfig(reporting_config(1, 1000));
+        assert!(
+            !apply_config_sample(&store, ConfigKind::Desired, applied_on_desired_key, &log)
+                .await
+                .expect("non-config message")
+        );
+        assert!(store.lock().await.config_state().await.unwrap().is_empty());
+        let lines = lines.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Ignoring non-config message on bench/nodes/config")
+        );
     }
 
     async fn commit(
