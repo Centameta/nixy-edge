@@ -1,7 +1,7 @@
 # Fleet server
 
 Receives forwarded Zenoh telemetry, acknowledges durable commits, and serves
-recent readings over a loopback HTTP API.
+recent readings and reporting configuration over a loopback HTTP API.
 
 ## Ingest and acknowledgment
 
@@ -54,18 +54,47 @@ than 3 intervals also counts as silence, because the server cannot tell the
 two apart. A confirmed interval is held in memory, so after a server restart
 the description's interval applies until the node confirms a new one.
 
+## Reporting configuration
+
+Desired configuration is what the cloud (or an accepted phone request) asked
+a node to apply; applied configuration is only what the node confirmed with an
+`AppliedConfig` v1 message on `bench/nodes/config-applied`. Desired and applied
+state is stored in SQLite with `--db` and loaded at startup; without `--db`
+the same state is kept in memory with the same rules.
+
+- `GET /config` returns the node-confirmed applied configs as a JSON list,
+  ordered by node ID, each
+  `{"node":[16 bytes],"revision":n,"interval_ms":m}` (the existing shape).
+  `GET /config/desired` returns the desired configs in the same shape. Both
+  send `Cache-Control: no-store`.
+- `POST /config` takes the same JSON object and rejects zero `revision` or
+  `interval_ms` with `400`. It is monotonic and durable: a post is accepted
+  only when `revision` is greater than both the stored desired and applied
+  revisions. An accepted post persists the desired config, publishes a v1
+  `DesiredConfig` on `bench/nodes/config`, and returns the submitted payload.
+  A stale post returns `200` with the current desired config (or the current
+  applied config when no desired config exists), logs
+  `Ignored stale desired config node=<32 hex> revision=<n> current=<m>`, and
+  publishes nothing.
+- `AppliedConfig` messages on `bench/nodes/config-applied` are persisted only
+  when their revision is newer than the stored applied revision (equal or
+  older is a duplicate no-op), logging
+  `Applied config node=<32 hex> revision=<n> interval_ms=<m> outcome=<new|duplicate>`
+  and updating the node's fault watch as before.
+
 ## Configuration
 
 | Flag | Environment | Default |
 | --- | --- | --- |
-| `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings in memory |
+| `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings and configs in memory |
 | `--device <path>` (repeatable) | — | no node is watched |
 | `--drop-first-ack` | — | off |
 
-- `--db` stores readings in SQLite through `crates/storage` so they survive
-  restarts. When unset the server keeps the latest 128 readings in memory.
-  Flags win over environment variables; empty flag values and unknown flags
-  are rejected.
+- `--db` stores readings, faults, desired configs and node-confirmed applied
+  configs in SQLite through `crates/storage` so they survive restarts. When
+  unset the server keeps the latest 128 readings and the desired/applied
+  config state in memory. Flags win over environment variables; empty flag
+  values and unknown flags are rejected.
 - `--drop-first-ack` is bench-only fault injection: the first telemetry query
   after startup is committed and then its ack reply is dropped. A single-record
   query logs `Bench fault: dropped ack node=<32 hex> record=<32 hex>`; a batch
@@ -86,9 +115,9 @@ gateway and server a per-run temporary directory for the same files, reused
 across restarts within a run.
 
 `/readings` serves the latest 128 readings as JSON with `Cache-Control:
-no-store` and `x-telemetry-status` (`waiting`/`live`/`stale` at 5 s). `/config`
-publishes desired reporting configurations and reports node-confirmed applied
-configs.
+no-store` and `x-telemetry-status` (`waiting`/`live`/`stale` at 5 s). See
+[Reporting configuration](#reporting-configuration) for `/config` and
+`/config/desired`.
 
 See the
 [local bench guide](../../docs/development.md#running-the-local-bench).
