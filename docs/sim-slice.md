@@ -82,13 +82,13 @@ come from the description.
 | 5 | The dashboard shows live readings from the stored data. | pass | `bash bench/check-faults.sh` renders the dashboard in a headless browser and finds the temperature it shows in `/readings`; `bash bench/check-dashboard.sh` checks the exact value from a fixture. |
 | 6 | Each injected fault type appears on the dashboard as a detected fault. | pass | `bash bench/check-faults.sh` [injects](#fault-scenarios) all four types; each fault ID appears once in `/faults` and once on the rendered dashboard, with no extras. `check-sim-link.sh` requires a clean run to report none. |
 | 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | pass | `cargo xtask slice --clean`, also run by CI. |
-| 8 | No human step was needed; the run log shows which agent did each step. | pass | `cargo xtask slice` writes and validates the [run log](#run-log). S1-13 proves it with an agent adding a device. |
+| 8 | No human step was needed; the run log shows which agent did each step. | pass | `cargo xtask slice` writes and validates the [run log](#run-log). An agent given only the S1-13 card and these docs added [`cold-storage-bme280`](../devices/cold-storage-bme280/device.yaml) and passed the slice with it on the first run. |
 
 The fault types are a dropped message, an out-of-range reading, a node that
 goes silent, and a delayed message.
 
 When S1 started, at `8c133da5`, M2-1 to M2-11 were merged and M2-12 (docs
-close-out) was open. The hardware cards M2-13 to M2-16 stay held until S1 closes.
+close-out) was open. The hardware cards M2-13 to M2-16 were held until S1 closed.
 
 ## Owner decisions (2026-12-27)
 

@@ -1,0 +1,26 @@
+# Cold-storage node: the reference board and wiring, reporting every two
+# seconds and expected to stay between 2 and 8 °C.
+# Field reference: docs/sim-slice.md#device-description-v0
+schema_version: 0
+name: cold-storage-bme280
+node_id: "03030303030303030303030303030303"
+target:
+  chip: third_party/labwired/configs/chips/stm32f103rb.yaml
+firmware:
+  crate: stm32-node
+  features: [firmware]
+sensor:
+  model: bme280
+  bus: i2c1
+  i2c_address: 0x77
+  quantity: temperature
+  unit: celsius
+  valid_range: { min: 2.0, max: 8.0 }
+reporting:
+  interval_ms: 2000
+field_link:
+  kind: uart
+  peripheral: uart2
+  baud: 115200
+  tx_pin: PA2
+  rx_pin: PA3
