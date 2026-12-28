@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "nodes": [
+    {
+      "node": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+      "desired": {"revision": 3, "interval_ms": 200},
+      "applied": {"revision": 1, "interval_ms": 1000},
+      "requests": [
+        {"revision": 2, "base_revision": 1, "interval_ms": 500, "state": "rejected_stale", "detail": "cloud revision 3 is newer", "created_at_ms": 1798428000000, "updated_at_ms": 1798428005000}
+      ]
+    }
+  ]
+}

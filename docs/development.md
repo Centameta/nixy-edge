@@ -21,6 +21,7 @@ cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-e
 cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
 cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/dashboard && trunk build --locked)
+(cd apps/mobile-ui && trunk build --locked)
 cargo xtask circuit-check
 cargo xtask firmware-check
 cargo xtask circuit-web
@@ -33,6 +34,7 @@ bash bench/check-swap.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
+bash bench/check-mobile-ui.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -175,6 +177,17 @@ responses in `bench/fixtures/dashboard`, renders it in headless Chrome or
 Chromium, and requires the latest temperature and every fault ID in the
 rendered page. It needs `python3` and a browser: it uses `$CHROME`, or the
 first of `google-chrome` and `chromium` on the `PATH`.
+
+`bash bench/check-mobile-ui.sh` serves the built mobile PWA with the API
+responses in `bench/fixtures/mobile`, renders it in headless Chrome or
+Chromium, and requires the latest temperature `24.15 °C`, a non-empty local
+chart `polyline`, `Pending: 3`, the requested/desired/applied config revisions
+(revision 2 `rejected_stale`, revision 3, revision 1), the manifest link
+`/manifest.webmanifest`, and the `data-sw="registered"` service-worker marker.
+It builds nothing itself: build `apps/mobile-ui/dist` first with
+`(cd apps/mobile-ui && trunk build --locked)`. In containers without Chrome on
+the `PATH`, set `CHROME` to the browser binary, for example
+`CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
