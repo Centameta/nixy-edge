@@ -17,7 +17,7 @@ use crate::run_log::{self, Actor, Outcome, Step};
 
 /// Zenoh router ports that `bench/*.json5` use; free when no chain is running.
 const CHAIN_PORTS: [u16; 2] = [17447, 17448];
-/// Actor for a run that names no agent: the command itself did every step.
+/// Actor for a run that names no agent. Check 8 needs a named one.
 const DEFAULT_ACTOR: [&str; 2] = ["xtask-slice", "unassigned"];
 /// Packages built from this repository that take part in the chain.
 const HOST_PACKAGES: [&str; 8] = [
@@ -257,6 +257,7 @@ pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
     let checks = evaluate(
         &runner.finished,
         options.clean,
+        device,
         &run_log::check(&log_path),
         &runner.actor,
     );
@@ -397,6 +398,7 @@ fn clean(runner: &mut Runner<'_>) -> Result<(), Box<dyn Error>> {
 fn evaluate(
     finished: &[Finished],
     clean: bool,
+    device: &str,
     log: &Result<Vec<Step>, Box<dyn Error>>,
     actor: &Actor,
 ) -> Vec<CheckResult> {
@@ -428,20 +430,27 @@ fn evaluate(
 
     let steps_failed = finished.iter().any(|step| step.result == Outcome::Fail);
     let (status, evidence) = if steps_failed {
-        (Status::Fail, "a step failed")
+        (Status::Fail, "a step failed".into())
     } else if clean {
-        (Status::Pass, "cargo xtask slice --clean")
+        let command = format!("cargo xtask slice --clean --device {device}");
+        (Status::Pass, command)
     } else {
-        (Status::NotRun, "needs --clean")
+        (Status::NotRun, "needs --clean".into())
     };
     results.push(CheckResult {
         check: 7,
         name: "One command rebuilds the whole chain and the checks above pass",
         status,
-        evidence: evidence.into(),
+        evidence,
     });
 
     let (status, evidence) = match log {
+        Ok(_)
+            if DEFAULT_ACTOR.contains(&actor.agent.as_str())
+                || DEFAULT_ACTOR.contains(&actor.task.as_str()) =>
+        {
+            (Status::NotRun, "needs NIXY_AGENT and NIXY_TASK".into())
+        }
         Ok(steps) => (
             Status::Pass,
             format!(
@@ -516,6 +525,10 @@ mod tests {
 
     /// Statuses when `names` ran and all passed, except for `failed`.
     fn statuses(names: &[&'static str], failed: &str, clean: bool) -> Vec<Status> {
+        statuses_for("hermes-dev", names, failed, clean)
+    }
+
+    fn statuses_for(agent: &str, names: &[&'static str], failed: &str, clean: bool) -> Vec<Status> {
         let finished: Vec<_> = names
             .iter()
             .map(|&name| Finished {
@@ -529,10 +542,10 @@ mod tests {
             })
             .collect();
         let actor = Actor {
-            agent: "a".into(),
+            agent: agent.into(),
             task: "t".into(),
         };
-        evaluate(&finished, clean, &Ok(Vec::new()), &actor)
+        evaluate(&finished, clean, "d.yaml", &Ok(Vec::new()), &actor)
             .iter()
             .map(|check| check.status)
             .collect()
@@ -543,6 +556,8 @@ mod tests {
         assert_eq!(statuses(&ALL_STEPS, "", true), [Status::Pass; 8]);
         let without_clean = statuses(&ALL_STEPS, "", false);
         assert_eq!(without_clean[6], Status::NotRun);
+        let unnamed = statuses_for(DEFAULT_ACTOR[0], &ALL_STEPS, "", true);
+        assert_eq!(unnamed[7], Status::NotRun);
     }
 
     #[test]

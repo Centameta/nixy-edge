@@ -19,26 +19,28 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 ## Run the slice
 
 ```sh
-cargo xtask slice --clean
+NIXY_AGENT=<profile> NIXY_TASK=<card> cargo xtask slice --clean
 ```
 
 From the device description, this builds the firmware, generates the LabWired
 manifest, builds and starts the chain, injects every fault type, runs the
-checks, and stops everything again. It exits 0 when all eight milestone checks
-pass, and stops at the first failing step otherwise.
+checks, and stops everything again. It stops at the first failing step and then
+exits non-zero. Checks that were not run do not fail it.
 
 - `--device <device.yaml>` runs another device. The default is
   `devices/stm32-bme280/device.yaml`.
-- `--clean` first discards the build output of this repository's own packages.
+- `--clean` first discards the build output of the chain's own packages.
   Pinned third-party dependencies and LabWired keep theirs. Without `--clean`,
   check 7 is reported as `not_run`.
 - `NIXY_AGENT` and `NIXY_TASK` name the agent profile and task in the
-  [run log](#run-log). Agents set both. Without them the log names the command
-  itself, `xtask-slice`.
+  [run log](#run-log). Without both, the log names `xtask-slice` or
+  `unassigned`, and check 8 is reported as `not_run`. The log records what the
+  caller sets; it cannot prove who the caller is.
 
 It needs the [development environment](development.md) plus `python3` and
-Chrome or Chromium, and the bench ports must be free. With dependencies built
-it takes about a minute; the first run on a fresh clone takes several.
+Chrome or Chromium, and TCP ports 17447 and 17448 must be free. With
+dependencies built it takes about a minute at a 1 s reporting interval, and
+longer at a slower one. The first run on a fresh clone takes several minutes.
 
 Each run writes `target/slice-runs/<run_id>/`:
 
