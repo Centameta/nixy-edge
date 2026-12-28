@@ -23,6 +23,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
 use crate::store::{ConfigRequestRow, StoreCaps, StoreError};
@@ -87,6 +88,8 @@ pub(crate) struct ApiState {
     local: Arc<LocalStatus>,
     /// Store capacity caps reported by `GET /api/status`.
     caps: StoreCaps,
+    /// Wake signal for the config request queue after a request is queued.
+    config_wake: Arc<Notify>,
 }
 
 impl ApiState {
@@ -102,7 +105,13 @@ impl ApiState {
             uplink,
             local,
             caps,
+            config_wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Returns the wake signal the config request queue awaits when idle.
+    pub fn config_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.config_wake)
     }
 }
 
@@ -439,6 +448,7 @@ async fn request_config(
             Err(error) => return store_failure(error),
         }
     };
+    state.config_wake.notify_one();
     (
         StatusCode::ACCEPTED,
         [(CACHE_CONTROL.as_str(), NO_STORE)],
