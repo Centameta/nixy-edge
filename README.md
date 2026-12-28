@@ -52,6 +52,7 @@ xtask/                       Rust orchestration for cross-workspace checks
 - [LabWired-first 2×3 Live Preview plan](docs/playground.md): reuse LabWired for simulation; the read-only deterministic Leptos/WASM Live Preview (two terminals, 2×3 grid, no backend or LLM).
 - [M1 durable replay plan](docs/m1-durable-replay.md): Turso gateway spool, idempotent SQLite fleet ingestion with ack after commit, and the outage/replay bench check.
 - [M2 hardware and offline recovery plan](docs/m2-hardware-recovery.md): UART field link, periodic STM32 node, node-retention decision, spool caps and batching, and the physical-hardware split.
+- [S1 simulated slice plan](docs/sim-slice.md): the end-to-end simulated chain, its eight pass/fail checks and current status, and the card list.
 - [Development guide](docs/development.md): toolchains, checks, and adding a workspace member.
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
 - [Deployment profiles](docs/deployment-profiles.md): field environments, sensor workloads, and safety, security, and qualification evidence.
