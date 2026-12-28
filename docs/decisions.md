@@ -326,3 +326,46 @@ plan, hardware split, and card breakdown live in
 - **Out of scope:** M3 mobile gateway, M4 signed OTA, M5 analytics,
   `third_party/labwired/` changes, PostgreSQL/Ubuntu provisioning beyond the
   minimal server deployment, node-side retention, and uplink auth/TLS.
+
+## 13. M3 mobile gateway: PWA client, phone gateway store, and config conflict policy
+
+This section fixes the M3 client stack, sync contract, and configuration
+conflict rules. The full plan, container checks, physical-phone split, and
+card breakdown live in [M3 mobile gateway](m3-mobile-gateway.md).
+
+- **Client stack:** a native Rust `apps/mobile-gateway` service (workspace
+  member; runs in this container and on Android under Termux) plus a
+  Leptos/WASM PWA `apps/mobile-ui` served on loopback by that service.
+  Tauri, native Android/Kotlin, and Rust mobile targets are rejected because
+  this container has no Android SDK/NDK/JDK/emulator or mobile Rust targets,
+  and iOS needs Xcode. The PWA is a viewer/control surface; the Rust daemon
+  does collection, storage, and upload. Physical phone installation, radio,
+  background limits, and battery stay hardware-gated.
+- **Local store and sync:** `apps/mobile-gateway` keeps one embedded Turso
+  store keyed `UNIQUE (node_id, record_id)`: pending rows (oldest-first
+  upload, row/byte caps, eviction, oversize reject) and acked rows retained
+  as a bounded local history for the plot. Telemetry upload reuses the
+  existing Zenoh query/reply on `bench/gateway/telemetry` (1..=16 v1
+  `Telemetry` frames, v2 `Ack` after commit); no `wire-protocol` change.
+  The Pi `edge-gateway` spool is unchanged.
+- **Dedupe across phone and Pi:** both receivers subscribe to the node
+  stream and upload independently; `(node_id, record_id)` is the key at both
+  local stores and the fleet `readings` table (`ON CONFLICT DO NOTHING`;
+  first value kept, duplicates acknowledged). The phone preserves the
+  source's boot-prefix record IDs and never rewrites them.
+- **Config control and conflict policy:** desired and applied configs are
+  persisted in `crates/storage` migration `0003_configs.sql`; `GET /config`
+  stays node-confirmed applied, `GET /config/desired` is new, and
+  `POST /config` is monotonic and durable. Phone requests use a new Zenoh
+  queryable `bench/gateway/config` with a JSON `schema: 1` envelope carrying
+  `base_revision`; the server accepts only when `base_revision` equals the
+  current desired revision and `revision` exceeds both desired and applied
+  (compare-and-swap plus monotonic rule). A stale phone request gets
+  `conflict` and becomes `rejected_stale`; it never overwrites a newer cloud
+  revision and is never auto-retried. The UI shows requested, desired, and
+  node-confirmed applied separately.
+- **Open and deferred:** uplink auth/TLS and dashboard command authorization
+  (M2 §9) remain open; M3 keeps the phone HTTP API loopback-only, uses the
+  existing unauthenticated Zenoh network for config control, and defers
+  non-loopback HTTP, BLE/GPS phone-as-source, native app packaging, M4
+  signed OTA, and M5 analytics.
