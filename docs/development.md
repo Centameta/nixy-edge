@@ -35,6 +35,7 @@ bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
 bash bench/check-mobile-ui.sh
+bash bench/check-mobile-gateway.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -188,6 +189,22 @@ It builds nothing itself: build `apps/mobile-ui/dist` first with
 `(cd apps/mobile-ui && trunk build --locked)`. In containers without Chrome on
 the `PATH`, set `CHROME` to the browser binary, for example
 `CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome`.
+
+`bash bench/check-mobile-gateway.sh` exercises the mobile gateway end to end
+with `edge-gateway` hosting the bench router, `fleet-server`, `node-sim` at
+200 ms, and `mobile-gateway` with its own `--store` and the built PWA
+directory. It waits for at least three live phone readings with `pending=0`,
+kills the fleet server, and requires at least three more phone `Spooled`
+records, `pending >= 3`, and a growing phone `/api/readings` while the uplink
+is down. It then kills the phone with `kill -9` and restarts it with the same
+`--store`: the startup line must report the same `pending` count and history,
+and `/api/readings` must still serve the pre-kill records. Restarting the
+fleet server with the same `--db` must drain the phone to `pending=0`, give
+every phone `Spooled` record an `Acked` line, leave `/readings` with one row
+per distinct spooled record and zero duplicate IDs, and serve the PWA title
+`Nixy Mobile Gateway` at the phone root. Like `check-mobile-ui.sh`, it needs
+`apps/mobile-ui/dist/index.html` built first with
+`(cd apps/mobile-ui && trunk build --locked)`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
