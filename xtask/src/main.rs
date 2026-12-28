@@ -1,6 +1,7 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
 mod firmware;
+mod mcp;
 mod run_log;
 mod sim_config;
 mod slice;
@@ -21,7 +22,7 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
-    slice [--clean] [--device <device.yaml>]>, \
+    slice [--clean] [--device <device.yaml>] [--run-id <id>] | mcp>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -441,6 +442,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("run-log-check passed: {} steps", steps.len());
             Ok(())
         }
+        ["mcp"] => mcp::serve(&root),
         ["slice", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
             let options = slice::Options::parse(args, &reference.to_string_lossy())

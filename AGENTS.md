@@ -14,7 +14,9 @@ reach the dashboard through a durable gateway spool (Turso) and fleet store
 The entry point is `cargo xtask slice --clean`: it builds the whole chain from
 a device description, runs it with injected faults, and checks it. Set
 `NIXY_AGENT` (your profile) and `NIXY_TASK` (your card) so the run log names
-you. `docs/sim-slice.md` explains the results and how to add a device.
+you. `docs/sim-slice.md` explains the results and how to add a device. If your
+client loaded the `nixy-edge` MCP server, its `run_slice` and `get_run` tools do
+the same.
 
 ## Setup, build, run
 
@@ -41,7 +43,7 @@ The full check list is in `docs/development.md`. CI
 - `rust`: format, clippy, tests, cross-target checks, firmware build.
 - `simulation`: `cargo xtask circuit-check` and `firmware-check`.
 - `bench`: dashboard build, every `bench/check*.sh` listed in the guide, and
-  `cargo xtask slice --clean`.
+  the slice through `python3 bench/check-mcp.py`.
 - `circuit-web`: only when an input of the browser build changes, and on `main`.
 - `check`: fails if any job above failed. Look at this one before merging.
 

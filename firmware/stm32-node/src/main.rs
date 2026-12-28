@@ -6,9 +6,9 @@
 //! persists the next prefix before entering the loop. It then polls USART2
 //! for `CONFIG` lines, applies a higher-revision `DesiredConfig` for this
 //! node and answers `APPLIED`, and emits a `TELEMETRY` line every reporting
-//! interval. In between it sleeps. USART2 carries protocol lines only; sensor or line errors are
-//! dropped silently. A failed boot-prefix write or verification halts before
-//! any telemetry is emitted.
+//! interval. In between it sleeps. USART2 carries protocol lines only; sensor
+//! or line errors are dropped silently. A failed boot-prefix write or
+//! verification halts before any telemetry is emitted.
 #![no_std]
 #![no_main]
 

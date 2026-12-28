@@ -124,8 +124,9 @@ jobs:
       - run: bash bench/check-capacity.sh
       - run: bash bench/check-batch.sh
       - run: bash bench/check-restart.sh
-      # Runs check-dashboard.sh, check-sim-link.sh and check-faults.sh.
-      - run: cargo xtask slice --clean
+      # Runs the slice as a coding agent does, and with it check-dashboard.sh,
+      # check-sim-link.sh and check-faults.sh.
+      - run: python3 bench/check-mcp.py
         env:
           NIXY_AGENT: github-actions
           NIXY_TASK: ci-${{ github.run_id }}

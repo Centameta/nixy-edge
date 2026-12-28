@@ -1,0 +1,435 @@
+//! A Model Context Protocol (MCP) server over stdio, so that coding agents can
+//! run the slice and read its result and run log.
+//!
+//! Each message is one line of JSON-RPC 2.0. A slice runs as a child process
+//! and takes minutes, so `run_slice` returns at once and `get_run` waits.
+
+use std::{
+    error::Error,
+    fs::{self, File},
+    io::{self, BufRead as _, Write as _},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{firmware, run_log::Step, slice};
+
+/// Protocol revisions this server speaks, newest first.
+const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
+/// Longest wait of one `get_run` call. Some clients give up after a minute.
+const MAX_WAIT_SECONDS: u64 = 50;
+/// Most log lines that one `read_log` call returns.
+const MAX_LOG_LINES: usize = 1000;
+const INSTRUCTIONS: &str = "Runs nixy-edge's simulated slice: device firmware in LabWired, \
+    gateway, fleet server and dashboard, with injected faults and eight checks. Call run_slice, \
+    then get_run until its status is no longer \"running\". Report success only from that \
+    result, never from a build that compiled, and name checks that were not run. After a \
+    failure, use read_log. A pass covers the simulation, not physical hardware.";
+
+/// Output of the slice command itself, next to the logs of its steps.
+const SLICE_LOG: &str = "slice.log";
+
+type ToolResult = Result<Value, Box<dyn Error>>;
+
+/// An error that ends a request, with its JSON-RPC code.
+struct RpcError(i32, String);
+
+/// Serve requests from standard input until it closes.
+///
+/// A slice that is still running then finishes on its own.
+pub fn serve(root: &Path) -> Result<(), Box<dyn Error>> {
+    let mut server = Server {
+        root: root.to_owned(),
+        client: None,
+        running: None,
+    };
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(response) = server.answer(&line) {
+            writeln!(output, "{response}")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+struct Server {
+    root: PathBuf,
+    /// Name that the client gave itself.
+    client: Option<String>,
+    /// The last slice this server started, by run ID.
+    running: Option<(String, Child)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunSlice {
+    task: String,
+    agent: Option<String>,
+    device: Option<String>,
+    #[serde(default = "yes")]
+    clean: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetRun {
+    run_id: Option<String>,
+    #[serde(default)]
+    wait_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadLog {
+    run_id: String,
+    step: Option<u32>,
+    lines: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
+const fn yes() -> bool {
+    true
+}
+
+impl Server {
+    /// Answer one message. Notifications get no answer.
+    fn answer(&mut self, line: &str) -> Option<Value> {
+        let message: Value = match serde_json::from_str(line) {
+            Ok(message) => message,
+            Err(error) => return Some(failure(&Value::Null, -32700, &error.to_string())),
+        };
+        let Some(method) = message["method"].as_str() else {
+            return Some(failure(&message["id"], -32600, "expected a request"));
+        };
+        let id = message.get("id")?;
+        Some(match self.handle(method, &message["params"]) {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(RpcError(code, error)) => failure(id, code, &error),
+        })
+    }
+
+    fn handle(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        match method {
+            "initialize" => {
+                self.client = params["clientInfo"]["name"].as_str().map(str::to_owned);
+                let asked = params["protocolVersion"].as_str().unwrap_or_default();
+                let version = PROTOCOLS
+                    .into_iter()
+                    .find(|version| *version == asked)
+                    .unwrap_or(PROTOCOLS[0]);
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "nixy-edge", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS,
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = match &params["arguments"] {
+                    Value::Null => json!({}),
+                    arguments => arguments.clone(),
+                };
+                let result = self
+                    .call(name, arguments)
+                    .ok_or_else(|| RpcError(-32602, format!("unknown tool {name:?}")))?;
+                let (text, failed) = match result {
+                    Ok(value) => (format!("{value:#}"), false),
+                    Err(error) => (error.to_string(), true),
+                };
+                Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
+            }
+            _ => Err(RpcError(-32601, format!("unknown method {method:?}"))),
+        }
+    }
+
+    /// Run a tool, or return `None` when there is none of that name.
+    fn call(&mut self, name: &str, arguments: Value) -> Option<ToolResult> {
+        Some(match name {
+            "list_devices" => parse(arguments).and_then(|NoArguments {}| self.list_devices()),
+            "run_slice" => parse(arguments).and_then(|arguments| self.run_slice(arguments)),
+            "get_run" => parse(arguments).and_then(|arguments| self.get_run(&arguments)),
+            "read_log" => parse(arguments).and_then(|arguments| self.read_log(&arguments)),
+            _ => return None,
+        })
+    }
+
+    fn list_devices(&self) -> ToolResult {
+        let devices: Vec<_> = device_names(&self.root)?
+            .into_iter()
+            .map(|name| {
+                let path = device_path(&name);
+                match firmware::load(&self.root, &self.root.join(&path)) {
+                    Ok(firmware) => json!({
+                        "device": name, "path": path, "summary": firmware.device.to_string(),
+                    }),
+                    Err(error) => json!({
+                        "device": name, "path": path, "error": error.to_string(),
+                    }),
+                }
+            })
+            .collect();
+        Ok(json!({"devices": devices}))
+    }
+
+    fn run_slice(&mut self, arguments: RunSlice) -> ToolResult {
+        if let Some((run_id, child)) = &mut self.running
+            && child.try_wait()?.is_none()
+        {
+            return Err(format!("run {run_id} is still going; one slice runs at a time").into());
+        }
+        let agent = arguments
+            .agent
+            .or_else(|| self.client.clone())
+            .unwrap_or_default();
+        for (name, value) in [("agent", &agent), ("task", &arguments.task)] {
+            if value.trim().is_empty() {
+                return Err(format!("{name} must not be empty; the run log names it").into());
+            }
+        }
+        let mut command = Command::new(env!("CARGO"));
+        command.current_dir(&self.root).args(["xtask", "slice"]);
+        if arguments.clean {
+            command.arg("--clean");
+        }
+        if let Some(name) = &arguments.device {
+            let known = device_names(&self.root)?;
+            if !known.contains(name) {
+                return Err(format!(
+                    "unknown device {name:?}; expected one of {}",
+                    known.join(", ")
+                )
+                .into());
+            }
+            command.arg("--device").arg(device_path(name));
+        }
+
+        let run_id = slice::new_run_id()?;
+        let dir = slice::run_dir(&self.root, &run_id)?;
+        fs::create_dir_all(&dir)?;
+        let log = File::create(dir.join(SLICE_LOG))?;
+        let child = command
+            .args(["--run-id", &run_id])
+            .env("NIXY_AGENT", &agent)
+            .env("NIXY_TASK", &arguments.task)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?;
+        self.running = Some((run_id.clone(), child));
+        Ok(json!({
+            "run_id": run_id,
+            "status": "running",
+            "agent": agent,
+            "next": format!("call get_run with this run_id and wait_seconds {MAX_WAIT_SECONDS}"),
+        }))
+    }
+
+    fn get_run(&mut self, arguments: &GetRun) -> ToolResult {
+        let run_id = match &arguments.run_id {
+            Some(run_id) => run_id.clone(),
+            None => slice::latest_run(&self.root)?.ok_or("no slice has run yet")?,
+        };
+        let dir = existing_run(&self.root, &run_id)?;
+        let wait = Duration::from_secs(arguments.wait_seconds.min(MAX_WAIT_SECONDS));
+        let started = Instant::now();
+        while self.is_running(&run_id)? && started.elapsed() < wait {
+            thread::sleep(Duration::from_millis(200));
+        }
+        // Ask before reading, so that a run ending in between is not reported
+        // as stopped without a result.
+        let running = self.is_running(&run_id)?;
+        describe_run(&run_id, &dir, running)
+    }
+
+    fn is_running(&mut self, run_id: &str) -> Result<bool, Box<dyn Error>> {
+        match &mut self.running {
+            Some((own, child)) if own == run_id => Ok(child.try_wait()?.is_none()),
+            _ => slice::holds_lock(&self.root, run_id),
+        }
+    }
+
+    fn read_log(&self, arguments: &ReadLog) -> ToolResult {
+        let dir = existing_run(&self.root, &arguments.run_id)?;
+        let path = match arguments.step {
+            Some(step) => step_log(&dir, step)?.ok_or_else(|| format!("step {step} has no log"))?,
+            None => dir.join(SLICE_LOG),
+        };
+        let lines = arguments.lines.unwrap_or(100).min(MAX_LOG_LINES);
+        Ok(json!({"path": path, "tail": tail(&path, lines)?}))
+    }
+}
+
+fn failure(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, Box<dyn Error>> {
+    serde_json::from_value(arguments).map_err(|error| format!("invalid arguments: {error}").into())
+}
+
+/// Directories under `devices/` that hold a description, sorted.
+fn device_names(root: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root.join("devices"))? {
+        let entry = entry?;
+        if entry.path().join("device.yaml").is_file()
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn device_path(name: &str) -> String {
+    format!("devices/{name}/device.yaml")
+}
+
+fn existing_run(root: &Path, run_id: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = slice::run_dir(root, run_id)?;
+    if !dir.is_dir() {
+        return Err(format!("there is no run {run_id:?}").into());
+    }
+    Ok(dir)
+}
+
+/// The state of a run, its checks and its run log.
+fn describe_run(run_id: &str, dir: &Path, running: bool) -> ToolResult {
+    let log = fs::read_to_string(dir.join("run.jsonl")).unwrap_or_default();
+    // The last line of a run in progress may still be incomplete.
+    let steps: Vec<Step> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let report: Value = match fs::read_to_string(dir.join("result.json")) {
+        Ok(text) if !running => serde_json::from_str(&text)?,
+        _ => Value::Null,
+    };
+    let status = match report["passed"].as_bool() {
+        Some(true) => "pass",
+        Some(false) => "fail",
+        None if running => "running",
+        None => "stopped",
+    };
+    let mut run = json!({
+        "run_id": run_id,
+        "status": status,
+        "directory": dir,
+        "run_log": steps,
+    });
+    if let Some(checks) = report["checks"].as_array() {
+        let count = |status| checks.iter().filter(|c| c["status"] == status).count();
+        run["summary"] = json!(format!(
+            "{} of {} checks passed, {} failed, {} not run",
+            count("pass"),
+            checks.len(),
+            count("fail"),
+            count("not_run")
+        ));
+        run["device"] = report["device"].clone();
+        run["commit"] = report["commit"].clone();
+        run["checks"] = report["checks"].clone();
+    }
+    if matches!(status, "fail" | "stopped") {
+        run["output_tail"] = json!(tail(&dir.join(SLICE_LOG), 30).unwrap_or_default());
+    }
+    Ok(run)
+}
+
+/// Log file of step `number`, named `<number>-<name>.log`.
+fn step_log(dir: &Path, number: u32) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let prefix = format!("{number}-");
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn tail(path: &Path, lines: usize) -> Result<String, Box<dyn Error>> {
+    let text = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    let all: Vec<_> = text.lines().collect();
+    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
+fn tools() -> Value {
+    let run_id = json!({"type": "string", "description": "Run ID from run_slice."});
+    json!([
+        {
+            "name": "list_devices",
+            "description": "List the device descriptions that the slice can run, and whether each is valid.",
+            "inputSchema": {"type": "object", "additionalProperties": false},
+            "annotations": {"readOnlyHint": true},
+        },
+        {
+            "name": "run_slice",
+            "description": "Start the simulated slice and return its run_id at once. It builds \
+                firmware from the device description, runs the chain, injects every fault type and \
+                checks the result, which takes one to several minutes. One slice runs at a time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Card or task you are working on, for the run log."},
+                    "agent": {"type": "string", "description": "Your agent profile, for the run log. Default: this client's name."},
+                    "device": {"type": "string", "description": "Device name from list_devices. Default: the reference device."},
+                    "clean": {"type": "boolean", "default": true, "description": "Rebuild the chain from scratch. Check 7 needs it."},
+                },
+                "required": ["task"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "get_run",
+            "description": "Get a run's status (running, pass, fail, or stopped without a result), \
+                its eight checks with evidence, and its run log. After a failure it includes the \
+                end of the output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run ID from run_slice. Default: the latest run."},
+                    "wait_seconds": {
+                        "type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": 0,
+                        "description": "Wait up to this long for a running slice to end.",
+                    },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true},
+        },
+        {
+            "name": "read_log",
+            "description": "Read the end of one step's output, or of the slice command's own output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": run_id,
+                    "step": {"type": "integer", "minimum": 1, "description": "Step number from the run log. Default: the slice command."},
+                    "lines": {"type": "integer", "minimum": 1, "maximum": MAX_LOG_LINES, "default": 100},
+                },
+                "required": ["run_id"],
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true},
+        },
+    ])
+}

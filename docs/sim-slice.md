@@ -68,6 +68,37 @@ Each run writes `target/slice-runs/<run_id>/`:
 Nothing else changes: the firmware, manifests, detection limits and checks all
 come from the description.
 
+## Connect a coding agent
+
+`cargo xtask mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio. It lets a coding agent run the slice and read the result and
+the run log back. It runs on your machine and needs what the slice needs.
+
+| Client | Setup |
+| --- | --- |
+| Claude Code | None: it reads [`.mcp.json`](../.mcp.json) and asks once for approval. |
+| Cursor | None: it reads [`.cursor/mcp.json`](../.cursor/mcp.json). Enable the server in its MCP settings. |
+| Codex | `codex mcp add nixy-edge -- cargo run --locked --manifest-path <checkout>/Cargo.toml --package xtask -- mcp` |
+| Other clients | Run the Codex command after `--` as a stdio server. |
+
+| Tool | Does |
+| --- | --- |
+| `list_devices` | Lists the devices under `devices/` and whether each is valid. |
+| `run_slice` | Starts a slice and returns its `run_id` at once. `task` is required; `agent` defaults to the client's name. It is a `--clean` run unless `clean` is `false`. |
+| `get_run` | Returns the status, the eight checks and the run log. `wait_seconds` waits up to 50 s for the run to end. |
+| `read_log` | Returns the end of one step's output. |
+
+A run's status is `running`, `pass`, `fail`, or `stopped` when it ended without
+a result. One slice runs at a time on a checkout, whoever starts it. Closing the
+client does not stop a run.
+
+`python3 bench/check-mcp.py [device name]` runs the slice through the server
+and requires eight passing checks and the full run log. CI runs it.
+
+The start, inspect and verify pattern follows LabWired's own MCP server, which
+runs firmware on a virtual board through its CLI or hosted service. This server
+runs the whole nixy-edge chain instead, and shares no code with it.
+
 ## Status against the milestone checks
 
 `pass` means a repeatable command in this repository proves the check.
@@ -81,7 +112,7 @@ come from the description.
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
 | 5 | The dashboard shows live readings from the stored data. | pass | `bash bench/check-faults.sh` renders the dashboard in a headless browser and finds the temperature it shows in `/readings`; `bash bench/check-dashboard.sh` checks the exact value from a fixture. |
 | 6 | Each injected fault type appears on the dashboard as a detected fault. | pass | `bash bench/check-faults.sh` [injects](#fault-scenarios) all four types; each fault ID appears once in `/faults` and once on the rendered dashboard, with no extras. `check-sim-link.sh` requires a clean run to report none. |
-| 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | pass | `cargo xtask slice --clean`, also run by CI. |
+| 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | pass | `cargo xtask slice --clean`, also run by CI through `bench/check-mcp.py`. |
 | 8 | No human step was needed; the run log shows which agent did each step. | pass | `cargo xtask slice` writes and validates the [run log](#run-log). An agent given only the S1-13 card and these docs added [`cold-storage-bme280`](../devices/cold-storage-bme280/device.yaml) and passed the slice with it on the first run. |
 
 The fault types are a dropped message, an out-of-range reading, a node that
@@ -258,3 +289,13 @@ cargo xtask run-log-check xtask/tests/fixtures/run-log/valid.jsonl
 | S1-11 | `cargo xtask slice --clean` | S1-04, S1-09, S1-10 | A fresh clone exits 0 with 8 of 8 checks in `result.json` and leaves no process running. |
 | S1-12 | Docs close-out | S1-11 | `README.md` and `AGENTS.md` name the entry point; every check above is `pass`. |
 | S1-13 | Proof run: a new node with no human step | S1-12 | A new device passes the slice; every run-log step has an agent actor. |
+
+### After S1
+
+A review of LabWired's features on 2026-12-28 added these cards.
+
+| Card | Task | Depends on | Done check |
+| --- | --- | --- | --- |
+| S1-14 | [MCP server](#connect-a-coding-agent) so coding agents can run the slice and read its run log | S1-11 | `python3 bench/check-mcp.py` gets 8 of 8 checks and every run log step back; a coding agent does the same with only the server's tools. |
+| S1-15 | Slice result and run log as a comment on every pull request | S1-14 | A pull request shows one comment with the eight checks and the run log, updated by each push; a failing slice shows which check failed. |
+| S1-16 | Swap a part: the same firmware against a second sensor setup, and a comparison of the two runs | S1-14 | One command runs one firmware file against two sensor setups and reports what differs; a setup the firmware cannot read is reported as such. |

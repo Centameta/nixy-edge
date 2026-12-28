@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nixy-edge": {
+      "command": "cargo",
+      "args": ["run", "--locked", "--manifest-path", "${workspaceFolder}/Cargo.toml", "--package", "xtask", "--", "mcp"]
+    }
+  }
+}
