@@ -1,0 +1,25 @@
+# The reference node with a BMP280 in place of its BME280.
+# Field reference: docs/sim-slice.md#device-description-v0
+schema_version: 0
+name: stm32-bmp280
+node_id: "04040404040404040404040404040404"
+target:
+  chip: third_party/labwired/configs/chips/stm32f103rb.yaml
+firmware:
+  crate: stm32-node
+  features: [firmware]
+sensor:
+  model: bmp280
+  bus: i2c1
+  i2c_address: 0x77
+  quantity: temperature
+  unit: celsius
+  valid_range: { min: -40.0, max: 85.0 }
+reporting:
+  interval_ms: 1000
+field_link:
+  kind: uart
+  peripheral: uart2
+  baud: 115200
+  tx_pin: PA2
+  rx_pin: PA3

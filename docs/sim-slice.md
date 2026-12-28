@@ -68,6 +68,35 @@ Each run writes `target/slice-runs/<run_id>/`:
 Nothing else changes: the firmware, manifests, detection limits and checks all
 come from the description.
 
+### Swap a sensor
+
+```sh
+cargo xtask swap-sensor --sensor bmp280
+```
+
+This builds the device's firmware once, runs that same file with the device's
+own sensor and with the new one, and compares the readings at five temperatures
+across `sensor.valid_range`. It takes seconds, because it needs no gateway and
+does not wait for real time.
+
+- `--i2c-address 0x76` puts the new part at another address.
+- `--device <device.yaml>` swaps the sensor of another device.
+
+| Verdict | Meaning | Exit |
+| --- | --- | --- |
+| Same | Every reading is within 0.05 °C of the original. | 0 |
+| Different | Some readings are further apart or missing. | non-zero |
+| Unreadable | The firmware gets nothing from the new part. | non-zero |
+
+The table it prints and the raw readings are kept in `target/swap-runs/<id>/`.
+The comparison covers the bus address, chip ID, calibration and conversion.
+LabWired's sensor models are exact, so it says nothing about a real part's
+accuracy, noise or timing.
+
+To take the new part through the whole slice, give it a device description.
+[`devices/stm32-bmp280`](../devices/stm32-bmp280/device.yaml) is the reference
+node with a BMP280.
+
 ### On pull requests
 
 CI runs the slice for the reference device on every pull request that changes
@@ -171,7 +200,7 @@ field. Every field is required and unknown fields are rejected.
 | `node_id` | 16-byte node ID as 32 hex digits. Quote it so YAML keeps it a string. |
 | `target.chip` | LabWired chip manifest, relative to the repository root. |
 | `firmware.crate`, `firmware.features` | Workspace package and the Cargo features to build it with. |
-| `sensor.model` | `bme280`. |
+| `sensor.model` | `bme280` or `bmp280`. |
 | `sensor.bus`, `sensor.i2c_address` | LabWired peripheral ID of the sensor's I2C bus, for example `i2c1`, and its 7-bit address. |
 | `sensor.quantity`, `sensor.unit` | `temperature` in `celsius`, the only reading the wire protocol carries. |
 | `sensor.valid_range.min`, `.max` | Plausible readings in `sensor.unit`; `min` is below `max`, both within ±327.67. |
@@ -234,7 +263,7 @@ sharing state ([`crates/node-faults`](../crates/node-faults/src/lib.rs)).
 
 | Firmware crate | Chip | Sensor wiring | Field link |
 | --- | --- | --- | --- |
-| `stm32-node` | `stm32f103rb` | BME280 on `i2c1` at `0x77` | `uart2`, 115200 baud, `PA2`/`PA3` |
+| `stm32-node` | `stm32f103rb` | BME280 or BMP280 on `i2c1` at `0x77` | `uart2`, 115200 baud, `PA2`/`PA3` |
 
 `device-check` and the firmware build reject anything else and name the field
 and the supported values. The LabWired chips below are the likely next ones,
@@ -314,5 +343,5 @@ A review of LabWired's features on 2026-12-28 added these cards.
 | Card | Task | Depends on | Done check |
 | --- | --- | --- | --- |
 | S1-14 | [MCP server](#connect-a-coding-agent) so coding agents can run the slice and read its run log | S1-11 | `python3 bench/check-mcp.py` gets 8 of 8 checks and every run log step back; a coding agent does the same with only the server's tools. |
-| S1-15 | Slice result and run log as a comment on every pull request | S1-14 | A pull request shows one comment with the eight checks and the run log, updated by each push; a failing slice shows which check failed. |
-| S1-16 | Swap a part: the same firmware against a second sensor setup, and a comparison of the two runs | S1-14 | One command runs one firmware file against two sensor setups and reports what differs; a setup the firmware cannot read is reported as such. |
+| S1-15 | [Slice result and run log](#on-pull-requests) as a comment on every pull request | S1-14 | A pull request shows one comment with the eight checks and the run log, updated by each push; a failing slice shows which check failed. |
+| S1-16 | [Swap a part](#swap-a-sensor): the same firmware against a second sensor setup, and a comparison of the two runs | S1-14 | One command runs one firmware file against two sensor setups and reports what differs; a setup the firmware cannot read is reported as such. |
