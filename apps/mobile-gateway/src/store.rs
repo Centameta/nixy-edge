@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use turso::{Builder, Connection, Database};
+use wire_protocol::{NodeId, Reading, RecordId};
 
 /// Schema version recorded in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -246,6 +247,21 @@ pub struct ConfigStateRow {
     pub applied_interval_ms: Option<i64>,
     /// When this row was last updated, in Unix milliseconds.
     pub updated_at_ms: i64,
+}
+
+/// Aggregate counters and timestamps reported by `GET /api/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordStats {
+    /// Rows still waiting for upload (`acked_at_ms IS NULL`).
+    pub pending: usize,
+    /// Acked rows retained as local history.
+    pub uploaded: usize,
+    /// All retained rows (pending plus uploaded history).
+    pub history: usize,
+    /// Latest `received_at_ms`, or `None` when no rows are retained.
+    pub last_received_at_ms: Option<i64>,
+    /// Latest `acked_at_ms`, or `None` when no row has been acked.
+    pub last_ack_at_ms: Option<i64>,
 }
 
 /// Error returned by [`Store`] operations.
@@ -893,6 +909,123 @@ impl Store {
         usize::try_from(bytes).map_err(|_| StoreError::CorruptRow {
             path: self.path.clone(),
             column: "live_payload_bytes",
+        })
+    }
+
+    /// Returns the most recent `limit` stored readings in ascending `seq`
+    /// order.
+    ///
+    /// The result is the tail of the insertion order across pending and acked
+    /// rows: with five stored rows, `recent_readings(2)` returns rows four and
+    /// five, oldest first. A `limit` larger than the row count returns every
+    /// row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or length.
+    pub async fn recent_readings(&self, limit: usize) -> Result<Vec<Reading>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT node_id, record_id, temperature_centi_c FROM records ORDER BY seq DESC LIMIT ?1",
+                (limit,),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut readings = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        {
+            let temperature = integer(&row, 2, &self.path, "temperature_centi_c")?;
+            readings.push(Reading {
+                node: NodeId(blob_id(&row, 0, &self.path, "node_id")?),
+                record: RecordId(blob_id(&row, 1, &self.path, "record_id")?),
+                temperature_centi_c: i16::try_from(temperature).map_err(|_| {
+                    StoreError::CorruptRow {
+                        path: self.path.clone(),
+                        column: "temperature_centi_c",
+                    }
+                })?,
+            });
+        }
+        readings.reverse();
+        Ok(readings)
+    }
+
+    /// Returns the distinct node IDs present in the `records` table, sorted by
+    /// their 16 raw bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored node ID is not 16 bytes.
+    pub async fn record_nodes(&self) -> Result<Vec<[u8; 16]>, StoreError> {
+        let mut rows = self
+            .conn
+            .query("SELECT DISTINCT node_id FROM records ORDER BY node_id", ())
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut nodes = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        {
+            nodes.push(blob_id(&row, 0, &self.path, "node_id")?);
+        }
+        Ok(nodes)
+    }
+
+    /// Returns the aggregate counters and timestamps for the retained records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored count or timestamp cannot be
+    /// represented.
+    pub async fn record_stats(&self) -> Result<RecordStats, StoreError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT \
+                   COALESCE(SUM(CASE WHEN acked_at_ms IS NULL THEN 1 ELSE 0 END), 0), \
+                   COALESCE(SUM(CASE WHEN acked_at_ms IS NOT NULL THEN 1 ELSE 0 END), 0), \
+                   COUNT(*), \
+                   MAX(received_at_ms), \
+                   MAX(acked_at_ms) \
+                 FROM records",
+                (),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        else {
+            return Err(StoreError::CorruptRow {
+                path: self.path.clone(),
+                column: "record_stats",
+            });
+        };
+        let count = |index: usize, column: &'static str| -> Result<usize, StoreError> {
+            let value = integer(&row, index, &self.path, column)?;
+            usize::try_from(value).map_err(|_| StoreError::CorruptRow {
+                path: self.path.clone(),
+                column,
+            })
+        };
+        Ok(RecordStats {
+            pending: count(0, "pending_count")?,
+            uploaded: count(1, "uploaded_count")?,
+            history: count(2, "history_count")?,
+            last_received_at_ms: optional_integer(&row, 3, &self.path, "last_received_at_ms")?,
+            last_ack_at_ms: optional_integer(&row, 4, &self.path, "last_ack_at_ms")?,
         })
     }
 

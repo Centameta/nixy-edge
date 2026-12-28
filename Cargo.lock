@@ -3244,8 +3244,12 @@ dependencies = [
 name = "mobile-gateway"
 version = "0.2.0"
 dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tower-http",
  "turso",
  "wire-protocol",
  "zenoh",

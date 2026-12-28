@@ -29,8 +29,53 @@ Startup logs:
 - `Mobile gateway relaying node telemetry through store <path> (pending=<n>, history=<m>, batch_max=<k>)`
 - `Mobile gateway HTTP API listening on <addr>`
 
-The HTTP API and PWA static serving arrive in M3-6; this binary validates and
-prints the loopback bind address.
+## HTTP API and PWA static serving (`src/http.rs`)
+
+The binary serves the loopback HTTP API on the parsed address (non-loopback
+addresses are rejected before binding) and serves the built PWA from
+`--ui-dir` through `ServeDir`. Startup fails immediately, naming the resolved
+path, when `<ui-dir>/index.html` is missing.
+
+All JSON API responses carry `Cache-Control: no-store` and the API `schema` is
+`1`:
+
+- `GET /api/status` →
+  `{"schema":1,"uplink":"online"|"offline","pending":N,"uploaded":N,"history":N,"nodes":["<32 hex>",...],"last_ack_at_ms":null|int,"last_received_at_ms":null|int,"caps":{"store_max_rows":...,"store_max_bytes":...,"history_max_rows":...,"history_max_bytes":...}}`.
+  `pending` counts rows with `acked_at_ms IS NULL`; `uploaded` counts acked
+  rows retained as history; `history` is all retained rows; `nodes` are the
+  distinct stored record nodes as sorted 32-hex strings; `uplink` is `online`
+  while the last successful server reply is under 5 s old and `offline`
+  otherwise (starting `offline`).
+- `GET /api/readings` → JSON array of `Reading` (`node`, `record`,
+  `temperature_centi_c`), the last 128 retained rows in ascending `seq` order,
+  with `x-local-status: waiting|live|stale` (5 s since the last new local
+  commit, same freshness rule as the fleet API).
+- `GET /api/config` →
+  `{"schema":1,"nodes":[{"node":[16 ints],"desired":{"revision":N,"interval_ms":M}|null,"applied":{"revision":N,"interval_ms":M}|null,"requests":[{"revision":N,"base_revision":B,"interval_ms":M,"state":"pending|accepted|rejected_stale|invalid","detail":"...","created_at_ms":...,"updated_at_ms":...}]}]}`.
+  Nodes are the sorted union of store nodes, config cache nodes, and request
+  nodes.
+- `POST /api/config/request` → body
+  `{"node":[16 ints],"interval_ms":u32,"revision":u32|null,"base_revision":u32|null}`.
+  Validates node length 16, `interval_ms > 0`, optional `revision > 0`, and
+  optional `base_revision >= 0` (400 otherwise). When omitted, `base_revision`
+  defaults to the cached desired revision for the node (0 if none) and
+  `revision` defaults to `max(base_revision, cached applied revision) + 1`
+  (400 on u32 overflow). Stores a `pending` request row and returns `202` with
+  the request row (`id`, `node`, `base_revision`, `revision`, `interval_ms`,
+  `state`, `detail`, `created_at_ms`, `updated_at_ms`).
+- `GET /` and static assets → `ServeDir` over `--ui-dir` (the PWA dist).
+
+## Config cache subscriptions
+
+The binary subscribes to `bench/nodes/config` (v1 `DesiredConfig`) and
+`bench/nodes/config-applied` (v1 `AppliedConfig`) and updates `config_state`
+through `record_desired_config` / `record_applied_config`. An incoming revision
+updates the cache only when it is greater than or equal to the cached revision
+for that node; older revisions are ignored and logged
+`Ignoring stale <desired|applied> config ...`. Invalid frames and
+non-config messages are logged and dropped. The cache survives restarts in the
+store file, so `/api/config` can show the last known desired/applied state
+while offline.
 
 ## Ingest
 
@@ -64,7 +109,7 @@ timeout. The fleet server commits each reading before replying with a version-2
 - Every pending row is retried after a restart.
 - `UplinkStatus` tracks the last successful server reply: the `uplink` state is
   `online` while that reply is under 5 s old and `offline` otherwise (starting
-  `offline`). The HTTP `/api/status` endpoint added in M3-6 reads this state.
+  `offline`). `GET /api/status` reads this state.
 
 ## Store (`src/store.rs`)
 
@@ -108,5 +153,10 @@ timeout. The fleet server commits each reading before replying with a version-2
   the cached revision/interval only when the incoming revision is greater
   than or equal to the cached one; `config_state` / `config_state_for` read
   the last known state for offline display.
+- **API queries:** `recent_readings(limit)` returns the last `limit` stored
+  readings (pending and acked) in ascending `seq` order, `record_nodes()`
+  lists distinct record nodes sorted by bytes, and `record_stats()` returns
+  the pending/uploaded/history counts plus the last received and acked
+  timestamps for `GET /api/status`.
 
 Tests: `cargo test --locked -p mobile-gateway`.
