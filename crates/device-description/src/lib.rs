@@ -104,12 +104,14 @@ pub struct Sensor {
     pub valid_range: ValidRange,
 }
 
-/// Supported sensor parts.
-#[derive(Debug, Deserialize)]
+/// Supported sensor parts. `stm32-node` reads either with the same driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SensorModel {
-    /// Bosch BME280.
+    /// Bosch BME280: temperature, pressure and humidity.
     Bme280,
+    /// Bosch BMP280: temperature and pressure.
+    Bmp280,
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,10 +240,32 @@ impl Device {
     }
 }
 
+impl Sensor {
+    /// Put another part in this one's place, on the same bus.
+    ///
+    /// The firmware may not support the new wiring;
+    /// [`Device::firmware_support`] tells.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `i2c_address` is not a usable address.
+    pub fn swap(&mut self, model: SensorModel, i2c_address: u8) -> Result<(), String> {
+        check_i2c_address(i2c_address)?;
+        self.model = model;
+        self.i2c_address = i2c_address;
+        Ok(())
+    }
+}
+
 impl ValidRange {
     /// Middle of the range.
     pub fn midpoint(&self) -> f64 {
-        f64::midpoint(self.min, self.max)
+        self.at(0.5)
+    }
+
+    /// Point in the range, from 0 for its lowest to 1 for its highest value.
+    pub fn at(&self, fraction: f64) -> f64 {
+        self.min + (self.max - self.min) * fraction
     }
 
     /// Lowest and highest reading in hundredths, as telemetry carries them.
@@ -286,6 +310,7 @@ impl SensorModel {
     pub fn labwired_type(&self) -> &'static str {
         match self {
             Self::Bme280 => "bme280",
+            Self::Bmp280 => "bmp280",
         }
     }
 }

@@ -29,6 +29,7 @@ bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
 python3 bench/check-mcp.py
+bash bench/check-swap.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -181,6 +182,10 @@ in `GET /faults` and once on the dashboard rendered from the running server,
 with no extras, and the temperature shown must be one from `/readings`. It
 takes about 25 seconds with the reference device and needs the same browser.
 The time limits suit reporting intervals from 200 ms to 3 s.
+
+`bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
+twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
+wrong address must be reported as unreadable.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte

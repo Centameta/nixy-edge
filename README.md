@@ -56,7 +56,7 @@ hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-capacity.sh, check-batch.sh, check-restart.sh)
+bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```

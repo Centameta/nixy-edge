@@ -6,6 +6,7 @@ mod report;
 mod run_log;
 mod sim_config;
 mod slice;
+mod swap;
 
 use std::{
     error::Error,
@@ -24,7 +25,8 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
-    slice-report [run ID] | mcp>, \
+    slice-report [run ID] | mcp | \
+    swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>]>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -449,6 +451,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             report::print(&root, &run_id)
         }
         ["slice-report", run_id] => report::print(&root, run_id),
+        ["swap-sensor", args @ ..] => {
+            let reference = root.join(REFERENCE_DEVICE);
+            let options = swap::Options::parse(args, &reference.to_string_lossy())
+                .map_err(|error| format!("{error}; {USAGE}"))?;
+            if !swap::run(&root, &options)? {
+                return Err("the firmware does not work the same with the new sensor".into());
+            }
+            Ok(())
+        }
         ["mcp"] => mcp::serve(&root),
         ["slice", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);

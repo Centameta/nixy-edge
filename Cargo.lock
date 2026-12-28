@@ -2739,6 +2739,7 @@ dependencies = [
  "labwired-loader",
  "node-faults",
  "serde_json",
+ "wire-protocol",
 ]
 
 [[package]]

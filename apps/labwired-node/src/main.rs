@@ -4,8 +4,12 @@
 //! The firmware, chip and sensor are modeled; the bytes on the field link are
 //! the ones the firmware writes to its UART. Lines from the gateway go back
 //! into the firmware's receiver.
+//!
+//! With `--sweep` it runs without a gateway and as fast as it can instead, and
+//! records what the firmware reports at several sensor temperatures.
 
 mod simulation;
+mod sweep;
 
 use std::{
     error::Error,
@@ -24,7 +28,8 @@ use simulation::Simulation;
 
 const USAGE: &str = "usage: labwired-node --build <directory> --field-link-out <path> \
     --field-link-in <path> [--faults <scenario.yaml> --fault-log <path>], \
-    where build is the output of cargo xtask device-build";
+    where build is the output of cargo xtask device-build; \
+    or: labwired-node --build <directory> --sweep <path>";
 /// Simulated time between exchanges with the field link.
 const SLICE: Duration = Duration::from_millis(5);
 /// Lag behind real time that is worth a warning.
@@ -137,15 +142,21 @@ fn open(options: &mut OpenOptions, path: &Path) -> Result<File, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn run(config: &Config) -> Result<(), Box<dyn Error>> {
-    let device = Device::read(&config.build.join("device.yaml"))?;
+/// Load a directory that `cargo xtask device-build` wrote.
+fn load(build: &Path) -> Result<(Device, Simulation), Box<dyn Error>> {
+    let device = Device::read(&build.join("device.yaml"))?;
     let support = device.firmware_support(Path::new("."))?;
-    let mut simulation = Simulation::new(
-        &config.build.join("system.yaml"),
-        &config.build.join("firmware.elf"),
+    let simulation = Simulation::new(
+        &build.join("system.yaml"),
+        &build.join("firmware.elf"),
         &device.field_link.peripheral,
         support.core_hz,
     )?;
+    Ok((device, simulation))
+}
+
+fn run(config: &Config) -> Result<(), Box<dyn Error>> {
+    let (device, mut simulation) = load(&config.build)?;
     let temperature = device.sensor.valid_range.midpoint();
     simulation.set_temperature(temperature)?;
 
@@ -192,9 +203,15 @@ fn run(config: &Config) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let result = parse_config(std::env::args().skip(1))
-        .map_err(Into::into)
-        .and_then(|config| run(&config));
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = if let ["--build", build, "--sweep", out] = args[..] {
+        sweep::run(Path::new(build), Path::new(out))
+    } else {
+        parse_config(args.into_iter().map(str::to_owned))
+            .map_err(Into::into)
+            .and_then(|config| run(&config))
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
