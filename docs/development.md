@@ -30,6 +30,7 @@ bash bench/check-replay.sh
 bash bench/check-field-link.sh
 bash bench/check-sim-link.sh
 bash bench/check-dashboard.sh
+bash bench/check-faults.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -170,6 +171,13 @@ responses in `bench/fixtures/dashboard`, renders it in headless Chrome or
 Chromium, and requires the latest temperature and every fault ID in the
 rendered page. It needs `python3` and a browser: it uses `$CHROME`, or the
 first of `google-chrome` and `chromium` on the `PATH`.
+
+`bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
+faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
+in `GET /faults` and once on the dashboard rendered from the running server,
+with no extras, and the temperature shown must be one from `/readings`. It
+takes about 25 seconds with the reference device and needs the same browser.
+The time limits suit reporting intervals from 200 ms to 3 s.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte
