@@ -1,0 +1,35 @@
+# Mobile phone deployment (hardware-gated)
+
+Own the phone-side deployment of `apps/mobile-gateway` and the
+`apps/mobile-ui` PWA on a physical Android phone. The container-verifiable M3
+slice (M3-1..M3-13) is checked without hardware; the procedures below need an
+Android phone, Termux, Chrome, and the Pi gateway and fleet server on the same
+LAN.
+
+The exact hardware, procedures, and values to record are in the
+[M3 mobile gateway plan](../../docs/m3-mobile-gateway.md#6-physical-phone-validation-hardware-gated):
+
+- [§6.1 Phone install, PWA, LAN sync, background limits, battery (M3-H1)](../../docs/m3-mobile-gateway.md#61-phone-install-pwa-lan-sync-background-limits-battery-m3-h1)
+- [§6.2 Real radio, BLE/GPS/battery measurements (M3-H2)](../../docs/m3-mobile-gateway.md#62-real-radio-blegpsbattery-measurements-m3-h2)
+
+## Physical validation (M3-H1)
+
+Not yet recorded — hardware-gated. Append the M3-H1 run here with the date,
+commit SHA, phone model/Android version/kernel, Termux and `rustc` versions,
+binary SHA-256, PWA install result, LAN sync/dedupe evidence, offline/online
+and restart results, config-conflict result, background/Doze and battery
+measurements, and log excerpts. Record what failed or was not observed
+honestly; do not claim background reliability if Android kills the process.
+
+## Physical measurements (M3-H2)
+
+Not yet recorded — hardware-gated. Append the M3-H2 run here with the date,
+commit SHA, device details, radio/link up-down and reconnect timings, BLE
+scan availability and required permissions, GPS/battery reading availability,
+and the explicit list of behaviours not claimed by M3 (no BLE link, no GPS or
+phone-as-source collection, no wire-protocol change).
+
+Physical evidence stays in these sections only and is never mixed into the
+container results in the [M3 plan](../../docs/m3-mobile-gateway.md) or the
+bench checks. Simulated checks never qualify a phone, its radio, its battery,
+or mobile OS background behaviour.

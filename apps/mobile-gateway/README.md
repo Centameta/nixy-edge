@@ -196,4 +196,15 @@ A parsed config reply also refreshes the shared uplink freshness state read by
   the pending/uploaded/history counts plus the last received and acked
   timestamps for `GET /api/status`.
 
-Tests: `cargo test --locked -p mobile-gateway`.
+## Checks
+
+```sh
+cargo test --locked -p mobile-gateway
+bash bench/check-mobile-gateway.sh
+bash bench/check-mobile-dedupe.sh
+bash bench/check-mobile-config.sh
+cargo fmt --all --check
+```
+
+The three bench checks need `apps/mobile-ui/dist` built first with
+`(cd apps/mobile-ui && trunk build --locked)`.

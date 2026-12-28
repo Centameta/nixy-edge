@@ -15,7 +15,9 @@ cargo build --locked -p mobile-ui --target wasm32-unknown-unknown --features bro
 ```
 
 `dist/` is the deployable app shell; serve it on the same origin as
-`mobile-gateway` and open it in a browser.
+`mobile-gateway` and open it in a browser. Physical phone install and
+validation are hardware-gated; see
+[hosts/mobile/README.md](../../hosts/mobile/README.md).
 
 ## PWA
 
@@ -32,6 +34,11 @@ bundles, so the whole directory is deployable as-is.
 
 ```sh
 cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
+(cd apps/mobile-ui && trunk build --locked)
+bash bench/check-mobile-ui.sh
 cargo test --workspace --locked
 cargo fmt --all --check
 ```
+
+`bench/check-mobile-ui.sh` renders the built `dist/` against the fixture API in
+headless Chrome or Chromium; set `CHROME` when no browser is on the `PATH`.
