@@ -9,9 +9,9 @@ simulated sensor node -> gateway -> fleet server -> dashboard
 
 One agent, using only this repository, rebuilds the chain from scratch with one
 command. Every injected fault shows on the dashboard as detected, and the run
-log shows no human step. This file is the working plan for S1; the M1 and M2
-milestones in [the architecture guide](architecture.md#milestones) keep their
-names and scope.
+log shows no human step. The M1 and M2 milestones in
+[the architecture guide](architecture.md#milestones) keep their names and
+scope.
 
 S1 proves logic and workflow. It does not prove radio behaviour, timing
 jitter, power draw, sensor accuracy, or that a physical device works.
@@ -51,6 +51,23 @@ Each run writes `target/slice-runs/<run_id>/`:
 | `<step>-<name>.log` | Output of each step. |
 | `device/` | The firmware, manifest and description that `device-build` wrote. |
 
+### Add a device
+
+1. Copy `devices/stm32-bme280/` to `devices/<name>/` and edit `device.yaml`.
+   Give it its own `name` and `node_id`. The chip and wiring must be a
+   [supported target](#supported-targets).
+2. Choose `reporting.interval_ms` from 200 to 3000. The bench time limits do
+   not fit other intervals. The simulated sensor reads the middle of
+   `sensor.valid_range`, and the firmware sends only -40 to 85 °C.
+3. Run the slice with it:
+
+   ```sh
+   NIXY_AGENT=<profile> NIXY_TASK=<card> cargo xtask slice --clean --device devices/<name>/device.yaml
+   ```
+
+Nothing else changes: the firmware, manifests, detection limits and checks all
+come from the description.
+
 ## Status against the milestone checks
 
 `pass` means a repeatable command in this repository proves the check.
@@ -70,8 +87,8 @@ Each run writes `target/slice-runs/<run_id>/`:
 The fault types are a dropped message, an out-of-range reading, a node that
 goes silent, and a delayed message.
 
-When S1 started, at `8c133da5`, M2-1 to M2-11 are merged and M2-12 (docs close-out) is
-open. The hardware cards M2-13 to M2-16 stay held until S1 closes.
+When S1 started, at `8c133da5`, M2-1 to M2-11 were merged and M2-12 (docs
+close-out) was open. The hardware cards M2-13 to M2-16 stay held until S1 closes.
 
 ## Owner decisions (2026-12-27)
 
