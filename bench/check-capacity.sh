@@ -202,7 +202,7 @@ run_variant() {
     # handling frames that were already published.
     kill "$node_pid" 2>/dev/null || true
     wait "$node_pid" 2>/dev/null || true
-    sleep 0.3
+    wait_log_quiet gateway1
     require_alive "$gateway1_pid" edge-gateway
 
     spooled_records gateway1 > "$logs/$name-spooled.ids"
