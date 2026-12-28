@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use node_faults::{Fault, FaultKind};
-use rusqlite::{Connection, OptionalExtension, params, types::Type};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Type};
 use wire_protocol::{NodeId, Reading, RecordId};
 
 /// Ordered schema migrations loaded at compile time.
@@ -25,6 +25,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0001_readings.sql"),
     ),
     ("0002_faults", include_str!("../migrations/0002_faults.sql")),
+    (
+        "0003_configs",
+        include_str!("../migrations/0003_configs.sql"),
+    ),
 ];
 
 /// Busy timeout for SQLite lock contention, in milliseconds.
@@ -38,6 +42,69 @@ pub enum IngestOutcome {
     /// A row with the same node and record IDs already existed; nothing
     /// changed.
     Duplicate,
+}
+
+/// Desired reporting configuration for a node: what the cloud (or an
+/// accepted phone request) last asked the node to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredConfig {
+    /// Target node.
+    pub node: NodeId,
+    /// Positive revision number assigned by the configuration authority.
+    pub revision: u32,
+    /// Positive reporting interval in milliseconds.
+    pub interval_ms: u32,
+    /// When the desired config was requested, in milliseconds since the
+    /// epoch.
+    pub requested_at_ms: i64,
+}
+
+/// Reporting configuration confirmed as applied by the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedConfig {
+    /// Confirming node.
+    pub node: NodeId,
+    /// Applied revision.
+    pub revision: u32,
+    /// Applied reporting interval in milliseconds.
+    pub interval_ms: u32,
+    /// When the node confirmed application, in milliseconds since the
+    /// epoch.
+    pub applied_at_ms: i64,
+}
+
+/// Why [`Storage::request_desired`] rejected a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// `base_revision` did not match the current desired revision (0 when
+    /// absent).
+    BaseMismatch,
+    /// `revision` was not newer than `max(current desired, current
+    /// applied)`.
+    RevisionNotNewer,
+}
+
+/// Outcome of [`Storage::request_desired`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesiredResult {
+    /// The desired config was accepted and durably upserted. `desired` is
+    /// the new row and `applied` is the current applied snapshot.
+    Accepted {
+        /// The accepted (upserted) desired config.
+        desired: DesiredConfig,
+        /// The applied config snapshot at request time.
+        applied: Option<AppliedConfig>,
+    },
+    /// The request was rejected; no write happened. `desired` and
+    /// `applied` are the current snapshots.
+    Rejected {
+        /// Why the request was rejected.
+        reason: RejectReason,
+        /// The current desired config snapshot, if any.
+        desired: Option<DesiredConfig>,
+        /// The current applied config snapshot, if any.
+        applied: Option<AppliedConfig>,
+    },
 }
 
 /// Error returned by [`Storage`] operations.
@@ -381,6 +448,289 @@ impl Storage {
         Ok(faults)
     }
 
+    /// Atomically requests a desired configuration for `node`.
+    ///
+    /// The whole check-and-write runs in one `BEGIN IMMEDIATE` transaction:
+    /// the request is accepted only when `base_revision` (when `Some`) equals
+    /// the current desired revision (0 when absent) **and** `revision` is
+    /// greater than `max(current desired revision, current applied
+    /// revision)`. On acceptance the desired config is upserted and committed.
+    /// On rejection nothing is written and the result carries the current
+    /// desired/applied snapshot plus the reject reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the transaction or a statement
+    /// fails.
+    pub fn request_desired(
+        &mut self,
+        node: NodeId,
+        base_revision: Option<u32>,
+        revision: u32,
+        interval_ms: u32,
+        now_ms: i64,
+    ) -> Result<DesiredResult, StorageError> {
+        let path = self.path.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let desired = tx
+            .query_row(
+                "SELECT node_id, revision, interval_ms, requested_at_ms
+                 FROM desired_configs
+                 WHERE node_id = ?1",
+                [node.0],
+                |row| {
+                    Ok(DesiredConfig {
+                        node: NodeId(row.get(0)?),
+                        revision: row.get(1)?,
+                        interval_ms: row.get(2)?,
+                        requested_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let applied = tx
+            .query_row(
+                "SELECT node_id, revision, interval_ms, applied_at_ms
+                 FROM applied_configs
+                 WHERE node_id = ?1",
+                [node.0],
+                |row| {
+                    Ok(AppliedConfig {
+                        node: NodeId(row.get(0)?),
+                        revision: row.get(1)?,
+                        interval_ms: row.get(2)?,
+                        applied_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let desired_rev = desired.as_ref().map(|c| c.revision).unwrap_or(0);
+        let applied_rev = applied.as_ref().map(|c| c.revision).unwrap_or(0);
+        let max_current = desired_rev.max(applied_rev);
+
+        if base_revision.is_some_and(|base| base != desired_rev) {
+            tx.rollback().map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+            return Ok(DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                desired,
+                applied,
+            });
+        }
+        if revision <= max_current {
+            tx.rollback().map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+            return Ok(DesiredResult::Rejected {
+                reason: RejectReason::RevisionNotNewer,
+                desired,
+                applied,
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO desired_configs (node_id, revision, interval_ms, requested_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (node_id) DO UPDATE SET
+                 revision = excluded.revision,
+                 interval_ms = excluded.interval_ms,
+                 requested_at_ms = excluded.requested_at_ms",
+            params![node.0, revision, interval_ms, now_ms],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(DesiredResult::Accepted {
+            desired: DesiredConfig {
+                node,
+                revision,
+                interval_ms,
+                requested_at_ms: now_ms,
+            },
+            applied,
+        })
+    }
+
+    /// Upserts the applied configuration for `node` only when `revision` is
+    /// newer than the stored applied revision, or when no row exists yet.
+    ///
+    /// Returns `true` when the applied config was inserted or updated, `false`
+    /// when `revision` is equal to or older than the stored one (a duplicate
+    /// no-op).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the transaction or a statement
+    /// fails.
+    pub fn record_applied(
+        &mut self,
+        node: NodeId,
+        revision: u32,
+        interval_ms: u32,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let path = self.path.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let current: Option<u32> = tx
+            .query_row(
+                "SELECT revision FROM applied_configs WHERE node_id = ?1",
+                [node.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        if let Some(previous) = current
+            && revision <= previous
+        {
+            tx.rollback().map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO applied_configs (node_id, revision, interval_ms, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (node_id) DO UPDATE SET
+                 revision = excluded.revision,
+                 interval_ms = excluded.interval_ms,
+                 applied_at_ms = excluded.applied_at_ms",
+            params![node.0, revision, interval_ms, now_ms],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(true)
+    }
+
+    /// Returns all desired configs, ordered by node id. Loads at
+    /// fleet-server startup alongside [`Storage::open`].
+    pub fn desired_configs(&self) -> Result<Vec<DesiredConfig>, StorageError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT node_id, revision, interval_ms, requested_at_ms
+                 FROM desired_configs
+                 ORDER BY node_id",
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(DesiredConfig {
+                    node: NodeId(row.get(0)?),
+                    revision: row.get(1)?,
+                    interval_ms: row.get(2)?,
+                    requested_at_ms: row.get(3)?,
+                })
+            })
+            .map_err(|source| self.sqlite_error(source))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Returns all applied configs, ordered by node id. Loads at
+    /// fleet-server startup alongside [`Storage::open`].
+    pub fn applied_configs(&self) -> Result<Vec<AppliedConfig>, StorageError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT node_id, revision, interval_ms, applied_at_ms
+                 FROM applied_configs
+                 ORDER BY node_id",
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(AppliedConfig {
+                    node: NodeId(row.get(0)?),
+                    revision: row.get(1)?,
+                    interval_ms: row.get(2)?,
+                    applied_at_ms: row.get(3)?,
+                })
+            })
+            .map_err(|source| self.sqlite_error(source))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Returns the desired config for `node`, if any.
+    pub fn desired_config(&self, node: NodeId) -> Result<Option<DesiredConfig>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT node_id, revision, interval_ms, requested_at_ms
+                 FROM desired_configs
+                 WHERE node_id = ?1",
+                [node.0],
+                |row| {
+                    Ok(DesiredConfig {
+                        node: NodeId(row.get(0)?),
+                        revision: row.get(1)?,
+                        interval_ms: row.get(2)?,
+                        requested_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Returns the applied config for `node`, if any.
+    pub fn applied_config(&self, node: NodeId) -> Result<Option<AppliedConfig>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT node_id, revision, interval_ms, applied_at_ms
+                 FROM applied_configs
+                 WHERE node_id = ?1",
+                [node.0],
+                |row| {
+                    Ok(AppliedConfig {
+                        node: NodeId(row.get(0)?),
+                        revision: row.get(1)?,
+                        interval_ms: row.get(2)?,
+                        applied_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
     fn configure(&self) -> Result<(), StorageError> {
         self.conn
             .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
@@ -457,7 +807,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open fresh store");
 
         assert!(path.exists());
-        assert_eq!(storage.schema_version().expect("schema version"), 2);
+        assert_eq!(storage.schema_version().expect("schema version"), 3);
         assert_eq!(storage.count().expect("count"), 0);
         assert!(storage.recent(10).expect("recent").is_empty());
         let index_count: i64 = storage
@@ -484,11 +834,11 @@ mod tests {
                 storage.ingest(stored, 1_000).expect("first ingest"),
                 IngestOutcome::Inserted
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 2);
+            assert_eq!(storage.schema_version().expect("schema version"), 3);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 2);
+        assert_eq!(reopened.schema_version().expect("schema version"), 3);
         assert_eq!(reopened.count().expect("count"), 1);
         assert_eq!(reopened.recent(10).expect("recent"), vec![stored]);
         assert_eq!(
@@ -561,7 +911,7 @@ mod tests {
         let path = store_path(&dir);
         {
             let conn = Connection::open(&path).expect("create raw database");
-            conn.pragma_update(None, "user_version", 3u32)
+            conn.pragma_update(None, "user_version", 4u32)
                 .expect("set newer schema version");
         }
 
@@ -574,8 +924,8 @@ mod tests {
                 supported,
             } => {
                 assert_eq!(error_path, &path);
-                assert_eq!(*found, 3);
-                assert_eq!(*supported, 2);
+                assert_eq!(*found, 4);
+                assert_eq!(*supported, 3);
             }
             other => panic!("expected UnsupportedSchema, got {other:?}"),
         }
@@ -585,11 +935,11 @@ mod tests {
             "message names path: {message}"
         );
         assert!(
-            message.contains("schema version 3"),
+            message.contains("schema version 4"),
             "message names found version: {message}"
         );
         assert!(
-            message.contains("supported version 2"),
+            message.contains("supported version 3"),
             "message names supported version: {message}"
         );
 
@@ -597,7 +947,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read version");
-        assert_eq!(version, 3, "failed open must not change user_version");
+        assert_eq!(version, 4, "failed open must not change user_version");
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'readings'",
@@ -743,5 +1093,304 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .expect("busy timeout");
         assert_eq!(busy_timeout, 5000);
+    }
+
+    fn config_node() -> NodeId {
+        NodeId([42; 16])
+    }
+
+    fn assert_accepted(result: DesiredResult, revision: u32) {
+        match result {
+            DesiredResult::Accepted { desired, .. } => {
+                assert_eq!(desired.revision, revision);
+            }
+            DesiredResult::Rejected { reason, .. } => {
+                panic!("unexpected rejection: {reason:?}")
+            }
+        }
+    }
+
+    fn assert_revision_not_newer(
+        storage: &mut Storage,
+        node: NodeId,
+        base: Option<u32>,
+        revision: u32,
+    ) {
+        let before_desired = storage.desired_config(node).expect("query");
+        let before_applied = storage.applied_config(node).expect("query");
+        match storage
+            .request_desired(node, base, revision, 1_000, 1_000)
+            .expect("request desired")
+        {
+            DesiredResult::Rejected {
+                reason: RejectReason::RevisionNotNewer,
+                desired,
+                applied,
+            } => {
+                assert_eq!(desired, before_desired);
+                assert_eq!(applied, before_applied);
+            }
+            DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                ..
+            } => panic!("unexpected base mismatch"),
+            DesiredResult::Accepted { .. } => panic!("expected RevisionNotNewer rejection"),
+        }
+    }
+
+    #[test]
+    fn request_desired_with_base_zero_matches_absent_desired() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_eq!(storage.schema_version().expect("schema version"), 3);
+
+        match storage
+            .request_desired(config_node(), Some(0), 1, 1000, 1_000)
+            .expect("request desired")
+        {
+            DesiredResult::Accepted { desired, applied } => {
+                assert_eq!(desired.revision, 1);
+                assert_eq!(desired.requested_at_ms, 1_000);
+                assert_eq!(applied, None);
+            }
+            DesiredResult::Rejected { reason, .. } => {
+                panic!("base 0 against absent desired must be accepted: {reason:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn request_desired_accepts_revision_newer_than_desired_and_applied() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        storage
+            .record_applied(config_node(), 3, 1000, 2_000)
+            .expect("seed applied");
+
+        assert_accepted(
+            storage
+                .request_desired(config_node(), None, 4, 2000, 3_000)
+                .expect("request desired"),
+            4,
+        );
+
+        let rows = storage.desired_configs().expect("desired configs");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].revision, 4);
+        assert_eq!(rows[0].interval_ms, 2000);
+        assert_eq!(rows[0].requested_at_ms, 3_000);
+        assert_eq!(
+            storage.applied_configs().expect("applied configs"),
+            vec![AppliedConfig {
+                node: config_node(),
+                revision: 3,
+                interval_ms: 1000,
+                applied_at_ms: 2_000,
+            }]
+        );
+    }
+
+    #[test]
+    fn request_desired_rejects_base_mismatch_without_writing() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_accepted(
+            storage
+                .request_desired(config_node(), None, 5, 1000, 1_000)
+                .expect("request desired"),
+            5,
+        );
+
+        match storage
+            .request_desired(config_node(), Some(4), 6, 2000, 2_000)
+            .expect("request desired")
+        {
+            DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                desired,
+                applied,
+            } => {
+                assert_eq!(desired.map(|c| c.revision), Some(5));
+                assert_eq!(applied, None);
+            }
+            other => panic!("expected base mismatch rejection, got {other:?}"),
+        }
+
+        // No write happened.
+        let desired = storage.desired_config(config_node()).expect("query");
+        assert_eq!(
+            desired.map(|c| (c.revision, c.interval_ms, c.requested_at_ms)),
+            Some((5, 1000, 1_000))
+        );
+        assert_eq!(
+            storage.applied_configs().expect("query"),
+            Vec::<AppliedConfig>::new()
+        );
+    }
+
+    #[test]
+    fn request_desired_rejects_stale_revisions() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_accepted(
+            storage
+                .request_desired(config_node(), None, 5, 1000, 1_000)
+                .expect("request desired"),
+            5,
+        );
+        assert!(
+            storage
+                .record_applied(config_node(), 3, 1000, 2_000)
+                .expect("record applied")
+        );
+
+        // Equal to max(desired, applied) is not newer.
+        assert_revision_not_newer(&mut storage, config_node(), Some(5), 5);
+        // Older than max(desired, applied).
+        assert_revision_not_newer(&mut storage, config_node(), None, 4);
+
+        // Newer than both: accepted, applied snapshot carried along.
+        assert_accepted(
+            storage
+                .request_desired(config_node(), Some(5), 6, 3000, 3_000)
+                .expect("request desired"),
+            6,
+        );
+        assert_eq!(
+            storage
+                .applied_config(config_node())
+                .expect("query")
+                .map(|c| c.revision),
+            Some(3)
+        );
+
+        // Once applied (8) is ahead of desired (6), desired must beat it too.
+        assert!(
+            storage
+                .record_applied(config_node(), 8, 1000, 4_000)
+                .expect("record applied")
+        );
+        assert_revision_not_newer(&mut storage, config_node(), Some(6), 7);
+
+        assert_accepted(
+            storage
+                .request_desired(config_node(), Some(6), 9, 5000, 5_000)
+                .expect("request desired"),
+            9,
+        );
+    }
+
+    #[test]
+    fn record_applied_upserts_newer_only() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+
+        assert!(
+            storage
+                .record_applied(config_node(), 3, 1000, 1_000)
+                .expect("first")
+        );
+        assert!(
+            !storage
+                .record_applied(config_node(), 3, 2000, 2_000)
+                .expect("equal is no-op")
+        );
+        assert!(
+            !storage
+                .record_applied(config_node(), 2, 3000, 3_000)
+                .expect("older is no-op")
+        );
+        assert!(
+            storage
+                .record_applied(config_node(), 5, 4000, 4_000)
+                .expect("newer updates")
+        );
+
+        let applied = storage
+            .applied_config(config_node())
+            .expect("query")
+            .expect("row");
+        assert_eq!(applied.revision, 5);
+        assert_eq!(applied.interval_ms, 4000);
+        assert_eq!(applied.applied_at_ms, 4_000);
+        assert_eq!(storage.applied_configs().expect("all"), vec![applied]);
+    }
+
+    #[test]
+    fn desired_and_applied_survive_reopen() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        {
+            let mut storage = Storage::open(&path).expect("open fresh store");
+            assert_accepted(
+                storage
+                    .request_desired(config_node(), None, 2, 1000, 1_000)
+                    .expect("request desired"),
+                2,
+            );
+            assert!(
+                storage
+                    .record_applied(config_node(), 2, 1000, 2_000)
+                    .expect("record applied")
+            );
+        }
+
+        let reopened = Storage::open(&path).expect("reopen store");
+        assert_eq!(reopened.schema_version().expect("schema version"), 3);
+        assert_eq!(
+            reopened
+                .desired_config(config_node())
+                .expect("query")
+                .map(|c| c.revision),
+            Some(2)
+        );
+        assert_eq!(
+            reopened
+                .applied_config(config_node())
+                .expect("query")
+                .map(|c| c.revision),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn config_tables_exist_at_schema_version_3_with_checks() {
+        let dir = TempDir::new().expect("create temp dir");
+        let storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_eq!(storage.schema_version().expect("schema version"), 3);
+
+        let count: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('desired_configs', 'applied_configs')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table lookup");
+        assert_eq!(count, 2);
+
+        // revision must be positive.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO desired_configs (node_id, revision, interval_ms, requested_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                    params![config_node().0, 0, 1000, 1],
+                )
+                .is_err()
+        );
+        // node_id must be exactly 16 bytes.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO desired_configs (node_id, revision, interval_ms, requested_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                    params![vec![1u8; 15], 1, 1000, 1],
+                )
+                .is_err()
+        );
     }
 }
