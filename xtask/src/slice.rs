@@ -255,6 +255,15 @@ pub fn run_dir(root: &Path, run_id: &str) -> Result<PathBuf, String> {
     Ok(root.join(RUNS).join(run_id))
 }
 
+/// Directory of a run that has started.
+pub fn existing_run(root: &Path, run_id: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = run_dir(root, run_id)?;
+    if !dir.is_dir() {
+        return Err(format!("there is no run {run_id:?}").into());
+    }
+    Ok(dir)
+}
+
 fn is_run_id(text: &str) -> bool {
     text.starts_with(|first: char| first.is_ascii_digit())
         && text.chars().all(|c| c.is_ascii_digit() || c == '-')

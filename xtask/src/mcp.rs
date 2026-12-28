@@ -17,7 +17,11 @@ use std::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{firmware, run_log::Step, slice};
+use crate::{
+    firmware,
+    report::{self, SLICE_LOG},
+    slice,
+};
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
@@ -30,9 +34,6 @@ const INSTRUCTIONS: &str = "Runs nixy-edge's simulated slice: device firmware in
     then get_run until its status is no longer \"running\". Report success only from that \
     result, never from a build that compiled, and name checks that were not run. After a \
     failure, use read_log. A pass covers the simulation, not physical hardware.";
-
-/// Output of the slice command itself, next to the logs of its steps.
-const SLICE_LOG: &str = "slice.log";
 
 type ToolResult = Result<Value, Box<dyn Error>>;
 
@@ -245,7 +246,7 @@ impl Server {
             Some(run_id) => run_id.clone(),
             None => slice::latest_run(&self.root)?.ok_or("no slice has run yet")?,
         };
-        let dir = existing_run(&self.root, &run_id)?;
+        let dir = slice::existing_run(&self.root, &run_id)?;
         let wait = Duration::from_secs(arguments.wait_seconds.min(MAX_WAIT_SECONDS));
         let started = Instant::now();
         while self.is_running(&run_id)? && started.elapsed() < wait {
@@ -254,7 +255,7 @@ impl Server {
         // Ask before reading, so that a run ending in between is not reported
         // as stopped without a result.
         let running = self.is_running(&run_id)?;
-        describe_run(&run_id, &dir, running)
+        report::describe(&run_id, &dir, running)
     }
 
     fn is_running(&mut self, run_id: &str) -> Result<bool, Box<dyn Error>> {
@@ -265,13 +266,15 @@ impl Server {
     }
 
     fn read_log(&self, arguments: &ReadLog) -> ToolResult {
-        let dir = existing_run(&self.root, &arguments.run_id)?;
+        let dir = slice::existing_run(&self.root, &arguments.run_id)?;
         let path = match arguments.step {
-            Some(step) => step_log(&dir, step)?.ok_or_else(|| format!("step {step} has no log"))?,
+            Some(step) => {
+                report::step_log(&dir, step)?.ok_or_else(|| format!("step {step} has no log"))?
+            }
             None => dir.join(SLICE_LOG),
         };
         let lines = arguments.lines.unwrap_or(100).min(MAX_LOG_LINES);
-        Ok(json!({"path": path, "tail": tail(&path, lines)?}))
+        Ok(json!({"path": path, "tail": report::tail(&path, lines)?}))
     }
 }
 
@@ -300,76 +303,6 @@ fn device_names(root: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 
 fn device_path(name: &str) -> String {
     format!("devices/{name}/device.yaml")
-}
-
-fn existing_run(root: &Path, run_id: &str) -> Result<PathBuf, Box<dyn Error>> {
-    let dir = slice::run_dir(root, run_id)?;
-    if !dir.is_dir() {
-        return Err(format!("there is no run {run_id:?}").into());
-    }
-    Ok(dir)
-}
-
-/// The state of a run, its checks and its run log.
-fn describe_run(run_id: &str, dir: &Path, running: bool) -> ToolResult {
-    let log = fs::read_to_string(dir.join("run.jsonl")).unwrap_or_default();
-    // The last line of a run in progress may still be incomplete.
-    let steps: Vec<Step> = log
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let report: Value = match fs::read_to_string(dir.join("result.json")) {
-        Ok(text) if !running => serde_json::from_str(&text)?,
-        _ => Value::Null,
-    };
-    let status = match report["passed"].as_bool() {
-        Some(true) => "pass",
-        Some(false) => "fail",
-        None if running => "running",
-        None => "stopped",
-    };
-    let mut run = json!({
-        "run_id": run_id,
-        "status": status,
-        "directory": dir,
-        "run_log": steps,
-    });
-    if let Some(checks) = report["checks"].as_array() {
-        let count = |status| checks.iter().filter(|c| c["status"] == status).count();
-        run["summary"] = json!(format!(
-            "{} of {} checks passed, {} failed, {} not run",
-            count("pass"),
-            checks.len(),
-            count("fail"),
-            count("not_run")
-        ));
-        run["device"] = report["device"].clone();
-        run["commit"] = report["commit"].clone();
-        run["checks"] = report["checks"].clone();
-    }
-    if matches!(status, "fail" | "stopped") {
-        run["output_tail"] = json!(tail(&dir.join(SLICE_LOG), 30).unwrap_or_default());
-    }
-    Ok(run)
-}
-
-/// Log file of step `number`, named `<number>-<name>.log`.
-fn step_log(dir: &Path, number: u32) -> Result<Option<PathBuf>, Box<dyn Error>> {
-    let prefix = format!("{number}-");
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            return Ok(Some(entry.path()));
-        }
-    }
-    Ok(None)
-}
-
-fn tail(path: &Path, lines: usize) -> Result<String, Box<dyn Error>> {
-    let text = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let text = String::from_utf8_lossy(&text);
-    let all: Vec<_> = text.lines().collect();
-    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
 fn tools() -> Value {

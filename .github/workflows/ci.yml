@@ -124,17 +124,91 @@ jobs:
       - run: bash bench/check-capacity.sh
       - run: bash bench/check-batch.sh
       - run: bash bench/check-restart.sh
+
+  # The eight S1 checks, on their own so that their result does not depend on
+  # the other benches.
+  slice:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --no-update-lock-file -c bash -e {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop --no-update-lock-file -c {0}
+          cache-directories: ~/.cache/trunk
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Runs the slice as a coding agent does, and with it check-dashboard.sh,
       # check-sim-link.sh and check-faults.sh.
       - run: python3 bench/check-mcp.py
         env:
           NIXY_AGENT: github-actions
           NIXY_TASK: ci-${{ github.run_id }}
+      - if: ${{ !cancelled() }}
+        run: |
+          cargo xtask slice-report > target/slice-runs/report.md
+          cat target/slice-runs/report.md >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: slice-run
+          path: |
+            target/slice-runs
+            !target/slice-runs/lock
+
+  # Puts the slice result on the pull request, in one comment that each push
+  # updates. Only this job may write to the pull request, and it runs no code
+  # from it. Forks and Dependabot get a read-only token; their result is in the
+  # job summary.
+  slice-comment:
+    needs: [changes, slice]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      needs.changes.outputs.code == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      # There is no artifact when the slice job failed before the slice ran.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: slice-run
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.number }}/comments
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- nixy-slice -->'
+          {
+            echo "$marker"
+            # GitHub refuses comments over 65536 characters.
+            if [[ -s report.md ]]; then
+              head -c 60000 report.md
+            else
+              printf '## S1 simulated slice: no result\n\nThe job failed before the slice could run.\n'
+            fi
+            printf '\nCommit %s · [CI run with all step logs](%s)\n' "$SHA" "$RUN_URL"
+          } > comment.md
+          id="$(gh api --paginate "$COMMENTS?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)"
+          if [[ -n "$id" ]]; then
+            gh api -X PATCH "${COMMENTS%/*/*}/comments/$id" -F body=@comment.md --jq .html_url
+          else
+            gh api -X POST "$COMMENTS" -F body=@comment.md --jq .html_url
+          fi
 
   # One result to look at before merging. Skipped jobs are fine; failed or
   # cancelled ones are not, and `changes` must have succeeded.
   check:
-    needs: [changes, rust, simulation, circuit-web, bench]
+    needs: [changes, rust, simulation, circuit-web, bench, slice]
     if: always()
     runs-on: ubuntu-latest
     steps:
