@@ -1128,25 +1128,164 @@ fn gateway_config_invalid(
     GatewayConfigReply::new(GatewayConfigOutcome::Invalid, None, None, detail)
 }
 
+/// Validated `bench/gateway/config` request ready for the compare-and-swap.
+struct ValidatedGatewayConfig {
+    node: NodeId,
+    base_revision: u32,
+    revision: NonZeroU32,
+    interval_ms: NonZeroU32,
+}
+
+/// Parses and validates one `bench/gateway/config` payload, logging and
+/// returning the `invalid` reply on the first failure.
+fn validate_gateway_config_request(
+    state: &ConfigState,
+    payload: &[u8],
+) -> Result<ValidatedGatewayConfig, GatewayConfigReply> {
+    let request: GatewayConfigRequest = match serde_json::from_slice(payload) {
+        Ok(request) => request,
+        Err(error) => {
+            return Err(gateway_config_invalid(
+                state,
+                None,
+                format!("invalid json: {error}"),
+            ));
+        }
+    };
+    if request.schema != GATEWAY_CONFIG_SCHEMA {
+        let detail = format!("unsupported schema: {}", request.schema);
+        return Err(gateway_config_invalid(state, Some(&request), detail));
+    }
+    let node_bytes: [u8; 16] = match <[u8; 16]>::try_from(request.node.as_slice()) {
+        Ok(node) => node,
+        Err(_) => {
+            let detail = format!("node must be 16 bytes, got {}", request.node.len());
+            return Err(gateway_config_invalid(state, Some(&request), detail));
+        }
+    };
+    let Some(revision) = NonZeroU32::new(request.revision) else {
+        return Err(gateway_config_invalid(
+            state,
+            Some(&request),
+            "revision must be greater than zero".to_string(),
+        ));
+    };
+    let Some(interval_ms) = NonZeroU32::new(request.interval_ms) else {
+        return Err(gateway_config_invalid(
+            state,
+            Some(&request),
+            "interval_ms must be greater than zero".to_string(),
+        ));
+    };
+    Ok(ValidatedGatewayConfig {
+        node: NodeId(node_bytes),
+        base_revision: request.base_revision,
+        revision,
+        interval_ms,
+    })
+}
+
 /// Logs and builds an `error` reply carrying the last known config snapshot.
 fn gateway_config_error(
     state: &ConfigState,
-    request: &GatewayConfigRequest,
-    node: &[u8; 16],
+    request: &ValidatedGatewayConfig,
     detail: String,
 ) -> GatewayConfigReply {
     (state.log)(&format!(
         "Config request error node={} base={} revision={} interval_ms={} detail={detail}",
-        encode_hex(node),
+        encode_hex(&request.node.0),
         request.base_revision,
         request.revision,
         request.interval_ms,
     ));
     GatewayConfigReply::new(
         GatewayConfigOutcome::Error,
-        state.desired.get(node).map(ConfigSnapshot::from),
-        state.applied.get(node).map(ConfigSnapshot::from),
+        state.desired.get(&request.node.0).map(ConfigSnapshot::from),
+        state.applied.get(&request.node.0).map(ConfigSnapshot::from),
         detail,
+    )
+}
+
+/// Logs and builds a `conflict` reply for a rejected compare-and-swap.
+fn gateway_config_conflict(
+    state: &ConfigState,
+    request: &ValidatedGatewayConfig,
+    reason: RejectReason,
+    desired: Option<&DesiredConfig>,
+    applied: Option<&AppliedConfig>,
+) -> GatewayConfigReply {
+    let current_desired = desired.map_or(0, |config| config.revision);
+    let current_applied = applied.map_or(0, |config| config.revision);
+    let (reason_label, detail) = match reason {
+        RejectReason::BaseMismatch => (
+            "base_mismatch",
+            format!(
+                "base revision {} does not match current desired revision {current_desired}",
+                request.base_revision
+            ),
+        ),
+        RejectReason::RevisionNotNewer => (
+            "revision_not_newer",
+            format!(
+                "revision {} is not newer than current revision {}",
+                request.revision,
+                current_desired.max(current_applied)
+            ),
+        ),
+    };
+    (state.log)(&format!(
+        "Config request conflict node={} base={} revision={} reason={reason_label} current_desired={} current_applied={}",
+        encode_hex(&request.node.0),
+        request.base_revision,
+        request.revision,
+        revision_or_none(desired.map(|config| config.revision)),
+        revision_or_none(applied.map(|config| config.revision)),
+    ));
+    GatewayConfigReply::new(
+        GatewayConfigOutcome::Conflict,
+        desired.map(ConfigSnapshot::from),
+        applied.map(ConfigSnapshot::from),
+        detail,
+    )
+}
+
+/// Publishes the committed desired config as a v1 `DesiredConfig` and builds
+/// the `accepted` reply; a publish failure becomes an `error` reply.
+async fn accept_gateway_config(
+    state: &ConfigState,
+    request: &ValidatedGatewayConfig,
+    desired: &DesiredConfig,
+    applied: Option<&AppliedConfig>,
+) -> GatewayConfigReply {
+    let reporting = ReportingConfig {
+        node: request.node,
+        revision: request.revision,
+        interval_ms: request.interval_ms,
+    };
+    let mut buffer = [0; 64];
+    let bytes = match encode(&Message::DesiredConfig(reporting), &mut buffer) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let detail = format!("failed to encode desired config: {error}");
+            return gateway_config_error(state, request, detail);
+        }
+    };
+    if let Err(error) = state.publisher.put(bytes).await {
+        let detail = format!("failed to publish desired config: {error}");
+        return gateway_config_error(state, request, detail);
+    }
+    (state.log)(&format!(
+        "Config request accepted node={} base={} revision={} interval_ms={}",
+        encode_hex(&request.node.0),
+        request.base_revision,
+        request.revision,
+        request.interval_ms,
+    ));
+    GatewayConfigReply::new(
+        GatewayConfigOutcome::Accepted,
+        Some(ConfigSnapshot::from(desired)),
+        applied.map(ConfigSnapshot::from),
+        "desired config accepted",
     )
 }
 
@@ -1160,127 +1299,30 @@ async fn handle_gateway_config_request(
     state: &mut ConfigState,
     payload: &[u8],
 ) -> GatewayConfigReply {
-    let request: GatewayConfigRequest = match serde_json::from_slice(payload) {
+    let request = match validate_gateway_config_request(state, payload) {
         Ok(request) => request,
-        Err(error) => {
-            return gateway_config_invalid(state, None, format!("invalid json: {error}"));
-        }
+        Err(reply) => return reply,
     };
-    if request.schema != GATEWAY_CONFIG_SCHEMA {
-        let detail = format!("unsupported schema: {}", request.schema);
-        return gateway_config_invalid(state, Some(&request), detail);
-    }
-    let node_bytes: [u8; 16] = match <[u8; 16]>::try_from(request.node.as_slice()) {
-        Ok(node) => node,
-        Err(_) => {
-            let detail = format!("node must be 16 bytes, got {}", request.node.len());
-            return gateway_config_invalid(state, Some(&request), detail);
-        }
-    };
-    if request.revision == 0 {
-        return gateway_config_invalid(
-            state,
-            Some(&request),
-            "revision must be greater than zero".to_string(),
-        );
-    }
-    if request.interval_ms == 0 {
-        return gateway_config_invalid(
-            state,
-            Some(&request),
-            "interval_ms must be greater than zero".to_string(),
-        );
-    }
-    let node = NodeId(node_bytes);
-    match state
+    let result = state
         .request_desired(
-            node,
+            request.node,
             Some(request.base_revision),
-            request.revision,
-            request.interval_ms,
+            request.revision.get(),
+            request.interval_ms.get(),
         )
-        .await
-    {
+        .await;
+    match result {
         Ok(DesiredResult::Accepted { desired, applied }) => {
-            let reporting = ReportingConfig {
-                node,
-                revision: NonZeroU32::new(request.revision).expect("revision was validated"),
-                interval_ms: NonZeroU32::new(request.interval_ms).expect("interval was validated"),
-            };
-            let mut buffer = [0; 64];
-            let bytes = match encode(&Message::DesiredConfig(reporting), &mut buffer) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let detail = format!("failed to encode desired config: {error}");
-                    return gateway_config_error(state, &request, &node_bytes, detail);
-                }
-            };
-            if let Err(error) = state.publisher.put(bytes).await {
-                let detail = format!("failed to publish desired config: {error}");
-                return gateway_config_error(state, &request, &node_bytes, detail);
-            }
-            (state.log)(&format!(
-                "Config request accepted node={} base={} revision={} interval_ms={}",
-                encode_hex(&node_bytes),
-                request.base_revision,
-                request.revision,
-                request.interval_ms,
-            ));
-            GatewayConfigReply::new(
-                GatewayConfigOutcome::Accepted,
-                Some(ConfigSnapshot::from(&desired)),
-                applied.as_ref().map(ConfigSnapshot::from),
-                "desired config accepted",
-            )
+            accept_gateway_config(state, &request, &desired, applied.as_ref()).await
         }
         Ok(DesiredResult::Rejected {
             reason,
             desired,
             applied,
-        }) => {
-            let (reason_label, detail) = match reason {
-                RejectReason::BaseMismatch => {
-                    let current = desired.as_ref().map_or(0, |config| config.revision);
-                    (
-                        "base_mismatch",
-                        format!(
-                            "base revision {} does not match current desired revision {current}",
-                            request.base_revision
-                        ),
-                    )
-                }
-                RejectReason::RevisionNotNewer => {
-                    let current = desired
-                        .as_ref()
-                        .map_or(0, |config| config.revision)
-                        .max(applied.as_ref().map_or(0, |config| config.revision));
-                    (
-                        "revision_not_newer",
-                        format!(
-                            "revision {} is not newer than current revision {current}",
-                            request.revision
-                        ),
-                    )
-                }
-            };
-            (state.log)(&format!(
-                "Config request conflict node={} base={} revision={} reason={reason_label} current_desired={} current_applied={}",
-                encode_hex(&node_bytes),
-                request.base_revision,
-                request.revision,
-                revision_or_none(desired.as_ref().map(|config| config.revision)),
-                revision_or_none(applied.as_ref().map(|config| config.revision)),
-            ));
-            GatewayConfigReply::new(
-                GatewayConfigOutcome::Conflict,
-                desired.as_ref().map(ConfigSnapshot::from),
-                applied.as_ref().map(ConfigSnapshot::from),
-                detail,
-            )
-        }
+        }) => gateway_config_conflict(state, &request, reason, desired.as_ref(), applied.as_ref()),
         Err(error) => {
             let detail = format!("storage error: {error}");
-            gateway_config_error(state, &request, &node_bytes, detail)
+            gateway_config_error(state, &request, detail)
         }
     }
 }
