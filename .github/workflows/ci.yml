@@ -129,6 +129,7 @@ jobs:
       - run: bash bench/check-mobile-ui.sh
       - run: bash bench/check-mobile-gateway.sh
       - run: bash bench/check-mobile-dedupe.sh
+      - run: bash bench/check-mobile-config.sh
 
   # The eight S1 checks, on their own so that their result does not depend on
   # the other benches.
