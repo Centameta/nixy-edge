@@ -1,5 +1,7 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
+mod device;
+
 use std::{
     error::Error,
     fs,
@@ -392,7 +394,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             check(&root, name, output.map(PathBuf::as_path))
         }
         (Some("validate-session"), None, 1) => validate_session(&root),
-        _ => Err("usage: cargo xtask <circuit-check|firmware-check> [new-output-directory] or cargo xtask circuit-web or cargo xtask validate-session".into()),
+        (Some("device-check"), Some(path), 2) => {
+            println!("device-check passed: {}", device::load(&root, path)?);
+            Ok(())
+        }
+        _ => Err("usage: cargo xtask <circuit-check|firmware-check> [new-output-directory] or cargo xtask circuit-web or cargo xtask validate-session or cargo xtask device-check <device.yaml>".into()),
     }
 }
 
