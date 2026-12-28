@@ -27,7 +27,9 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use storage::{IngestOutcome, Storage, StorageError};
+use storage::{
+    AppliedConfig, DesiredConfig, DesiredResult, IngestOutcome, RejectReason, Storage, StorageError,
+};
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::services::ServeDir;
 use wire_protocol::{
@@ -245,6 +247,15 @@ impl FleetState {
             first_ack_dropped: AtomicBool::new(false),
             #[cfg(test)]
             ingest_fault: StdMutex::new(None),
+        }
+    }
+
+    /// Durable storage handle when `--db` is set, shared with the config
+    /// state so both use one SQLite connection.
+    fn storage(&self) -> Option<Arc<StdMutex<Storage>>> {
+        match &self.backend {
+            Backend::Sqlite(storage) => Some(Arc::clone(storage)),
+            Backend::Memory(_) => None,
         }
     }
 
@@ -589,9 +600,209 @@ async fn handle_telemetry_query(
     QueryReply::Ack(encode_ack(&readings))
 }
 
+/// Publishes one encoded `DesiredConfig` message on `bench/nodes/config`.
+enum ConfigPublisher {
+    /// Production publisher backed by the Zenoh session.
+    Zenoh(zenoh::pubsub::Publisher<'static>),
+    /// Test publisher that records the bytes it was asked to publish.
+    #[cfg(test)]
+    Recording(Arc<StdMutex<Vec<Vec<u8>>>>),
+}
+
+impl ConfigPublisher {
+    /// Publishes `bytes` as one `DesiredConfig` message.
+    async fn put(&self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Zenoh(publisher) => publisher
+                .put(bytes)
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Self::Recording(published) => {
+                published
+                    .lock()
+                    .expect("published mutex poisoned")
+                    .push(bytes.to_vec());
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Durable desired/applied configuration state for the fleet.
+///
+/// With `--db` every mutation goes through the `storage` config methods and
+/// the maps mirror the rows loaded at startup. Without `--db` the maps alone
+/// follow the same compare-and-swap rules.
 struct ConfigState {
-    publisher: zenoh::pubsub::Publisher<'static>,
-    applied: BTreeMap<[u8; 16], ReportingConfig>,
+    publisher: ConfigPublisher,
+    log: Logger,
+    /// SQLite store used when `--db` is set.
+    storage: Option<Arc<StdMutex<Storage>>>,
+    /// Latest accepted desired config per node, keyed by node ID.
+    desired: BTreeMap<[u8; 16], DesiredConfig>,
+    /// Latest node-confirmed applied config per node, keyed by node ID.
+    applied: BTreeMap<[u8; 16], AppliedConfig>,
+}
+
+impl ConfigState {
+    /// Builds config state, loading stored desired and applied configs when
+    /// `storage` is set.
+    fn load(
+        publisher: ConfigPublisher,
+        storage: Option<Arc<StdMutex<Storage>>>,
+        log: Logger,
+    ) -> Result<Self, StorageError> {
+        let (desired, applied) = match &storage {
+            Some(storage) => {
+                let storage = storage.lock().expect("storage mutex poisoned");
+                (storage.desired_configs()?, storage.applied_configs()?)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        Ok(Self {
+            publisher,
+            log,
+            storage,
+            desired: desired
+                .into_iter()
+                .map(|config| (config.node.0, config))
+                .collect(),
+            applied: applied
+                .into_iter()
+                .map(|config| (config.node.0, config))
+                .collect(),
+        })
+    }
+
+    /// Whether `config` is the node's stored applied configuration.
+    fn applied_matches(&self, config: &ReportingConfig) -> bool {
+        self.applied.get(&config.node.0).is_some_and(|applied| {
+            applied.revision == config.revision.get()
+                && applied.interval_ms == config.interval_ms.get()
+        })
+    }
+
+    /// Requests a desired configuration with the §4.6 compare-and-swap rules.
+    async fn request_desired(
+        &mut self,
+        node: NodeId,
+        base_revision: Option<u32>,
+        revision: u32,
+        interval_ms: u32,
+    ) -> Result<DesiredResult, StorageError> {
+        let now_ms = now_unix_ms();
+        let Some(storage) = self.storage.clone() else {
+            return Ok(self.request_desired_in_memory(
+                node,
+                base_revision,
+                revision,
+                interval_ms,
+                now_ms,
+            ));
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            storage
+                .lock()
+                .expect("storage mutex poisoned")
+                .request_desired(node, base_revision, revision, interval_ms, now_ms)
+        })
+        .await
+        .expect("storage task panicked")?;
+        if let DesiredResult::Accepted { desired, .. } = &result {
+            self.desired.insert(node.0, desired.clone());
+        }
+        Ok(result)
+    }
+
+    /// Applies the §4.6 compare-and-swap rules to the in-memory maps.
+    fn request_desired_in_memory(
+        &mut self,
+        node: NodeId,
+        base_revision: Option<u32>,
+        revision: u32,
+        interval_ms: u32,
+        now_ms: i64,
+    ) -> DesiredResult {
+        let desired = self.desired.get(&node.0).cloned();
+        let applied = self.applied.get(&node.0).cloned();
+        let desired_revision = desired.as_ref().map_or(0, |config| config.revision);
+        let applied_revision = applied.as_ref().map_or(0, |config| config.revision);
+        if base_revision.is_some_and(|base| base != desired_revision) {
+            return DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                desired,
+                applied,
+            };
+        }
+        if revision <= desired_revision.max(applied_revision) {
+            return DesiredResult::Rejected {
+                reason: RejectReason::RevisionNotNewer,
+                desired,
+                applied,
+            };
+        }
+        let accepted = DesiredConfig {
+            node,
+            revision,
+            interval_ms,
+            requested_at_ms: now_ms,
+        };
+        self.desired.insert(node.0, accepted.clone());
+        DesiredResult::Accepted {
+            desired: accepted,
+            applied,
+        }
+    }
+
+    /// Upserts a node-confirmed applied configuration when it is newer than
+    /// the stored applied revision, returning whether a row changed.
+    async fn record_applied(
+        &mut self,
+        node: NodeId,
+        revision: u32,
+        interval_ms: u32,
+    ) -> Result<bool, StorageError> {
+        let now_ms = now_unix_ms();
+        let Some(storage) = self.storage.clone() else {
+            let newer = self
+                .applied
+                .get(&node.0)
+                .is_none_or(|applied| revision > applied.revision);
+            if newer {
+                self.applied.insert(
+                    node.0,
+                    AppliedConfig {
+                        node,
+                        revision,
+                        interval_ms,
+                        applied_at_ms: now_ms,
+                    },
+                );
+            }
+            return Ok(newer);
+        };
+        let new = tokio::task::spawn_blocking(move || {
+            storage
+                .lock()
+                .expect("storage mutex poisoned")
+                .record_applied(node, revision, interval_ms, now_ms)
+        })
+        .await
+        .expect("storage task panicked")?;
+        if new {
+            self.applied.insert(
+                node.0,
+                AppliedConfig {
+                    node,
+                    revision,
+                    interval_ms,
+                    applied_at_ms: now_ms,
+                },
+            );
+        }
+        Ok(new)
+    }
 }
 
 /// JSON request and response shape for reporting configuration.
@@ -627,14 +838,35 @@ impl From<ReportingConfig> for ConfigPayload {
     }
 }
 
-/// Keeps the newest confirmed revision for each node.
-fn record_applied(applied: &mut BTreeMap<[u8; 16], ReportingConfig>, config: ReportingConfig) {
-    match applied.get(&config.node.0) {
-        Some(existing) if config.revision < existing.revision => {}
-        _ => {
-            applied.insert(config.node.0, config);
+impl From<&DesiredConfig> for ConfigPayload {
+    fn from(config: &DesiredConfig) -> Self {
+        Self {
+            node: config.node.0,
+            revision: config.revision,
+            interval_ms: config.interval_ms,
         }
     }
+}
+
+impl From<&AppliedConfig> for ConfigPayload {
+    fn from(config: &AppliedConfig) -> Self {
+        Self {
+            node: config.node.0,
+            revision: config.revision,
+            interval_ms: config.interval_ms,
+        }
+    }
+}
+
+/// Picks the payload returned for a stale `POST /config`: the current desired
+/// config, or the current applied config when no desired config exists.
+fn stale_payload(
+    desired: Option<&DesiredConfig>,
+    applied: Option<&AppliedConfig>,
+) -> Option<ConfigPayload> {
+    desired
+        .map(ConfigPayload::from)
+        .or_else(|| applied.map(ConfigPayload::from))
 }
 
 async fn post_config(
@@ -644,21 +876,62 @@ async fn post_config(
     let desired = payload
         .into_reporting_config()
         .map_err(|message| (StatusCode::BAD_REQUEST, message.to_string()))?;
-    let mut buffer = [0; 64];
-    let bytes = encode(&Message::DesiredConfig(desired), &mut buffer).map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to encode desired config: {error}"),
+    let mut state = config.lock().await;
+    let result = state
+        .request_desired(
+            desired.node,
+            None,
+            desired.revision.get(),
+            desired.interval_ms.get(),
         )
-    })?;
-    let state = config.lock().await;
-    state.publisher.put(bytes).await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to publish desired config: {error}"),
-        )
-    })?;
-    Ok(Json(ConfigPayload::from(desired)))
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to store desired config: {error}"),
+            )
+        })?;
+    match result {
+        DesiredResult::Accepted { .. } => {
+            let mut buffer = [0; 64];
+            let bytes = encode(&Message::DesiredConfig(desired), &mut buffer).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to encode desired config: {error}"),
+                )
+            })?;
+            state.publisher.put(bytes).await.map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to publish desired config: {error}"),
+                )
+            })?;
+            Ok(Json(ConfigPayload::from(desired)))
+        }
+        DesiredResult::Rejected {
+            desired: current,
+            applied,
+            ..
+        } => {
+            let Some(current_payload) = stale_payload(current.as_ref(), applied.as_ref()) else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "rejected desired config has no stored config".to_string(),
+                ));
+            };
+            let current_revision = current
+                .as_ref()
+                .map_or(0, |config| config.revision)
+                .max(applied.as_ref().map_or(0, |config| config.revision));
+            (state.log)(&format!(
+                "Ignored stale desired config node={} revision={} current={}",
+                encode_hex(&desired.node.0),
+                desired.revision.get(),
+                current_revision,
+            ));
+            Ok(Json(current_payload))
+        }
+    }
 }
 
 async fn configs(State(config): State<SharedConfig>) -> impl axum::response::IntoResponse {
@@ -666,16 +939,54 @@ async fn configs(State(config): State<SharedConfig>) -> impl axum::response::Int
     let applied = state
         .applied
         .values()
-        .copied()
         .map(ConfigPayload::from)
         .collect::<Vec<_>>();
     ([(CACHE_CONTROL.as_str(), "no-store")], Json(applied))
+}
+
+async fn configs_desired(State(config): State<SharedConfig>) -> impl axum::response::IntoResponse {
+    let state = config.lock().await;
+    let desired = state
+        .desired
+        .values()
+        .map(ConfigPayload::from)
+        .collect::<Vec<_>>();
+    ([(CACHE_CONTROL.as_str(), "no-store")], Json(desired))
+}
+
+/// Persists one node-confirmed `AppliedConfig`, logs the outcome, and updates
+/// the node's fault watch when the message matches the stored applied config.
+async fn handle_applied_config(
+    config: &mut ConfigState,
+    fleet: &FleetState,
+    applied: ReportingConfig,
+    log: &Logger,
+) -> Result<bool, StorageError> {
+    let new = config
+        .record_applied(
+            applied.node,
+            applied.revision.get(),
+            applied.interval_ms.get(),
+        )
+        .await?;
+    log(&format!(
+        "Applied config node={} revision={} interval_ms={} outcome={}",
+        encode_hex(&applied.node.0),
+        applied.revision.get(),
+        applied.interval_ms.get(),
+        if new { "new" } else { "duplicate" },
+    ));
+    if config.applied_matches(&applied) {
+        fleet.note_applied(&applied, now_unix_ms()).await;
+    }
+    Ok(new)
 }
 
 async fn ingest_applied(
     session: &zenoh::Session,
     config: SharedConfig,
     fleet: SharedState,
+    log: &Logger,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let subscriber = session.declare_subscriber(APPLIED_CONFIG_KEY).await?;
     loop {
@@ -683,9 +994,8 @@ async fn ingest_applied(
         match decode(&sample.payload().to_bytes()) {
             Ok(Message::AppliedConfig(applied)) => {
                 let mut state = config.lock().await;
-                record_applied(&mut state.applied, applied);
-                if state.applied.get(&applied.node.0) == Some(&applied) {
-                    fleet.note_applied(&applied, now_unix_ms()).await;
+                if let Err(error) = handle_applied_config(&mut state, &fleet, applied, log).await {
+                    log(&format!("Storing applied config failed: {error}"));
                 }
             }
             Ok(_) => eprintln!("Ignoring non-config message on {}", sample.key_expr()),
@@ -875,16 +1185,19 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind(addr).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let config_publisher = session.declare_publisher(CONFIG_KEY).await?;
-    let config = Arc::new(Mutex::new(ConfigState {
-        publisher: config_publisher,
-        applied: BTreeMap::new(),
-    }));
+    let config = ConfigState::load(
+        ConfigPublisher::Zenoh(config_publisher),
+        state.storage(),
+        Arc::clone(&log),
+    )?;
+    let config = Arc::new(Mutex::new(config));
     let readings_app = Router::new()
         .route("/readings", get(readings))
         .route("/faults", get(faults))
         .with_state(Arc::clone(&state));
     let config_app = Router::new()
         .route("/config", get(configs).post(post_config))
+        .route("/config/desired", get(configs_desired))
         .with_state(Arc::clone(&config));
     let app = Router::new()
         .merge(readings_app)
@@ -894,7 +1207,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     tokio::select! {
         result = serve_queries(&session, Arc::clone(&state), &log) => result,
-        result = ingest_applied(&session, config, Arc::clone(&state)) => result,
+        result = ingest_applied(&session, config, Arc::clone(&state), &log) => result,
         () = watch_silence(Arc::clone(&state), &log) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
@@ -1748,31 +2061,472 @@ mod tests {
         );
     }
 
-    #[test]
-    fn confirmed_config_tracks_latest_revision_per_node_and_ignores_stale() {
+    fn recording_publisher() -> (ConfigPublisher, Arc<StdMutex<Vec<Vec<u8>>>>) {
+        let published = Arc::new(StdMutex::new(Vec::new()));
+        (
+            ConfigPublisher::Recording(Arc::clone(&published)),
+            published,
+        )
+    }
+
+    fn memory_config_state(log: Logger) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
+        let (publisher, published) = recording_publisher();
+        let state = ConfigState::load(publisher, None, log).expect("memory config state loads");
+        (Arc::new(Mutex::new(state)), published)
+    }
+
+    fn sqlite_config_state(
+        path: &Path,
+        log: Logger,
+    ) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
+        let storage = Arc::new(StdMutex::new(Storage::open(path).expect("storage opens")));
+        let (publisher, published) = recording_publisher();
+        let state =
+            ConfigState::load(publisher, Some(storage), log).expect("sqlite config state loads");
+        (Arc::new(Mutex::new(state)), published)
+    }
+
+    fn config_payload(node_byte: u8, revision: u32, interval_ms: u32) -> ConfigPayload {
+        ConfigPayload {
+            node: [node_byte; 16],
+            revision,
+            interval_ms,
+        }
+    }
+
+    fn reporting(node_byte: u8, revision: u32, interval_ms: u32) -> ReportingConfig {
+        ReportingConfig {
+            node: NodeId([node_byte; 16]),
+            revision: NonZeroU32::new(revision).expect("revision is positive"),
+            interval_ms: NonZeroU32::new(interval_ms).expect("interval is positive"),
+        }
+    }
+
+    async fn response_body(response: axum::response::Response) -> (Option<String>, String) {
+        let cache_control = response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body is readable");
+        (
+            cache_control,
+            String::from_utf8(body.to_vec()).expect("response body is utf-8"),
+        )
+    }
+
+    #[tokio::test]
+    async fn post_config_accepts_newer_revision_and_publishes_desired_config() {
+        use axum::response::IntoResponse;
+
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(log);
+        let payload = config_payload(1, 2, 200);
+
+        let axum::Json(returned) = post_config(State(Arc::clone(&config)), Json(payload))
+            .await
+            .expect("a new revision is accepted");
+        assert_eq!(returned, payload);
+
+        {
+            let published = published.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(
+                decode(&published[0]).unwrap(),
+                Message::DesiredConfig(reporting(1, 2, 200))
+            );
+        }
+        assert!(lines.lock().unwrap().is_empty());
+
+        let (cache_control, desired_body) = response_body(
+            configs_desired(State(Arc::clone(&config)))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(cache_control.as_deref(), Some("no-store"));
+        assert_eq!(
+            desired_body,
+            r#"[{"node":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"revision":2,"interval_ms":200}]"#
+        );
+        let (cache_control, applied_body) =
+            response_body(configs(State(Arc::clone(&config))).await.into_response()).await;
+        assert_eq!(cache_control.as_deref(), Some("no-store"));
+        assert_eq!(applied_body, "[]");
+    }
+
+    #[tokio::test]
+    async fn stale_post_config_returns_current_desired_and_never_publishes() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(log);
+        let fresh = config_payload(1, 2, 200);
+        let axum::Json(accepted) = post_config(State(Arc::clone(&config)), Json(fresh))
+            .await
+            .expect("a new revision is accepted");
+        assert_eq!(accepted, fresh);
+
+        for stale in [config_payload(1, 1, 5_000), config_payload(1, 2, 100)] {
+            let axum::Json(current) = post_config(State(Arc::clone(&config)), Json(stale))
+                .await
+                .expect("a stale revision still returns 200");
+            assert_eq!(current, fresh);
+        }
+        assert_eq!(published.lock().unwrap().len(), 1);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            format!(
+                "Ignored stale desired config node={} revision=1 current=2",
+                hex(1)
+            )
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "Ignored stale desired config node={} revision=2 current=2",
+                hex(1)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_post_config_returns_applied_when_no_desired_exists() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+        {
+            let mut state = config.lock().await;
+            assert!(
+                handle_applied_config(&mut state, &fleet, reporting(1, 4, 500), &log)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let axum::Json(current) =
+            post_config(State(Arc::clone(&config)), Json(config_payload(1, 3, 250)))
+                .await
+                .expect("a stale revision still returns 200");
+        assert_eq!(current, config_payload(1, 4, 500));
+        assert!(published.lock().unwrap().is_empty());
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Ignored stale desired config node={} revision=3 current=4",
+                hex(1)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_post_config_prefers_desired_over_a_newer_applied_snapshot() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+        let axum::Json(accepted) =
+            post_config(State(Arc::clone(&config)), Json(config_payload(1, 5, 200)))
+                .await
+                .expect("revision 5 is accepted");
+        assert_eq!(accepted, config_payload(1, 5, 200));
+        {
+            let mut state = config.lock().await;
+            handle_applied_config(&mut state, &fleet, reporting(1, 6, 300), &log)
+                .await
+                .unwrap();
+        }
+
+        let axum::Json(current) =
+            post_config(State(Arc::clone(&config)), Json(config_payload(1, 4, 250)))
+                .await
+                .expect("a stale revision still returns 200");
+        assert_eq!(current, config_payload(1, 5, 200));
+        assert_eq!(published.lock().unwrap().len(), 1);
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Ignored stale desired config node={} revision=4 current=6",
+                hex(1)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn applied_config_ingest_logs_outcome_and_updates_applied_state() {
+        use axum::response::IntoResponse;
+
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+
+        let mut state = config.lock().await;
+        assert!(
+            handle_applied_config(&mut state, &fleet, reporting(1, 2, 200), &log)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !handle_applied_config(&mut state, &fleet, reporting(1, 2, 200), &log)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !handle_applied_config(&mut state, &fleet, reporting(1, 1, 5_000), &log)
+                .await
+                .unwrap()
+        );
+        assert!(
+            handle_applied_config(&mut state, &fleet, reporting(1, 3, 250), &log)
+                .await
+                .unwrap()
+        );
+        drop(state);
+
+        {
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 4);
+            assert_eq!(
+                lines[0],
+                format!(
+                    "Applied config node={} revision=2 interval_ms=200 outcome=new",
+                    hex(1)
+                )
+            );
+            assert_eq!(
+                lines[1],
+                format!(
+                    "Applied config node={} revision=2 interval_ms=200 outcome=duplicate",
+                    hex(1)
+                )
+            );
+            assert_eq!(
+                lines[2],
+                format!(
+                    "Applied config node={} revision=1 interval_ms=5000 outcome=duplicate",
+                    hex(1)
+                )
+            );
+            assert_eq!(
+                lines[3],
+                format!(
+                    "Applied config node={} revision=3 interval_ms=250 outcome=new",
+                    hex(1)
+                )
+            );
+        }
+
+        let (cache_control, body) =
+            response_body(configs(State(Arc::clone(&config))).await.into_response()).await;
+        assert_eq!(cache_control.as_deref(), Some("no-store"));
+        assert_eq!(
+            body,
+            r#"[{"node":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"revision":3,"interval_ms":250}]"#
+        );
+        assert!(published.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn config_endpoints_serve_applied_and_desired_shapes_sorted_by_node() {
+        use axum::response::IntoResponse;
+
+        let (log, _lines) = recording_logger();
+        let (config, _published) = memory_config_state(Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+        {
+            let mut state = config.lock().await;
+            handle_applied_config(&mut state, &fleet, reporting(2, 1, 1_000), &log)
+                .await
+                .unwrap();
+            handle_applied_config(&mut state, &fleet, reporting(1, 2, 200), &log)
+                .await
+                .unwrap();
+        }
+        for payload in [config_payload(2, 2, 500), config_payload(1, 3, 250)] {
+            let axum::Json(accepted) = post_config(State(Arc::clone(&config)), Json(payload))
+                .await
+                .expect("both revisions are newer than the applied configs");
+            assert_eq!(accepted, payload);
+        }
+
+        let (_, desired_body) = response_body(
+            configs_desired(State(Arc::clone(&config)))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(
+            desired_body,
+            concat!(
+                r#"[{"node":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"revision":3,"interval_ms":250},"#,
+                r#"{"node":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"revision":2,"interval_ms":500}]"#
+            )
+        );
+        let (_, applied_body) =
+            response_body(configs(State(Arc::clone(&config))).await.into_response()).await;
+        assert_eq!(
+            applied_body,
+            concat!(
+                r#"[{"node":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"revision":2,"interval_ms":200},"#,
+                r#"{"node":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"revision":1,"interval_ms":1000}]"#
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn desired_and_applied_configs_persist_across_sqlite_restart() {
+        use axum::response::IntoResponse;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        {
+            let (log, _lines) = recording_logger();
+            let (config, published) = sqlite_config_state(&path, Arc::clone(&log));
+            let axum::Json(accepted) =
+                post_config(State(Arc::clone(&config)), Json(config_payload(1, 2, 200)))
+                    .await
+                    .expect("revision 2 is accepted");
+            assert_eq!(accepted, config_payload(1, 2, 200));
+            let fleet = FleetState::memory(false);
+            let mut state = config.lock().await;
+            handle_applied_config(&mut state, &fleet, reporting(1, 2, 200), &log)
+                .await
+                .unwrap();
+            assert_eq!(published.lock().unwrap().len(), 1);
+        }
+
+        let (log, lines) = recording_logger();
+        let (config, published) = sqlite_config_state(&path, Arc::clone(&log));
+        let expected =
+            r#"[{"node":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"revision":2,"interval_ms":200}]"#;
+        let (_, desired_body) = response_body(
+            configs_desired(State(Arc::clone(&config)))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(desired_body, expected);
+        let (_, applied_body) =
+            response_body(configs(State(Arc::clone(&config))).await.into_response()).await;
+        assert_eq!(applied_body, expected);
+
+        let axum::Json(current) = post_config(
+            State(Arc::clone(&config)),
+            Json(config_payload(1, 1, 5_000)),
+        )
+        .await
+        .expect("a stale revision still returns 200");
+        assert_eq!(current, config_payload(1, 2, 200));
+        assert!(published.lock().unwrap().is_empty());
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Ignored stale desired config node={} revision=1 current=2",
+                hex(1)
+            )
+        );
+
+        let axum::Json(returned) =
+            post_config(State(Arc::clone(&config)), Json(config_payload(1, 3, 250)))
+                .await
+                .expect("revision 3 is newer than the stored state");
+        assert_eq!(returned, config_payload(1, 3, 250));
+        assert_eq!(published.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn memory_config_state_matches_storage_request_rules() {
+        let (log, _lines) = recording_logger();
+        let (publisher, published) = recording_publisher();
+        let mut state = ConfigState::load(publisher, None, log).unwrap();
         let node = NodeId([1; 16]);
-        let first = ReportingConfig {
-            node,
-            revision: NonZeroU32::new(2).unwrap(),
-            interval_ms: NonZeroU32::new(250).unwrap(),
+
+        let mismatch = state.request_desired(node, Some(1), 2, 200).await.unwrap();
+        assert_eq!(
+            mismatch,
+            DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                desired: None,
+                applied: None,
+            }
+        );
+        assert!(state.desired.is_empty());
+
+        let accepted = state.request_desired(node, Some(0), 2, 200).await.unwrap();
+        let DesiredResult::Accepted { desired, applied } = accepted else {
+            panic!("revision 2 from base 0 is accepted");
         };
-        let stale = ReportingConfig {
-            node,
-            revision: NonZeroU32::new(1).unwrap(),
-            interval_ms: NonZeroU32::new(5_000).unwrap(),
-        };
-        let other = ReportingConfig {
-            node: NodeId([2; 16]),
-            revision: NonZeroU32::new(1).unwrap(),
-            interval_ms: NonZeroU32::new(1_000).unwrap(),
-        };
-        let mut applied = BTreeMap::new();
-        record_applied(&mut applied, first);
-        record_applied(&mut applied, stale);
-        assert_eq!(applied.get(&[1; 16]), Some(&first));
-        record_applied(&mut applied, other);
-        assert_eq!(applied.len(), 2);
-        assert_eq!(applied.get(&[2; 16]), Some(&other));
+        assert_eq!(desired.node, node);
+        assert_eq!(desired.revision, 2);
+        assert_eq!(desired.interval_ms, 200);
+        assert!(desired.requested_at_ms > 0);
+        assert_eq!(applied, None);
+
+        let base_mismatch = state.request_desired(node, Some(1), 3, 250).await.unwrap();
+        assert_eq!(
+            base_mismatch,
+            DesiredResult::Rejected {
+                reason: RejectReason::BaseMismatch,
+                desired: Some(desired.clone()),
+                applied: None,
+            }
+        );
+
+        let equal = state.request_desired(node, Some(2), 2, 250).await.unwrap();
+        assert_eq!(
+            equal,
+            DesiredResult::Rejected {
+                reason: RejectReason::RevisionNotNewer,
+                desired: Some(desired.clone()),
+                applied: None,
+            }
+        );
+
+        assert!(state.record_applied(node, 5, 500).await.unwrap());
+        assert!(!state.record_applied(node, 5, 100).await.unwrap());
+        assert!(!state.record_applied(node, 4, 100).await.unwrap());
+        assert_eq!(state.applied.get(&node.0).unwrap().revision, 5);
+        assert_eq!(state.applied.get(&node.0).unwrap().interval_ms, 500);
+
+        let behind_applied = state.request_desired(node, Some(2), 4, 250).await.unwrap();
+        assert_eq!(
+            behind_applied,
+            DesiredResult::Rejected {
+                reason: RejectReason::RevisionNotNewer,
+                desired: Some(desired.clone()),
+                applied: state.applied.get(&node.0).cloned(),
+            }
+        );
+
+        let accepted = state.request_desired(node, Some(2), 6, 250).await.unwrap();
+        assert!(matches!(accepted, DesiredResult::Accepted { .. }));
+        assert_eq!(state.desired.get(&node.0).unwrap().revision, 6);
+        assert!(published.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn applied_config_updates_the_fault_watch_interval() {
+        let (log, _lines) = recording_logger();
+        let fleet = FleetState::memory(false)
+            .watch(read_watches(&[device_path()]).unwrap(), 0)
+            .unwrap();
+        let (config, _published) = memory_config_state(Arc::clone(&log));
+        send(&fleet, 1, 2250, &log).await;
+
+        let before = now_unix_ms();
+        fleet.check_silence(before + 700, &log).await.unwrap();
+        assert!(fault_kinds(&fleet).await.is_empty());
+
+        let mut state = config.lock().await;
+        handle_applied_config(&mut state, &fleet, reporting(2, 2, 200), &log)
+            .await
+            .unwrap();
+        drop(state);
+
+        let after = now_unix_ms();
+        fleet.check_silence(after + 700, &log).await.unwrap();
+        assert_eq!(fault_kinds(&fleet).await, ["silent"]);
     }
 
     /// Creates `<temp>/repo` with the dashboard and crate directories and
