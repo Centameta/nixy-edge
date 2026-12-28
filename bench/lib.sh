@@ -43,6 +43,8 @@ cleanup() {
 start() {
     local name="$1" config="$2"
     shift 2
+    # Callers may read the log before the background shell has opened it.
+    : >"$logs/$name.log"
     ZENOH_CONFIG="$config" "$@" >"$logs/$name.log" 2>&1 &
     pids+=("$!")
 }
