@@ -5,13 +5,19 @@ depend on internet access. This clean-slate workspace replaces the unused
 automotive prototype. The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
 informs the roadmap.
 
-**Current status: the simulated slice (S1) works end to end.** STM32 firmware
-built from a device description runs in LabWired with a modeled BME280. Its
-readings go through the edge gateway and fleet server to the Rust/WASM
-dashboard, which also lists detected node faults. Storage is durable: the
-gateway spools telemetry in embedded Turso and the fleet server commits
-readings to SQLite, with replay after an outage. All of it is simulation;
-hardware deployment is still planned.
+**Current status: the simulated slice (S1) and the container-verifiable M2
+and M3 slices work end to end.** STM32 firmware built from a device
+description runs in LabWired with a modeled BME280. Its readings go through
+the edge gateway and fleet server to the Rust/WASM dashboard, which also lists
+detected node faults. Storage is durable: the gateway spools telemetry in
+embedded Turso and the fleet server commits readings to SQLite, with replay
+after an outage. M2 adds the UART field link, spool caps, batching, and
+restart identity; M3 adds the phone-side `mobile-gateway` with its own Turso
+store, the Leptos/WASM PWA (`apps/mobile-ui`) with a local plot and config
+view, offline upload and retry, dedupe across phone and Pi, and a durable
+fleet config store with a compare-and-swap conflict policy. All of it is
+simulation; physical hardware (M2-13..M2-16) and physical phone validation
+(M3-H1, M3-H2) are still pending.
 
 Build the whole chain, inject faults and check the result with one command:
 
@@ -29,7 +35,7 @@ firmware, with a page to stop and restart its processes, see
 
 nixy-edge implements the edge tier of Centameta's [Unified Rust-First Fleet & AI Architectural Blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html). Collection and the safety-critical runtime stay in Rust and NixOS, with the local bench and a shared versioned wire codec proving the data path end to end.
 
-The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. MQTT/J1939 vehicle buses, signed OTA, and the blueprint's cloud and AI layers remain roadmap work; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
+The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. The phone-side mobile gateway stores and plots readings locally and syncs through the same fleet server. MQTT/J1939 vehicle buses, signed OTA, and the blueprint's cloud and AI layers remain roadmap work; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
 
 ## Monorepo layout
 
@@ -39,15 +45,17 @@ apps/
   node-sim/src/main.rs       Simulated node (implemented)
   edge-gateway/src/main.rs   Zenoh relay with Turso spool and replay (implemented)
   labwired-node/src/main.rs  Device firmware in LabWired, connected to the gateway (implemented)
-  fleet-server/src/main.rs   HTTP readings API with SQLite store (implemented)
+  fleet-server/src/main.rs   HTTP readings and config API with SQLite store (implemented)
   dashboard/src/main.rs      Rust/WASM live bench dashboard (implemented)
+  mobile-gateway/src/main.rs Phone-side Turso store, upload, config queue, HTTP API (implemented)
+  mobile-ui/src/main.rs      Leptos/WASM PWA local plot and config view (implemented)
   model-trainer/src/main.rs  Offline training and model export
 crates/
   circuit-core/src/lib.rs    Circuit Netlist 1.0 JSON schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   device-description/src/lib.rs  Device description parser and supported targets (implemented)
   node-faults/src/lib.rs     Fault IDs, scenarios, and the field-link injector (implemented)
-  storage/src/lib.rs         SQLite reading store with versioned migrations (implemented)
+  storage/src/lib.rs         SQLite reading, fault, and config store with versioned migrations (implemented)
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server
 firmware/
@@ -55,8 +63,9 @@ firmware/
 hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
+  mobile/                    Physical phone validation placeholder (M3-H1, M3-H2)
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh)
+bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```

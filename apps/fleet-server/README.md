@@ -113,7 +113,7 @@ the same state is kept in memory with the same rules.
 
 | Flag | Environment | Default |
 | --- | --- | --- |
-| `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings and configs in memory |
+| `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings and config state in memory |
 | `--device <path>` (repeatable) | — | no node is watched |
 | `--drop-first-ack` | — | off |
 

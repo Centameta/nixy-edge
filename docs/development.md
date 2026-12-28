@@ -3,7 +3,7 @@
 From the repo root, enter the pinned environment with
 `nix develop --no-update-lock-file`, or use Rustup with the checked-in
 [`rust-toolchain.toml`](../rust-toolchain.toml) and install [Trunk](https://trunkrs.dev/)
-for the dashboard build.
+for the dashboard and mobile PWA builds.
 
 [CI](../.github/workflows/ci.yml) runs these checks on Linux in parallel jobs.
 Its `check` job gives the overall result. Pull requests that change only
@@ -20,6 +20,7 @@ cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
 cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
 cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
 cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
+cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/dashboard && trunk build --locked)
 (cd apps/mobile-ui && trunk build --locked)
 cargo xtask circuit-check
@@ -43,7 +44,7 @@ bash bench/check-mobile-config.sh
 The codec checks cover embedded and browser targets. The separate STM32 build
 links a real firmware ELF; run the [LabWired smoke test](../firmware/stm32-node/README.md#run-the-firmware-smoke-test)
 locally to check modeled sensor input, UART telemetry, and boot-prefix slot assertions (magic `NIXY`, prefix 1 after first boot; first frame stays the golden packet). Trunk builds the
-dashboard separately from the native bench.
+dashboard and mobile PWA separately from the native bench.
 
 Rust formatting and lint rules are configured in
 [`rustfmt.toml`](../rustfmt.toml) and the workspace Clippy lints in
@@ -120,10 +121,16 @@ TCP port `17447`.
 The fleet server publishes desired configurations on the Zenoh key
 `bench/nodes/config`; `node-sim` applies higher revisions and confirms them on
 `bench/nodes/config-applied`. `POST /config` accepts
-`{"node":[u8;16],"revision":u32,"interval_ms":u32}` and `GET /config` lists
-only node-confirmed applied configurations. The check verifies that a desired
-interval changes node cadence and that a stale revision neither appears as
-applied nor changes cadence.
+`{"node":[u8;16],"revision":u32,"interval_ms":u32}`, persists desired and
+applied configs when `--db` is set, and is monotonic: a post whose revision is
+not newer than the stored desired or applied revision is ignored with `200`
+and publishes nothing. `GET /config` lists only node-confirmed applied
+configurations; `GET /config/desired` lists the desired configurations. Native
+config requests also use the Zenoh queryable `bench/gateway/config` with the
+JSON `schema: 1` envelope described in
+[`apps/fleet-server/README.md`](../apps/fleet-server/README.md#reporting-configuration).
+The check verifies that a desired interval changes node cadence and that a
+stale revision neither appears as applied nor changes cadence.
 
 `bash bench/check-readiness.sh` holds the gateway and node up for three
 seconds without a fleet server, checks that the gateway logged
@@ -315,6 +322,7 @@ Build from the repository root:
 ```sh
 cargo build --locked --bins
 (cd apps/dashboard && trunk build --locked)
+(cd apps/mobile-ui && trunk build --locked)
 ```
 
 Then run these from the repository root in separate terminals:
@@ -342,8 +350,16 @@ listed in the matching version-2 ack; unlisted rows stay pending.
 | `--spool-batch-max <n>` / `--spool-batch-max=<n>` (gateway) | `NIXY_SPOOL_BATCH_MAX` | `1` (allowed `1..=16`) |
 | `--field-link <path>` / `--field-link=<path>` (gateway) | `NIXY_FIELD_LINK` | unset: no field link |
 | `--field-link-out <path>` / `--field-link-out=<path>` (gateway) | `NIXY_FIELD_LINK_OUT` | the `--field-link` path |
-| `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window |
+| `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window and in-memory config state |
+| `--device <path>` (fleet server, repeatable) | — | no node is watched |
 | `--drop-first-ack` (fleet server) | — | off |
+| `--store <path>` / `--store=<path>` (mobile gateway) | `NIXY_MOBILE_STORE` | `nixy-mobile.db` |
+| `--store-max-rows <n>` / `--store-max-rows=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_ROWS` | `10000` (pending rows) |
+| `--store-max-bytes <n>` / `--store-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_BYTES` | `16777216` (pending payload bytes) |
+| `--history-max-rows <n>` / `--history-max-rows=<n>` (mobile gateway) | `NIXY_MOBILE_HISTORY_MAX_ROWS` | `2000` (acked history rows) |
+| `--history-max-bytes <n>` / `--history-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_HISTORY_MAX_BYTES` | `4194304` (acked payload bytes) |
+| `--batch-max <n>` / `--batch-max=<n>` (mobile gateway) | `NIXY_MOBILE_BATCH_MAX` | `1` (allowed `1..=16`) |
+| `--ui-dir <path>` / `--ui-dir=<path>` (mobile gateway) | `NIXY_MOBILE_UI_DIR` | `apps/mobile-ui/dist` |
 
 Flags win over environment variables; empty flag values, zero `max_rows` or
 `max_bytes`, batch sizes outside `1..=16` (zero, above 16, or non-integer),
@@ -360,7 +376,10 @@ to <after> bytes`. `--drop-first-ack` is bench-only fault injection: the first
 telemetry query after startup is committed and then its ack reply is dropped,
 exercising the idempotent retry; leave it off outside the bench. The `/tmp`
 paths above persist between runs; use fresh paths or remove the files for a
-clean bench.
+clean bench. The mobile gateway parses its flags the same way, rejects every
+cap that is not positive and a `--batch-max` outside `1..=16`, takes its
+positional `host:port` default `127.0.0.1:8083` (loopback only), and fails
+startup when `--ui-dir` has no `index.html`.
 
 To reproduce the outage and replay path by hand with the three terminals
 above:
@@ -395,6 +414,53 @@ the manual bench above: the check uses a temporary HTTP port and stops its
 processes at exit. Rust binaries do not reload on source changes. Rebuild and
 restart the changed service; rebuild browser assets with Trunk and refresh
 the browser for dashboard changes.
+
+### Mobile gateway and PWA
+
+`mobile-gateway` is the phone-side service from the
+[M3 plan](m3-mobile-gateway.md). Build the native binaries and the PWA as
+above, then run it against its own Turso store and the Pi's Zenoh router:
+
+```sh
+ZENOH_CONFIG=bench/client.json5 ./target/debug/mobile-gateway --store /tmp/nixy-mobile.db --ui-dir apps/mobile-ui/dist 127.0.0.1:8083
+```
+
+It subscribes to `bench/nodes/telemetry`, commits each valid version-1
+`Telemetry` frame to its local store, uploads pending rows oldest-first to
+`bench/gateway/telemetry` (1..=16 frames per query with `--batch-max`, a
+version-2 `Ack` after commit, retry with 500 ms to 5 s backoff), caches
+desired/applied config from `bench/nodes/config` and
+`bench/nodes/config-applied`, submits queued config requests on
+`bench/gateway/config`, and serves the loopback HTTP API plus the PWA from
+`--ui-dir`:
+
+- `GET /api/status` — `schema`, `uplink` (`online`/`offline`), `pending`,
+  `uploaded`, `history`, `nodes`, `last_ack_at_ms`, `last_received_at_ms`,
+  and the configured `caps`.
+- `GET /api/readings` — the last 128 retained readings in ascending `seq`
+  order, with `x-local-status: waiting|live|stale`.
+- `GET /api/config` — per-node `desired`, `applied`, and `requests` with
+  state `pending`, `accepted`, `rejected_stale`, or `invalid`.
+- `POST /api/config/request` — `{"node":[16 ints],"interval_ms":u32,`
+  `"revision":u32|null,"base_revision":u32|null}`. When omitted,
+  `base_revision` is the cached desired revision (0 if none) and `revision`
+  is `max(base_revision, cached applied revision) + 1`. Stores a `pending`
+  request and returns `202` with the row; pending requests survive restarts,
+  a `conflict` reply becomes `rejected_stale`, and a rejected request is
+  never auto-retried.
+- `GET /` — the built PWA from `--ui-dir` with the local plot and the
+  Requested / Desired / Applied config view.
+
+All JSON API responses carry `Cache-Control: no-store` and `schema: 1`, and
+the listen address must be loopback. Startup logs
+`Mobile gateway relaying node telemetry through store <path> (pending=<n>, history=<m>, batch_max=<k>)`
+and `Mobile gateway HTTP API listening on <addr>`. Pending caps
+(`--store-max-rows`, `--store-max-bytes`) evict the oldest pending rows in
+the insert transaction, a single payload larger than `--store-max-bytes` is
+rejected, acked rows are trimmed to the `--history-max-rows` /
+`--history-max-bytes` bounds, and startup compacts a wasteful store. The full
+contract is in
+[`apps/mobile-gateway/README.md`](../apps/mobile-gateway/README.md).
 
 ## Running the browser-controlled bench
 

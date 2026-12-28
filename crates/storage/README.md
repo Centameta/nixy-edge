@@ -1,8 +1,8 @@
 # Storage
 
-Durable fleet reading store on SQLite, owned by the fleet server. The crate
-owns the `readings` schema and its versioned SQL migrations in `migrations/`,
-applied on open with `PRAGMA user_version`.
+Durable fleet store on SQLite, owned by the fleet server. The crate owns the
+`readings`, `faults`, and config schemas and their versioned SQL migrations in
+`migrations/`, applied on open with `PRAGMA user_version`.
 
 ## What it owns
 
