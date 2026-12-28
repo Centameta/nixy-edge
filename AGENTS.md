@@ -5,11 +5,16 @@
 nixy-edge is Centameta's Rust-first edge telemetry platform: a simulated node
 (`apps/node-sim`), a Zenoh edge gateway (`apps/edge-gateway`), an HTTP fleet
 server (`apps/fleet-server`), a Leptos/WASM dashboard (`apps/dashboard`), a
-local bench controller, shared crates (`circuit-core`, `storage`,
-`wire-protocol`), and an STM32 Embassy firmware smoke target. Current status is
-a local live-data bench with durable storage: a Turso spool in the gateway and
-SQLite in the fleet server. Start with `README.md`, `docs/development.md`, and
-`docs/architecture.md`.
+local bench controller, shared crates, and STM32 Embassy firmware that runs in
+LabWired. Current status is the simulated slice (S1): the firmware's readings
+reach the dashboard through a durable gateway spool (Turso) and fleet store
+(SQLite), and injected faults are detected. Start with `README.md`,
+`docs/sim-slice.md`, `docs/development.md`, and `docs/architecture.md`.
+
+The entry point is `cargo xtask slice --clean`: it builds the whole chain from
+a device description, runs it with injected faults, and checks it. Set
+`NIXY_AGENT` (your profile) and `NIXY_TASK` (your card) so the run log names
+you. `docs/sim-slice.md` explains the results and how to add a device.
 
 ## Setup, build, run
 
@@ -35,7 +40,8 @@ The full check list is in `docs/development.md`. CI
 
 - `rust`: format, clippy, tests, cross-target checks, firmware build.
 - `simulation`: `cargo xtask circuit-check` and `firmware-check`.
-- `bench`: dashboard build and every `bench/check*.sh` listed in the guide.
+- `bench`: dashboard build, every `bench/check*.sh` listed in the guide, and
+  `cargo xtask slice --clean`.
 - `circuit-web`: only when an input of the browser build changes, and on `main`.
 - `check`: fails if any job above failed. Look at this one before merging.
 
@@ -66,17 +72,18 @@ cargo test --locked -p <crate>
 
 ## Key files and folders
 
-- `apps/` — `node-sim`, `edge-gateway`, `fleet-server`, `dashboard`,
-  `bench-controller`; `apps/model-trainer/` is a placeholder (README + `src/`,
+- `apps/` — `node-sim`, `labwired-node`, `edge-gateway`, `fleet-server`,
+  `dashboard`, `bench-controller`; `apps/model-trainer/` is a placeholder (README + `src/`,
   no `Cargo.toml`, not a workspace member)
-- `crates/` — `circuit-core`, `storage`, `wire-protocol`; `crates/features` and
+- `crates/` — `circuit-core`, `device-description`, `node-faults`, `storage`,
+  `wire-protocol`; `crates/features` and
   `crates/inference` are placeholders (README + `src/`, no `Cargo.toml`, not
   workspace members)
-- `devices/` — device descriptions checked by `cargo xtask device-check`
+- `devices/` — device descriptions, the input of `cargo xtask slice`
 - `firmware/stm32-node/` — Embassy firmware and LabWired smoke test
 - `hosts/` — `rpi/` and `ubuntu/` deployment definitions
-- `bench/` — Zenoh configs, shared helpers (`lib.sh`), and the bench checks
-  (`check*.sh`)
+- `bench/` — Zenoh configs, shared helpers (`lib.sh`), the bench checks
+  (`check*.sh`), and the fault scenario (`faults.yaml`)
 - `xtask/` — cross-workspace checks (`cargo xtask ...`)
 - `third_party/labwired/` — vendored LabWired subtree with its own lockfile
 - `docs/` — `development.md`, `architecture.md`, `decisions.md`,

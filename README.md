@@ -5,13 +5,23 @@ depend on internet access. This clean-slate workspace replaces the unused
 automotive prototype. The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
 informs the roadmap.
 
-**Current status: local live-data bench.** The node simulator, edge gateway,
-and fleet server run locally. The Rust/WASM dashboard displays their live
-readings. A separate local simulator page can stop and restart the three
-bench processes. A separate STM32 firmware smoke test reads a modeled BME280
-in LabWired. Storage is durable: the gateway spools telemetry in embedded
-Turso and the fleet server commits readings to SQLite, with replay after an
-outage. Hardware deployment is still planned.
+**Current status: the simulated slice (S1) works end to end.** STM32 firmware
+built from a device description runs in LabWired with a modeled BME280. Its
+readings go through the edge gateway and fleet server to the Rust/WASM
+dashboard, which also lists detected node faults. Storage is durable: the
+gateway spools telemetry in embedded Turso and the fleet server commits
+readings to SQLite, with replay after an outage. All of it is simulation;
+hardware deployment is still planned.
+
+Build the whole chain, inject faults and check the result with one command:
+
+```sh
+cargo xtask slice --clean
+```
+
+[Run the slice](docs/sim-slice.md#run-the-slice) lists what it needs and
+writes. For a bench without firmware, with a page to stop and restart its
+processes, see [Running the local bench](docs/development.md#running-the-local-bench).
 
 ## Rust-first fleet architecture
 
@@ -55,7 +65,7 @@ xtask/                       Rust orchestration for cross-workspace checks
 - [LabWired-first 2×3 Live Preview plan](docs/playground.md): reuse LabWired for simulation; the read-only deterministic Leptos/WASM Live Preview (two terminals, 2×3 grid, no backend or LLM).
 - [M1 durable replay plan](docs/m1-durable-replay.md): Turso gateway spool, idempotent SQLite fleet ingestion with ack after commit, and the outage/replay bench check.
 - [M2 hardware and offline recovery plan](docs/m2-hardware-recovery.md): UART field link, periodic STM32 node, node-retention decision, spool caps and batching, and the physical-hardware split.
-- [S1 simulated slice plan](docs/sim-slice.md): the end-to-end simulated chain, its eight pass/fail checks and current status, and the card list.
+- [S1 simulated slice](docs/sim-slice.md): the end-to-end simulated chain, how to run it and add a device, and its eight pass/fail checks.
 - [Development guide](docs/development.md): toolchains, checks, and adding a workspace member.
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
 - [Deployment profiles](docs/deployment-profiles.md): field environments, sensor workloads, and safety, security, and qualification evidence.
