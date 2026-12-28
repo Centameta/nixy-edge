@@ -1,8 +1,15 @@
 name: Workspace
 
+# Pull request commits are covered by `pull_request`; limiting `push` to `main`
+# avoids a second identical matrix that competes for scarce macOS runners.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
