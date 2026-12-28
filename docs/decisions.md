@@ -369,3 +369,55 @@ card breakdown live in [M3 mobile gateway](m3-mobile-gateway.md).
   existing unauthenticated Zenoh network for config control, and defers
   non-loopback HTTP, BLE/GPS phone-as-source, native app packaging, M4
   signed OTA, and M5 analytics.
+
+## 14. M4 signed OTA: package format, separate Pi OS and MCU paths, rollback/heartbeats, and mobile-assisted delivery
+
+This section fixes the M4 signing/package format, the separate Pi OS and MCU
+update paths, the rollback and heartbeat rules, and mobile-assisted delivery.
+The full plan, container checks, physical-hardware split, and card breakdown
+live in [M4 signed OTA](m4-signed-ota.md).
+
+- **Package and signature:** a `NIXYOTA1` container carries a JSON manifest
+  (`schema: 1`), payload bytes, and a 64-byte Ed25519 signature over a
+  domain-separated manifest (`payload_sha256` commits to the payload). Keys
+  are selected by `key_id` from a 1..=4 entry trusted-key list; rotation adds
+  a new key id, then removes the old one. Signing uses `ed25519-dalek` 2.2.0
+  (`default-features = false`, `digest` feature), verified in-container for
+  host and `thumbv7m-none-eabi`; minisign/signify/gpg/ring are rejected
+  because the tools/crates are absent or do not match Embassy Boot.
+- **Separate update paths:** `pi-os` packages carry the Linux gateway/host
+  software bundle (the roadmap's signed Core Engine container) and are
+  installed by `apps/ota-agent` into versioned release directories under
+  `--root` with an atomic `current` symlink switch, a signed health-check
+  command, automatic rollback to the previous release, and startup recovery
+  from an interrupted `activating` state. `stm32-node` packages carry a raw
+  STM32F103RB image whose `image_signature` is Ed25519 over the SHA-512
+  digest, matching Embassy Boot 0.7's `ed25519-dalek` `verify_and_mark_updated`
+  convention; a `firmware/stm32-bootloader` evaluation/buildable skeleton
+  fixes the candidate active/DFU/state/boot-prefix layout, and real install,
+  swap, revert, and power loss stay hardware-gated (M4-H2/M4-H3). Full NixOS
+  OS image updates are deferred.
+- **Version and replay rules:** `ota-agent` treats the active same
+  version+hash as `already_installed`, a failed same version+hash as
+  `failed_unchanged`, a version below the floor as `downgrade`, and the same
+  version with different bytes as `version_conflict`; the device is the final
+  authority on the floor.
+- **Rollout status and heartbeats:** `crates/storage` migration `0004_ota.sql`
+  and `fleet-server` persist packages, devices, rollouts, and heartbeats;
+  HTTP `POST /ota/packages`, `POST /ota/rollouts`, `GET /ota/status` and the
+  Zenoh `bench/gateway/ota` queryable expose them. Rollouts use an explicit
+  ordered device list with the first device as canary (others offered only
+  after the canary reports `active`), pause on any `rolled_back`/`failed`
+  report or stale heartbeat, and complete only when every device reports
+  `active` at the rollout version.
+- **Mobile-assisted delivery:** `mobile-gateway` store schema version 2 adds
+  `ota_packages` and `ota_deliveries`; the PWA and `/api/ota` endpoints cache
+  a signed package and queue delivery to the Pi's `bench/device/ota`
+  queryable. The phone marks a delivery terminal only after the Pi's
+  `commit` reply (ack-after-commit) and reports `delivery_ack` to the fleet
+  server until accepted; the phone never signs or bypasses Pi verification.
+- **Open and deferred:** uplink auth/TLS and command authorization (M2 §9)
+  remain open; M4 authenticates artifacts, not callers, keeps HTTP APIs
+  loopback-only, and defers dashboard rollout triggers, full OS image
+  updates, secure boot/readout protection, HSM key custody, MCU delivery over
+  UART from the phone, and M5 analytics.
