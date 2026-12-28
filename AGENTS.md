@@ -59,6 +59,23 @@ cargo test --locked -p <crate>
 `target/simulation-runs/`; inspect that run's `result.json`, `uart.log`, and
 `waveform.csv`. The checks validate modeled scenarios, not physical hardware.
 
+## Quality checks (before calling work done)
+
+`python3 scripts/quality.py` runs the eight checks in `QUALITY.md`; the
+`Quality` workflow runs it on every code PR. Before you call a card done:
+
+- Run the checks that cover your change (`--only tests panics`, for example)
+  and make sure the `Quality` job is green, not only `check`.
+- Gates (tests, dependencies, secrets, simulator) must pass. Ratchets
+  (coverage, unsafe, panics, complexity) must not get worse than
+  `quality/baseline.json`. After an improvement, run `--update-baseline` and
+  commit the file.
+- Never delete or weaken tests, add `#[allow]`, allowlist a secret or ignore an
+  advisory to make a check pass. If a check is wrong, fix the check in its own
+  PR and say why.
+- Never write that nixy-edge is certified, compliant or safe for real
+  vehicles; these checks do not show that.
+
 ## Code style and conventions
 
 - Workspace lints in `Cargo.toml`: `unsafe_code = "forbid"`,

@@ -1,0 +1,6 @@
+{
+  "complexity": 5,
+  "coverage": 83.2,
+  "panics": 28,
+  "unsafe": 2
+}

@@ -23,3 +23,5 @@ Cargo.lock.bak
 *.swp
 *.swo
 *~
+__pycache__/
+mutants.out*/
