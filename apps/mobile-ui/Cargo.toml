@@ -1,0 +1,35 @@
+[package]
+name = "mobile-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mobile-ui"
+path = "src/main.rs"
+required-features = ["browser"]
+
+[features]
+browser = [
+    "dep:gloo-net",
+    "dep:gloo-timers",
+    "dep:hex",
+    "dep:leptos",
+    "dep:serde",
+    "dep:web-sys",
+    "dep:wire-protocol",
+]
+
+[dependencies]
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
+gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+hex = { version = "0.4", optional = true }
+leptos = { version = "0.8", default-features = false, features = ["csr"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+web-sys = { version = "0.3", features = ["Event", "SubmitEvent"], optional = true }
+wire-protocol = { workspace = true, optional = true }
+
+[lints]
+workspace = true

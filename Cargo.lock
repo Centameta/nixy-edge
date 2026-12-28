@@ -3256,6 +3256,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mobile-ui"
+version = "0.2.0"
+dependencies = [
+ "gloo-net",
+ "gloo-timers",
+ "hex",
+ "leptos",
+ "serde",
+ "web-sys",
+ "wire-protocol",
+]
+
+[[package]]
 name = "nanorand"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

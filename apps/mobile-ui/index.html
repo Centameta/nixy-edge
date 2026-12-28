@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nixy Mobile Gateway</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link data-trunk rel="rust" data-bin="mobile-ui" data-cargo-features="browser" />
+    <link data-trunk rel="css" href="style.css" />
+  </head>
+  <body></body>
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .register('/sw.js', { scope: '/' })
+        .then(function () {
+          return navigator.serviceWorker.ready;
+        })
+        .then(function () {
+          document.documentElement.setAttribute('data-sw', 'registered');
+        });
+    }
+  </script>
+</html>
