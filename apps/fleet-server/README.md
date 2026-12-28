@@ -1,7 +1,8 @@
 # Fleet server
 
-Receives forwarded Zenoh telemetry, acknowledges durable commits, and serves
-recent readings and reporting configuration over a loopback HTTP API.
+Receives forwarded Zenoh telemetry, acknowledges durable commits, serves
+native-to-native config control on `bench/gateway/config`, and serves recent
+readings and reporting configuration over a loopback HTTP API.
 
 ## Ingest and acknowledgment
 
@@ -81,6 +82,32 @@ the same state is kept in memory with the same rules.
   older is a duplicate no-op), logging
   `Applied config node=<32 hex> revision=<n> interval_ms=<m> outcome=<new|duplicate>`
   and updating the node's fault watch as before.
+- `bench/gateway/config` is a Zenoh queryable for native-to-native config
+  control using a JSON envelope (`schema: 1`, outside `wire-protocol`).
+  Request: `{"schema":1,"node":[16 bytes],"base_revision":n,"revision":n,"interval_ms":n}`.
+  Reply:
+  `{"schema":1,"outcome":"accepted"|"conflict"|"invalid"|"error","desired":{"revision":n,"interval_ms":m}|null,"applied":{...}|null,"detail":"..."}`.
+  - `accepted`: `base_revision` equalled the current desired revision (0
+    when none) and `revision` was greater than both the current desired and
+    applied revisions. The desired config is committed through storage and
+    the v1 `DesiredConfig` is published on `bench/nodes/config` before the
+    reply is sent; `desired` is the committed config and `applied` the
+    node-confirmed snapshot.
+  - `conflict`: `base_revision` did not match the current desired revision or
+    `revision` was not newer than the current desired/applied revisions.
+    Nothing is stored or published; the reply carries the current
+    desired/applied snapshots.
+  - `invalid`: unparseable JSON, an unsupported `schema`, a `node` that is
+    not 16 bytes, or zero `revision`/`interval_ms`. `desired` and `applied`
+    are null.
+  - `error`: storage or publish failure; `desired` and `applied` carry the
+    last known snapshot and the phone leaves the request pending and retries.
+  - Queries take the same lock as `POST /config` and `AppliedConfig` ingest,
+    so concurrent requests serialize and desired never moves backwards.
+  - Logs: `Config request accepted node=<32 hex> base=<b> revision=<r> interval_ms=<m>`;
+    `Config request conflict node=<32 hex> base=<b> revision=<r> reason=<base_mismatch|revision_not_newer> current_desired=<r|none> current_applied=<r|none>`;
+    `Config request invalid [node=... base=... revision=... interval_ms=...] detail=<detail>`;
+    `Config request error node=<32 hex> base=<b> revision=<r> interval_ms=<m> detail=<detail>`.
 
 ## Configuration
 
