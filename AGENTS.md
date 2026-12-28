@@ -5,10 +5,11 @@
 nixy-edge is Centameta's Rust-first edge telemetry platform: a simulated node
 (`apps/node-sim`), a Zenoh edge gateway (`apps/edge-gateway`), an HTTP fleet
 server (`apps/fleet-server`), a Leptos/WASM dashboard (`apps/dashboard`), a
-local bench controller, shared crates (`circuit-core`, `sim-core`,
-`wire-protocol`, `playground-wasm`), and an STM32 Embassy firmware smoke
-target. Current status is a local live-data bench; storage is in memory. Start
-with `README.md`, `docs/development.md`, and `docs/architecture.md`.
+local bench controller, shared crates (`circuit-core`, `storage`,
+`wire-protocol`), and an STM32 Embassy firmware smoke target. Current status is
+a local live-data bench with durable storage: a Turso spool in the gateway and
+SQLite in the fleet server. Start with `README.md`, `docs/development.md`, and
+`docs/architecture.md`.
 
 ## Setup, build, run
 
@@ -29,25 +30,23 @@ with `README.md`, `docs/development.md`, and `docs/architecture.md`.
 
 ## Tests and linters
 
-The full check list (mirrors `.github/workflows/ci.yml`) is in
-`docs/development.md`:
+The full check list is in `docs/development.md`. CI
+(`.github/workflows/ci.yml`) runs it on Linux only, split into parallel jobs:
+
+- `rust`: format, clippy, tests, cross-target checks, firmware build.
+- `simulation`: `cargo xtask circuit-check` and `firmware-check`.
+- `bench`: dashboard build and every `bench/check*.sh` listed in the guide.
+- `circuit-web`: only when an input of the browser build changes, and on `main`.
+- `check`: fails if any job above failed. Look at this one before merging.
+
+A pull request that changes only Markdown skips everything but `check`. Before
+pushing, run the quick checks for what you changed, plus the bench or `xtask`
+check that covers it, and leave the full list to CI:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
-cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
-cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
-cargo check --locked -p playground-wasm --target wasm32-unknown-unknown
-cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
-cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
-cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
-(cd apps/dashboard && trunk build --locked)
-cargo xtask circuit-check
-cargo xtask firmware-check
-cargo xtask circuit-web
-bash bench/check.sh --dashboard
-bash bench/check-controller.sh
+cargo clippy --locked -p <crate> --all-targets -- -D warnings
+cargo test --locked -p <crate>
 ```
 
 `cargo xtask circuit-check` / `firmware-check` write fresh artifacts under
@@ -70,13 +69,14 @@ bash bench/check-controller.sh
 - `apps/` — `node-sim`, `edge-gateway`, `fleet-server`, `dashboard`,
   `bench-controller`; `apps/model-trainer/` is a placeholder (README + `src/`,
   no `Cargo.toml`, not a workspace member)
-- `crates/` — `circuit-core`, `sim-core`, `wire-protocol`, `playground-wasm`;
-  `crates/storage`, `crates/features`, `crates/inference` are placeholders
-  (README + `src/`, no `Cargo.toml`, not workspace members)
+- `crates/` — `circuit-core`, `storage`, `wire-protocol`; `crates/features` and
+  `crates/inference` are placeholders (README + `src/`, no `Cargo.toml`, not
+  workspace members)
+- `devices/` — device descriptions checked by `cargo xtask device-check`
 - `firmware/stm32-node/` — Embassy firmware and LabWired smoke test
 - `hosts/` — `rpi/` and `ubuntu/` deployment definitions
-- `bench/` — Zenoh configs and bench harness (`check.sh`,
-  `check-config.sh`, `check-controller.sh`, `check-readiness.sh`)
+- `bench/` — Zenoh configs, shared helpers (`lib.sh`), and the bench checks
+  (`check*.sh`)
 - `xtask/` — cross-workspace checks (`cargo xtask ...`)
 - `third_party/labwired/` — vendored LabWired subtree with its own lockfile
 - `docs/` — `development.md`, `architecture.md`, `decisions.md`,
