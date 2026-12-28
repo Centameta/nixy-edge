@@ -1,0 +1,33 @@
+# mobile-ui
+
+Local PWA view for `mobile-gateway` (nixy-edge M3-8): live temperature plot,
+upload queue history, and Requested / Desired / Applied configuration per
+node, plus a form that posts new interval requests to `/api/config/request`.
+
+A Leptos CSR app, browser-only (`[[bin]] required-features = ["browser"]`),
+served by `mobile-gateway` at `GET /`.
+
+## Build
+
+```sh
+cargo build --locked -p mobile-ui --target wasm32-unknown-unknown --features browser
+(cd apps/mobile-ui && trunk build --locked)
+```
+
+`dist/` is the deployable app shell; serve it on the same origin as
+`mobile-gateway` and open it in a browser.
+
+## PWA
+
+- `manifest.webmanifest` — standalone app, `start_url "/"`, 192×192 and
+  512×512 icons under `icons/`.
+- `sw.js` — precaches the app shell and static assets; `/api/*` is never
+  cached. After `navigator.serviceWorker.ready`, `<html data-sw="registered">`.
+
+## Checks
+
+```sh
+cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
+cargo test --workspace --locked
+cargo fmt --all --check
+```
