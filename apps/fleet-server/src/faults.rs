@@ -91,7 +91,8 @@ impl Watch {
         let (min, max) = self.range;
         let value = reading.temperature_centi_c;
         if !(min..=max).contains(&value) {
-            let detail = format!("{value} is outside {min} to {max} hundredths");
+            let [value, min, max] = [value, min, max].map(|centi| f64::from(centi) / 100.0);
+            let detail = format!("{value:.2} °C is outside {min:.2} to {max:.2} °C");
             faults.push(self.fault(FaultKind::OutOfRange, record, now_ms, detail));
         }
         self.last = Some(Last {
