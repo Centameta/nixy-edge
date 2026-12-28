@@ -26,6 +26,9 @@ section { background: #182534; border: 1px solid #34475b; border-radius: .75rem;
 svg { display: block; width: 100%; background: #101822; border-radius: .5rem; color: #77decf; }
 .range { font-size: .9rem; margin-bottom: 0; }
 .error { color: #ffb6a5; }
+.faults { display: grid; gap: .75rem; list-style: none; margin: 0; padding: 0; }
+.faults li { border-left: 2px solid #ffb6a5; padding-left: .65rem; }
+.faults span, .faults code { display: block; font-size: .85rem; overflow-wrap: anywhere; color: #b7c8da; }
 a { color: #77decf; }
 .devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .75rem; }
 .device-card { min-width: 0; margin-top: 0; }

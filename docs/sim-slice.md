@@ -19,7 +19,7 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 ## Status against the milestone checks
 
 Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-05 have
-since updated checks 1 to 3, and S1-06 and S1-07 check 6. `pass` means a repeatable command in this
+since updated checks 1 to 3, and S1-06 to S1-08 checks 5 and 6. `pass` means a repeatable command in this
 repository proves the check, `partial` means only part of it is proven, and
 `missing` means nothing implements it.
 
@@ -29,8 +29,8 @@ repository proves the check, `partial` means only part of it is proven, and
 | 2 | The node runs in simulation and produces readings. | pass | `bash bench/check-sim-link.sh` runs the firmware in LabWired at real-time speed; `cargo xtask firmware-check` checks its exact frames. |
 | 3 | The gateway receives node data over the simulated link. | pass | `bash bench/check-sim-link.sh`: firmware UART output reaches the gateway field link and `/readings`, and `POST /config` reaches the firmware. |
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
-| 5 | The dashboard shows live readings from the stored data. | partial | A manual headless Chromium run showed the latest temperature updating. `bench/check.sh --dashboard` checks only the served page title, so no script in the repository proves rendering. |
-| 6 | Each injected fault type appears on the dashboard as a detected fault. | missing | The [injector](#fault-scenarios) and [detection](../apps/fleet-server/README.md#fault-detection) exist; the fault panel does not. |
+| 5 | The dashboard shows live readings from the stored data. | partial | `bash bench/check-dashboard.sh` finds the latest reading in the rendered page, from fixture data. No script yet renders data from the running chain. |
+| 6 | Each injected fault type appears on the dashboard as a detected fault. | partial | The [injector](#fault-scenarios) and [detection](../apps/fleet-server/README.md#fault-detection) exist and the dashboard lists detected faults. No script yet runs the whole path. |
 | 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | missing | No such `xtask` subcommand in `xtask/src/main.rs`. |
 | 8 | No human step was needed; the run log shows which agent did each step. | missing | No run log format or writer. |
 
@@ -185,6 +185,3 @@ two equal.
 | S1-11 | `cargo xtask slice --clean` | S1-04, S1-09, S1-10 | A fresh clone exits 0 with 8 of 8 checks in `result.json` and leaves no process running. |
 | S1-12 | Docs close-out | S1-11 | `README.md` and `AGENTS.md` name the entry point; every check above is `pass`. |
 | S1-13 | Proof run: a new node with no human step | S1-12 | A new device passes the slice; every run-log step has an agent actor. |
-
-Check 5 needs a scripted rendering assertion. S1-08's headless dashboard check
-is the natural place for it: assert a live reading as well as the fault IDs.

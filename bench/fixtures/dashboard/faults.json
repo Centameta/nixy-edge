@@ -1,0 +1,6 @@
+[
+  {"fault_id": "dropped-02020202020202020202020202020202-0-3", "kind": "dropped", "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3], "detected_at_ms": 1798416003000, "detail": "missing 1 before reading 4"},
+  {"fault_id": "delayed-02020202020202020202020202020202-0-4", "kind": "delayed", "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4], "detected_at_ms": 1798416004000, "detail": "arrived 2044 ms after the reading before it"},
+  {"fault_id": "out_of_range-02020202020202020202020202020202-0-6", "kind": "out_of_range", "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6], "detected_at_ms": 1798416006000, "detail": "91.11 °C is outside -40.00 to 85.00 °C"},
+  {"fault_id": "silent-02020202020202020202020202020202-0-8", "kind": "silent", "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8], "detected_at_ms": 1798416008000, "detail": "nothing for 3009 ms after reading 7"}
+]

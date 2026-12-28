@@ -29,6 +29,7 @@ bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
 bash bench/check-sim-link.sh
+bash bench/check-dashboard.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -163,6 +164,12 @@ real firmware: it builds the device, runs it in LabWired through
 waits for three readings, sends `POST /config` with a 200 ms interval, waits
 for the firmware's confirmation in `GET /config`, then requires ten more
 readings within six seconds, no duplicate records, and an empty `GET /faults`.
+
+`bash bench/check-dashboard.sh` serves the built dashboard with the API
+responses in `bench/fixtures/dashboard`, renders it in headless Chrome or
+Chromium, and requires the latest temperature and every fault ID in the
+rendered page. It needs `python3` and a browser: it uses `$CHROME`, or the
+first of `google-chrome` and `chromium` on the `PATH`.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte

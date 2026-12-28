@@ -164,4 +164,15 @@ mod tests {
         assert_eq!("out_of_range".parse(), Ok(FaultKind::OutOfRange));
         assert!("jitter".parse::<FaultKind>().is_err());
     }
+
+    #[test]
+    fn dashboard_fixture_matches_the_served_format() {
+        const FIXTURE: &str = include_str!("../../../bench/fixtures/dashboard/faults.json");
+        let faults: Vec<Fault> = serde_json::from_str(FIXTURE).expect("fixture is valid");
+        assert_eq!(faults.len(), 4);
+        for fault in faults {
+            let expected = fault_id(fault.kind, fault.node, fault.record.into());
+            assert_eq!(fault.fault_id, expected);
+        }
+    }
 }

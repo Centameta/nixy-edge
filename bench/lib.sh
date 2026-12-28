@@ -139,3 +139,30 @@ start_sim_chain() {
     start node bench/client.json5 "$bin_dir/labwired-node" --build "$logs/device" \
         --field-link-out "$logs/uplink.fifo" --field-link-in "$logs/downlink.fifo" "$@"
 }
+
+# Prints the browser that renders the dashboard: $CHROME, or an installed one.
+find_chrome() {
+    local name
+    for name in "${CHROME:-}" google-chrome google-chrome-stable chromium chromium-browser; do
+        if [[ -n "$name" ]] && command -v -- "$name"; then
+            return 0
+        fi
+    done
+    echo "No Chrome or Chromium found; install one or set CHROME to its path" >&2
+    return 1
+}
+
+# Prints the DOM of a page after its scripts ran for a few virtual seconds.
+render() {
+    local chrome
+    chrome="$(find_chrome)"
+    # The sandbox needs privileges that containers lack; only our own page loads.
+    timeout 60 "$chrome" --headless --no-sandbox --disable-gpu --no-proxy-server \
+        --user-data-dir="$logs/chrome" --virtual-time-budget=5000 --dump-dom "$1" \
+        2>"$logs/chrome.log"
+}
+
+# Prints the fault IDs in stdin, one per line, sorted, repeats included.
+fault_ids() {
+    { grep -oE '(dropped|delayed|out_of_range|silent)-[0-9a-f]{32}-[0-9]+-[0-9]+' || true; } | sort
+}

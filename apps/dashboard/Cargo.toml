@@ -17,16 +17,18 @@ path = "src/circuit_lab.rs"
 required-features = ["circuit-lab"]
 
 [features]
-browser = ["dep:gloo-net", "dep:gloo-timers", "dep:leptos", "dep:serde", "dep:web-sys", "dep:wire-protocol"]
+browser = ["dep:gloo-net", "dep:gloo-timers", "dep:js-sys", "dep:leptos", "dep:node-faults", "dep:serde", "dep:web-sys", "dep:wire-protocol"]
 circuit-lab = ["dep:gloo-timers", "dep:leptos", "dep:labwired-config", "dep:labwired-core", "dep:labwired-loader", "dep:serde_yaml"]
 
 [dependencies]
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
 gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+js-sys = { version = "0.3", optional = true }
 labwired-config = { path = "../../third_party/labwired/crates/config", optional = true }
 labwired-core = { path = "../../third_party/labwired/crates/core", optional = true }
 labwired-loader = { path = "../../third_party/labwired/crates/loader", optional = true }
 leptos = { version = "0.8.20", default-features = false, features = ["csr"], optional = true }
+node-faults = { path = "../../crates/node-faults", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_yaml = { version = "0.9", optional = true }
 web-sys = { version = "0.3", features = ["Location", "Window"], optional = true }

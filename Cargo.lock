@@ -1015,10 +1015,12 @@ version = "0.2.0"
 dependencies = [
  "gloo-net",
  "gloo-timers",
+ "js-sys",
  "labwired-config",
  "labwired-core",
  "labwired-loader",
  "leptos",
+ "node-faults",
  "serde",
  "serde_yaml",
  "web-sys",
