@@ -168,6 +168,90 @@ of the MCU image bytes, matching Embassy Boot 0.7's `ed25519-dalek`
 `verify_and_mark_updated` convention (`hash::<Sha512>(update_len, ...)` then
 `public_key.verify(&message, &signature)`).
 
+## Signing CLI (`cargo xtask ota-package` / `ota-image`)
+
+M4-2 adds two `xtask` subcommands that wrap the builders above:
+
+```sh
+# pi-os package from a payload directory
+cargo xtask ota-package --kind pi-os --target pi-gateway --version <n> \
+  --label <label> --key-file <32-byte seed> --key-id <k> \
+  --payload-dir <dir> --health-check <relative argv0> \
+  [--health-arg <arg> ...] --out <file>
+
+# stm32-node package from a raw MCU image
+cargo xtask ota-image --image <bin> --version <n> --label <label> \
+  --target stm32f103rb --key-file <seed> --key-id <k> --out <file>
+```
+
+* `--key-file` is read as **raw bytes** and must be exactly 32 bytes (an
+  Ed25519 seed); other sizes and missing files are rejected.
+* `--payload-dir` walks every regular file recursively in sorted relative-path
+  order (`bin/health-check` < `etc/nixy.conf`, ...). Files must be mode
+  `0644` or `0755`; symlinks, other modes, and empty directories are rejected.
+  The manifest `files` entries use those paths and modes.
+* `--health-check` is the relative `argv[0]` and must name a payload file;
+  each `--health-arg` is appended to `health_check.argv`.
+* `--version` and `--key-id` must be `> 0`; `--target` and `--label` follow the
+  schema-1 rules in §4.2.2. `ota-package` accepts only `--kind pi-os`.
+* Output is deterministic: identical inputs produce identical package bytes
+  and signature, so re-running the CLI regenerates committed fixtures exactly.
+
+## Fixtures (`bench/fixtures/ota/`)
+
+Committed deterministic fixtures from plan §5.1 (tiny test scripts/config, no
+secrets). The seed is explicitly **test-only and non-secret** — never valid
+for a field deployment:
+
+* `test-seed.txt` — exactly 32 ASCII bytes
+  `nixy-edge-test-only-seed-0000001` (key id `1`, the pi-os test key).
+* `test-trusted-keys.json` — trust store for key ids `1` (pi-os), `2`
+  (stm32-node; 32 bytes of `0x22`, matching the crate golden test), and `3`
+  (rotation test key; 32 bytes of `0x33`; no fixture is signed with it).
+* `payload-v1/` … `payload-v7/` and `payload-v5-other/` — tiny pi-os bundles
+  with `bin/health-check` (exit 0), `bin/health-check-fail` (exit 1),
+  `bin/health-check-slow` (`sleep 30`), and `etc/nixy.conf`; the manifest's
+  `health_check.argv` selects the behavior per fixture.
+* `mcu-image-v1.bin` — deterministic 29-byte raw MCU test image.
+
+| Fixture | Kind | Target | Version | Label | Key | Health argv | Purpose |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `pi-os-v1.nixyota` | `pi-os` | `pi-gateway` | 1 | `0.1.0` | 1 | `bin/health-check ok` | first install |
+| `pi-os-v2.nixyota` | `pi-os` | `pi-gateway` | 2 | `0.2.0` | 1 | `bin/health-check` | upgrade |
+| `pi-os-v2-tampered.nixyota` | `pi-os` | `pi-gateway` | 2 | `0.2.0` | 1 | `bin/health-check` | last payload byte flipped, signature unchanged → verify fails |
+| `pi-os-v3-wrong-target.nixyota` | `pi-os` | `pi-gateway-02` | 3 | `0.3.0` | 1 | `bin/health-check` | `wrong_target` gate |
+| `pi-os-v4-bad-health.nixyota` | `pi-os` | `pi-gateway` | 4 | `0.4.0` | 1 | `bin/health-check-fail` | health check exits 1 → rollback |
+| `pi-os-v5.nixyota` | `pi-os` | `pi-gateway` | 5 | `0.5.0` | 1 | `bin/health-check` | upgrade |
+| `pi-os-v5-other.nixyota` | `pi-os` | `pi-gateway` | 5 | `0.5.0-other` | 1 | `bin/health-check` | same version, different payload → `version_conflict` |
+| `pi-os-v6-slow-health.nixyota` | `pi-os` | `pi-gateway` | 6 | `0.6.0` | 1 | `bin/health-check-slow` | sleeps 30 s → kill during `activating` |
+| `pi-os-v7.nixyota` | `pi-os` | `pi-gateway` | 7 | `0.7.0` | 1 | `bin/health-check` | post-recovery update |
+| `mcu-v1.nixyota` | `stm32-node` | `stm32f103rb` | 1 | `0.3.0` | 2 | — | valid MCU package |
+| `mcu-v1-tampered.nixyota` | `stm32-node` | `stm32f103rb` | 1 | `0.3.0` | 2 | — | last image byte flipped, signature unchanged → verify fails |
+
+Tampered fixtures are the valid fixture with the **last payload byte XOR
+`0x01`** and the trailing 64-byte signature unchanged.
+
+Regeneration (from the repository root; `mcu-seed.bin` is the 32-byte `0x22`
+key id 2 seed, kept out of the repository because only the explicit ASCII
+test-only seed is committed):
+
+```sh
+F=bench/fixtures/ota
+cargo xtask ota-package --kind pi-os --target pi-gateway --version 1 --label 0.1.0 \
+  --key-file $F/test-seed.txt --key-id 1 --payload-dir $F/payload-v1 \
+  --health-check bin/health-check --health-arg ok --out $F/pi-os-v1.nixyota
+# ...same pattern for v2..v7, v5-other, and the v3/v4/v6 variants...
+cargo xtask ota-image --image $F/mcu-image-v1.bin --version 1 --label 0.3.0 \
+  --target stm32f103rb --key-file mcu-seed.bin --key-id 2 --out $F/mcu-v1.nixyota
+```
+
+`crates/ota/tests/fixtures.rs` verifies every valid fixture with
+`test-trusted-keys.json`, asserts the tampered fixtures fail with
+`PayloadHashMismatch` and an unchanged signature, checks the payload
+directories/health scripts, and pins each fixture's golden SHA-256.
+`xtask/tests/ota_cli.rs` regenerates every committed fixture byte for byte
+through the CLI, rejects non-32-byte seeds, and rejects invalid CLI inputs.
+
 ## Determinism
 
 Manifest JSON is serialized in the fixed schema-1 field order, Ed25519 signing

@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 device-description = { path = "../crates/device-description" }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["digest"] }
+ota = { path = "../crates/ota" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9.34"

@@ -6549,6 +6549,8 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "device-description",
+ "ed25519-dalek",
+ "ota",
  "serde",
  "serde_json",
  "serde_yaml",
