@@ -68,6 +68,23 @@ Each run writes `target/slice-runs/<run_id>/`:
 Nothing else changes: the firmware, manifests, detection limits and checks all
 come from the description.
 
+### On pull requests
+
+CI runs the slice for the reference device on every pull request that changes
+more than Markdown. The `slice` job's result, with the eight checks and the run
+log, is posted as one comment that each push updates. After a failure the
+comment ends with the failed step's output. The CI run linked in the comment
+has the whole run directory as the `slice-run` artifact.
+
+Pull requests from forks and Dependabot get no comment, because their token is
+read-only; the job summary shows the same report.
+
+`cargo xtask slice-report [run ID]` prints the report for a local run, by
+default the latest.
+
+LabWired's GitHub Action also keeps one updated comment per pull request. This
+one shares no code with it and uploads nothing outside GitHub.
+
 ## Connect a coding agent
 
 `cargo xtask mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)

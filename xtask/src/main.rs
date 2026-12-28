@@ -2,6 +2,7 @@
 
 mod firmware;
 mod mcp;
+mod report;
 mod run_log;
 mod sim_config;
 mod slice;
@@ -22,7 +23,8 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
-    slice [--clean] [--device <device.yaml>] [--run-id <id>] | mcp>, \
+    slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
+    slice-report [run ID] | mcp>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -442,6 +444,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("run-log-check passed: {} steps", steps.len());
             Ok(())
         }
+        ["slice-report"] => {
+            let run_id = slice::latest_run(&root)?.ok_or("no slice has run yet")?;
+            report::print(&root, &run_id)
+        }
+        ["slice-report", run_id] => report::print(&root, run_id),
         ["mcp"] => mcp::serve(&root),
         ["slice", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
