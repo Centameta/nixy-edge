@@ -1,6 +1,7 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
 mod firmware;
+mod run_log;
 mod sim_config;
 
 use std::{
@@ -18,7 +19,7 @@ const REFERENCE_DEVICE: &str = "devices/stm32-bme280/device.yaml";
 const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
-    device-build <device.yaml> --out <directory>>, \
+    device-build <device.yaml> --out <directory> | run-log-check <run.jsonl>>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -432,6 +433,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ["device-build", path, "--out", out] => {
             build_device(&root, Path::new(path), Path::new(out))
+        }
+        ["run-log-check", path] => {
+            let steps = run_log::check(Path::new(path))?;
+            println!("run-log-check passed: {} steps", steps.len());
+            Ok(())
         }
         _ => Err(USAGE.into()),
     }
