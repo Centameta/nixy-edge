@@ -5,7 +5,11 @@ From the repo root, enter the pinned environment with
 [`rust-toolchain.toml`](../rust-toolchain.toml) and install [Trunk](https://trunkrs.dev/)
 for the dashboard build.
 
-Run the same checks as [CI](../.github/workflows/ci.yml):
+[CI](../.github/workflows/ci.yml) runs these checks on Linux in parallel jobs.
+Its `check` job gives the overall result. Pull requests that change only
+Markdown skip the other jobs, and `circuit-web` runs only when one of its inputs
+changes; pushes to `main` run everything. Before pushing, run the checks that
+cover your change rather than the whole list:
 
 ```sh
 cargo fmt --all --check
