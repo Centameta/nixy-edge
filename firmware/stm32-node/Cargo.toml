@@ -21,6 +21,9 @@ bench = false
 [features]
 firmware = []
 
+[build-dependencies]
+device-description = { path = "../../crates/device-description" }
+
 [target.thumbv7m-none-eabi.dependencies]
 bme280 = "0.5.1"
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }

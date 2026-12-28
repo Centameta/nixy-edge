@@ -1067,6 +1067,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "device-description"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_yaml",
+ "wire-protocol",
+]
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4999,6 +5008,7 @@ dependencies = [
  "bme280",
  "cortex-m",
  "cortex-m-rt",
+ "device-description",
  "embassy-stm32",
  "embedded-hal 1.0.0",
  "panic-halt",
@@ -6414,7 +6424,7 @@ dependencies = [
 name = "xtask"
 version = "0.2.0"
 dependencies = [
- "serde",
+ "device-description",
  "serde_json",
  "serde_yaml",
  "wire-protocol",

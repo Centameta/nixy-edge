@@ -24,10 +24,9 @@ use wire_protocol::{
     MAX_UART_LINE_BYTES, Message, NodeId, Reading, RecordId, decode_uart_line, encode_uart_line,
 };
 
-/// Node identity provisioned for the bench sensor.
-const BENCH_NODE: NodeId = NodeId([2; 16]);
-/// Reporting interval until the first `DesiredConfig` is applied.
-const DEFAULT_INTERVAL_MS: u32 = 1000;
+// `NODE` and `DEFAULT_INTERVAL_MS`, generated from the device description.
+include!(concat!(env!("OUT_DIR"), "/device.rs"));
+
 /// Sleep slice; RX is polled between slices so a `CONFIG` line applies promptly.
 const SLEEP_SLICE_MS: u32 = 10;
 
@@ -129,7 +128,7 @@ impl FieldLink {
         let Ok(Message::DesiredConfig(config)) = decode_uart_line(&self.buffer[..self.len]) else {
             return;
         };
-        if config.node != BENCH_NODE || config.revision.get() <= self.applied_revision {
+        if config.node != NODE || config.revision.get() <= self.applied_revision {
             return;
         }
         self.applied_revision = config.revision.get();
@@ -189,7 +188,7 @@ fn main() -> ! {
                 let scaled = reading.temperature * 100.0;
                 let temperature_centi_c = (scaled + 0.5_f32.copysign(scaled)) as i16;
                 let message = Message::Telemetry(Reading {
-                    node: BENCH_NODE,
+                    node: NODE,
                     record: record_id(boot_prefix, sequence),
                     temperature_centi_c,
                 });

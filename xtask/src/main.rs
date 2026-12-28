@@ -1,6 +1,6 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
-mod device;
+mod firmware;
 mod sim_config;
 
 use std::{
@@ -13,7 +13,8 @@ use std::{
 
 const STEP_NS: u64 = 100_000;
 const RC_TARGET: &str = "thumbv7em-none-eabi";
-const STM32_TARGET: &str = "thumbv7m-none-eabi";
+/// Device that firmware checks use when none is given.
+const REFERENCE_DEVICE: &str = "devices/stm32-bme280/device.yaml";
 const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory>>, \
@@ -142,7 +143,8 @@ fn check(
     requested: Option<&Path>,
     device: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let device = device.map(|path| device::load(root, path)).transpose()?;
+    let generated = device.is_some();
+    let device = device.map_or_else(|| root.join(REFERENCE_DEVICE), Path::to_path_buf);
     let labwired = root.join("third_party/labwired");
     let labwired_target = root.join("target/labwired-build");
     let output = output_dir(root, name, requested)?;
@@ -155,31 +157,14 @@ fn check(
             build_rc_firmware(root)?,
         )
     } else {
-        let firmware_target = root.join("target");
-        build(
-            root,
-            root,
-            &firmware_target,
-            &[
-                "-p",
-                "stm32-node",
-                "--features",
-                "firmware",
-                "--release",
-                "--target",
-                STM32_TARGET,
-            ],
-        )?;
-        let script = match &device {
-            Some(device) => sim_config::write(root, device, &output.join("sim-config"))?,
-            None => root.join("bench/stm32-node.test.yaml"),
+        let device = firmware::load(root, &device)?;
+        let firmware = firmware::build(root, &device)?;
+        let script = if generated {
+            sim_config::write(root, &device, &output.join("sim-config"))?
+        } else {
+            root.join("bench/stm32-node.test.yaml")
         };
-        (
-            script,
-            firmware_target
-                .join(STM32_TARGET)
-                .join("release/stm32-node"),
-        )
+        (script, firmware)
     };
 
     let mut command = Command::new(
@@ -421,14 +406,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ["validate-session"] => validate_session(&root),
         ["device-check", path] => {
-            println!(
-                "device-check passed: {}",
-                device::load(&root, Path::new(path))?
-            );
+            let device = firmware::load(&root, Path::new(path))?;
+            println!("device-check passed: {}", device.device);
             Ok(())
         }
         ["device-sim-config", path, "--out", out] => {
-            let device = device::load(&root, Path::new(path))?;
+            let device = firmware::load(&root, Path::new(path))?;
             let script = sim_config::write(&root, &device, Path::new(out))?;
             println!("LabWired test script: {}", script.display());
             Ok(())

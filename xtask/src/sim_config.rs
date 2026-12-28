@@ -7,11 +7,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use device_description::Device;
 use wire_protocol::{
     MAX_UART_LINE_BYTES, Message, NodeId, Reading, RecordId, ReportingConfig, encode_uart_line,
 };
 
-use crate::{STM32_TARGET, device::Device};
+use crate::firmware::DeviceFirmware;
 
 /// Directory of the chips LabWired bundles and resolves by bare name.
 const BUILTIN_CHIPS: &str = "third_party/labwired/configs/chips";
@@ -31,10 +32,14 @@ struct Manifests {
 }
 
 /// Write both manifests for `device` into `out` and return the test script path.
-pub fn write(root: &Path, device: &Device, out: &Path) -> Result<PathBuf, Box<dyn Error>> {
+pub fn write(
+    root: &Path,
+    firmware: &DeviceFirmware,
+    out: &Path,
+) -> Result<PathBuf, Box<dyn Error>> {
     fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
-    let manifests = render(root, device, &out)?;
+    let manifests = render(root, &firmware.device, &firmware.elf(root), &out)?;
     fs::write(out.join(&manifests.system_name), manifests.system)?;
     let test = out.join(&manifests.test_name);
     fs::write(&test, manifests.test)?;
@@ -42,7 +47,12 @@ pub fn write(root: &Path, device: &Device, out: &Path) -> Result<PathBuf, Box<dy
 }
 
 /// Render the manifests as they should read when stored in `out`.
-fn render(root: &Path, device: &Device, out: &Path) -> Result<Manifests, Box<dyn Error>> {
+fn render(
+    root: &Path,
+    device: &Device,
+    elf: &Path,
+    out: &Path,
+) -> Result<Manifests, Box<dyn Error>> {
     let package = &device.firmware.package;
     if package != SMOKE_FIRMWARE {
         return Err(format!(
@@ -53,7 +63,7 @@ fn render(root: &Path, device: &Device, out: &Path) -> Result<Manifests, Box<dyn
     let system_name = format!("{package}.system.yaml");
     Ok(Manifests {
         system: system_manifest(root, device, out)?,
-        test: test_manifest(root, device, out, &system_name)?,
+        test: test_manifest(device, elf, out, &system_name)?,
         test_name: format!("{package}.test.yaml"),
         system_name,
     })
@@ -81,20 +91,14 @@ external_devices:
 }
 
 fn test_manifest(
-    root: &Path,
     device: &Device,
+    elf: &Path,
     out: &Path,
     system_name: &str,
 ) -> Result<String, Box<dyn Error>> {
-    let package = &device.firmware.package;
     let node = device.node()?;
     let uart = &device.field_link.peripheral;
-    let firmware = root
-        .join("target")
-        .join(STM32_TARGET)
-        .join("release")
-        .join(package);
-    let firmware = yaml_path(&relative(&firmware, out))?;
+    let firmware = yaml_path(&relative(elf, out))?;
     let boot_c = f64::from(BOOT_CENTI_C) / 100.0;
     let step_c = f64::from(STEP_CENTI_C) / 100.0;
     let config = ReportingConfig {
@@ -199,7 +203,7 @@ fn yaml_path(path: &Path) -> Result<String, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device;
+    use crate::firmware;
 
     fn root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -207,8 +211,8 @@ mod tests {
             .expect("xtask sits in the repository root")
     }
 
-    fn reference() -> Device {
-        device::load(root(), &root().join("devices/stm32-bme280/device.yaml"))
+    fn reference() -> DeviceFirmware {
+        firmware::load(root(), &root().join(crate::REFERENCE_DEVICE))
             .expect("reference device is valid")
     }
 
@@ -219,7 +223,9 @@ mod tests {
     #[test]
     fn reference_device_reproduces_the_committed_bench_manifests() {
         let bench = root().join("bench");
-        let manifests = render(root(), &reference(), &bench).expect("reference device renders");
+        let reference = reference();
+        let manifests = render(root(), &reference.device, &reference.elf(root()), &bench)
+            .expect("reference device renders");
         for (name, generated) in [
             (manifests.system_name, manifests.system),
             (manifests.test_name, manifests.test),
@@ -231,11 +237,12 @@ mod tests {
 
     #[test]
     fn node_id_and_peripherals_come_from_the_device() {
-        let mut device = reference();
+        let mut device = reference().device;
         device.node_id = "0A".repeat(16);
         device.field_link.peripheral = "uart1".into();
         device.sensor.i2c_address = 0x76;
-        let manifests = render(root(), &device, &root().join("bench")).expect("device renders");
+        let manifests = render(root(), &device, Path::new("/elf"), &root().join("bench"))
+            .expect("device renders");
         assert!(
             manifests
                 .test
@@ -250,9 +257,9 @@ mod tests {
 
     #[test]
     fn firmware_without_a_scenario_is_rejected() {
-        let mut device = reference();
+        let mut device = reference().device;
         device.firmware.package = "xtask".into();
-        let error = render(root(), &device, root())
+        let error = render(root(), &device, Path::new("/elf"), root())
             .err()
             .expect("no scenario exists");
         assert!(error.to_string().contains("firmware.crate"), "{error}");
