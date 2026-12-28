@@ -59,7 +59,11 @@ Each run writes `target/slice-runs/<run_id>/`:
 2. Choose `reporting.interval_ms` from 200 to 3000. The bench time limits do
    not fit other intervals. The simulated sensor reads the middle of
    `sensor.valid_range`, and the firmware sends only -40 to 85 °C.
-3. Run `cargo xtask slice --clean --device devices/<name>/device.yaml`.
+3. Run the slice with it:
+
+   ```sh
+   NIXY_AGENT=<profile> NIXY_TASK=<card> cargo xtask slice --clean --device devices/<name>/device.yaml
+   ```
 
 Nothing else changes: the firmware, manifests, detection limits and checks all
 come from the description.
