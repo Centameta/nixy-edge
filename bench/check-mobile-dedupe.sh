@@ -38,11 +38,6 @@ if [[ ! -f "$dist/index.html" ]]; then
     echo "Build the mobile UI first: (cd apps/mobile-ui && trunk build --locked)" >&2
     exit 1
 fi
-dash_dist=apps/dashboard/dist
-if [[ ! -f "$dash_dist/index.html" ]]; then
-    echo "Build the dashboard first: (cd apps/dashboard && trunk build --locked)" >&2
-    exit 1
-fi
 cargo build --locked --bins
 bin_dir="${CARGO_TARGET_DIR:-target}/debug"
 

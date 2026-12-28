@@ -36,7 +36,6 @@ bash bench/check-batch.sh
 bash bench/check-restart.sh
 bash bench/check-mobile-ui.sh
 bash bench/check-mobile-gateway.sh
-bash bench/check-mobile-dedupe.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -206,26 +205,6 @@ per distinct spooled record and zero duplicate IDs, and serve the PWA title
 `Nixy Mobile Gateway` at the phone root. Like `check-mobile-ui.sh`, it needs
 `apps/mobile-ui/dist/index.html` built first with
 `(cd apps/mobile-ui && trunk build --locked)`.
-
-`bash bench/check-mobile-dedupe.sh` verifies deduplication across the phone
-and Pi receivers on the same router: `edge-gateway` (Pi,
-`bench/gateway.json5`, hosts the router) and `mobile-gateway` (phone,
-`bench/client.json5`) both subscribe to `bench/nodes/telemetry` and spool
-the same `node-sim` records, while `fleet-server` commits uploads from both.
-With the server up it asserts both gateways logged `Spooled` for the same
-record IDs, exactly one `outcome=new` and at least one `outcome=duplicate`
-per record in the server log, one row per distinct `(node_id, record_id)`
-with zero duplicate rows in `/readings`, an `Acked` line for every spooled
-record on both gateways, phone `/api/status` `pending=0`, and no duplicate
-IDs in phone `/api/readings`. It then stops the fleet server, waits for at
-least three more `Spooled` records on both gateways during the outage,
-restarts the server with the same `--db`, and re-asserts one row per record
-with duplicates only ever logged as `outcome=duplicate`. Like
-`check-mobile-gateway.sh`, it needs
-`apps/mobile-ui/dist/index.html` built first with
-`(cd apps/mobile-ui && trunk build --locked)`. It prints
-`Mobile dedupe bench passed: N records, one row each across phone and Pi, D
-duplicate outcomes, 0 duplicate rows`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
