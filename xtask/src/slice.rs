@@ -3,7 +3,7 @@
 
 use std::{
     error::Error,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::Write as _,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -17,6 +17,10 @@ use crate::run_log::{self, Actor, Outcome, Step};
 
 /// Zenoh router ports that `bench/*.json5` use; free when no chain is running.
 const CHAIN_PORTS: [u16; 2] = [17447, 17448];
+/// Where runs keep their files, one directory each.
+const RUNS: &str = "target/slice-runs";
+/// Locked while a slice runs; holds its run ID.
+const LOCK: &str = "target/slice-runs/lock";
 /// Actor for a run that names no agent. Check 8 needs a named one.
 const DEFAULT_ACTOR: [&str; 2] = ["xtask-slice", "unassigned"];
 /// Packages built from this repository that take part in the chain.
@@ -38,6 +42,8 @@ pub struct Options {
     pub device: PathBuf,
     /// Discard this repository's own build output first.
     pub clean: bool,
+    /// ID for the run, or `None` to make one.
+    pub run_id: Option<String>,
 }
 
 impl Options {
@@ -46,6 +52,7 @@ impl Options {
         let mut options = Self {
             device: default_device.into(),
             clean: false,
+            run_id: None,
         };
         let mut args = args.iter();
         while let Some(&arg) = args.next() {
@@ -54,6 +61,10 @@ impl Options {
                 "--device" => {
                     let device = args.next().ok_or("--device requires a path")?;
                     options.device = device.into();
+                }
+                "--run-id" => {
+                    let run_id = args.next().ok_or("--run-id requires an ID")?;
+                    options.run_id = Some((*run_id).into());
                 }
                 _ => return Err(format!("unknown slice argument {arg:?}")),
             }
@@ -225,6 +236,83 @@ impl Runner<'_> {
     }
 }
 
+/// A run ID that sorts by start time.
+pub fn new_run_id() -> Result<String, Box<dyn Error>> {
+    Ok(format!(
+        "{}-{}",
+        unix_time()?.as_millis(),
+        std::process::id()
+    ))
+}
+
+/// Directory of a run. The ID must not lead anywhere else.
+pub fn run_dir(root: &Path, run_id: &str) -> Result<PathBuf, String> {
+    if !is_run_id(run_id) {
+        return Err(format!(
+            "run ID {run_id:?}: expected digits and \"-\", starting with a digit"
+        ));
+    }
+    Ok(root.join(RUNS).join(run_id))
+}
+
+fn is_run_id(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_digit())
+        && text.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// ID of the run that started last.
+pub fn latest_run(root: &Path) -> Result<Option<String>, Box<dyn Error>> {
+    let entries = match fs::read_dir(root.join(RUNS)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut latest = None;
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if is_run_id(&name) {
+            latest = latest.max(Some(name));
+        }
+    }
+    Ok(latest)
+}
+
+/// Make `run_id` the only slice on this checkout until the file is dropped.
+/// The system releases the lock however the process ends.
+fn lock(root: &Path, run_id: &str) -> Result<File, Box<dyn Error>> {
+    let path = root.join(LOCK);
+    let mut file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let holder = fs::read_to_string(&path)?;
+            return Err(format!("slice run {holder} is still going").into());
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    file.set_len(0)?;
+    file.write_all(run_id.as_bytes())?;
+    Ok(file)
+}
+
+/// Whether the run is going, in any process on this checkout.
+pub fn holds_lock(root: &Path, run_id: &str) -> Result<bool, Box<dyn Error>> {
+    let path = root.join(LOCK);
+    // Only the lock of the run in question is probed: probing takes the lock
+    // for a moment, which could turn away a run that is just starting.
+    if fs::read_to_string(&path).is_ok_and(|holder| holder == run_id) {
+        return match File::open(&path)?.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        };
+    }
+    Ok(false)
+}
+
 /// Run the slice and return whether every requested check passed.
 pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
     let device = options
@@ -235,11 +323,14 @@ pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
     let device = device
         .to_str()
         .ok_or_else(|| format!("{}: not UTF-8", device.display()))?;
-    check_ports().map_err(|error| format!("{error}; stop the running bench first"))?;
-
-    let run_id = format!("{}-{}", unix_time()?.as_millis(), std::process::id());
-    let dir = root.join("target/slice-runs").join(&run_id);
+    let run_id = match &options.run_id {
+        Some(run_id) => run_id.clone(),
+        None => new_run_id()?,
+    };
+    let dir = run_dir(root, &run_id)?;
     fs::create_dir_all(&dir)?;
+    let _lock = lock(root, &run_id)?;
+    check_ports().map_err(|error| format!("{error}; stop the running bench first"))?;
     let log_path = dir.join("run.jsonl");
     let mut runner = Runner {
         root,
@@ -576,13 +667,47 @@ mod tests {
             options,
             Ok(Options {
                 device: "d.yaml".into(),
-                clean: true
+                clean: true,
+                run_id: None,
             })
         );
         let default = Options::parse(&[], "r.yaml").expect("no arguments is valid");
         assert_eq!(default.device, Path::new("r.yaml"));
         assert!(!default.clean);
+        let named = Options::parse(&["--run-id", "1-2"], "r.yaml").expect("a run ID is valid");
+        assert_eq!(named.run_id.as_deref(), Some("1-2"));
         assert!(Options::parse(&["--device"], "r.yaml").is_err());
         assert!(Options::parse(&["--fast"], "r.yaml").is_err());
+    }
+
+    #[test]
+    fn a_run_id_cannot_leave_the_runs_directory() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            run_dir(root, "17-4"),
+            Ok(PathBuf::from("/repo/target/slice-runs/17-4"))
+        );
+        for bad in ["", "..", "-1", "1/2", "../1", "lock"] {
+            assert!(run_dir(root, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_run_at_a_time_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("nixy-slice-lock-{}", std::process::id()));
+        fs::create_dir_all(root.join(RUNS).join("1-1")).expect("temporary directory");
+        fs::create_dir(root.join(RUNS).join("2-1")).expect("temporary directory");
+        assert_eq!(latest_run(&root).expect("runs"), Some("2-1".into()));
+
+        let held = lock(&root, "1-1").expect("nothing runs yet");
+        assert!(holds_lock(&root, "1-1").expect("lock is readable"));
+        assert!(!holds_lock(&root, "2-1").expect("lock is readable"));
+        let error = lock(&root, "2-1").expect_err("a run is going").to_string();
+        assert!(error.contains("1-1"), "{error}");
+
+        drop(held);
+        assert!(!holds_lock(&root, "1-1").expect("lock is readable"));
+        lock(&root, "2-1").expect("the first run ended");
+        fs::remove_dir_all(root).expect("temporary directory");
     }
 }

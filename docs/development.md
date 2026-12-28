@@ -28,7 +28,7 @@ bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
-cargo xtask slice --clean
+python3 bench/check-mcp.py
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -159,7 +159,8 @@ UART hardware.
 
 `cargo xtask slice --clean` builds and checks the whole simulated chain, as
 [the slice guide](sim-slice.md#run-the-slice) describes. It runs the next
-three checks, which also work on their own.
+three checks, which also work on their own. `python3 bench/check-mcp.py` runs it
+through the [MCP server](sim-slice.md#connect-a-coding-agent) instead, as CI does.
 
 `bash bench/check-sim-link.sh [device.yaml]` replaces the shell fixture with
 real firmware: it builds the device, runs it in LabWired through

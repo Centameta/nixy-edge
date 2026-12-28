@@ -20,8 +20,10 @@ cargo xtask slice --clean
 ```
 
 [Run the slice](docs/sim-slice.md#run-the-slice) lists what it needs and
-writes. For a bench without firmware, with a page to stop and restart its
-processes, see [Running the local bench](docs/development.md#running-the-local-bench).
+writes. Claude Code and Cursor can also run it
+[as MCP tools](docs/sim-slice.md#connect-a-coding-agent). For a bench without
+firmware, with a page to stop and restart its processes, see
+[Running the local bench](docs/development.md#running-the-local-bench).
 
 ## Rust-first fleet architecture
 
