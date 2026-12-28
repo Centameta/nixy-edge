@@ -47,6 +47,9 @@ impl Simulation {
         let mut machine = Machine::new(cpu, bus);
         machine.load_firmware(&labwired_loader::load_elf(firmware)?)?;
         widen_tick(&mut machine);
+        // Skip to the next event while the firmware sleeps, which is most of
+        // the time. Simulated time and events are unaffected.
+        machine.config.idle_fast_forward_enabled = true;
         Ok(Self {
             machine,
             uart: uart.to_owned(),
