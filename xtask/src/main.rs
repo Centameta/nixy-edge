@@ -1,6 +1,7 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
 mod device;
+mod sim_config;
 
 use std::{
     error::Error,
@@ -13,6 +14,10 @@ use std::{
 const STEP_NS: u64 = 100_000;
 const RC_TARGET: &str = "thumbv7em-none-eabi";
 const STM32_TARGET: &str = "thumbv7m-none-eabi";
+const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
+    firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
+    device-check <device.yaml> | device-sim-config <device.yaml> --out <directory>>, \
+    where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let target_dir = root.join("target/labwired-build");
@@ -131,7 +136,13 @@ fn output_dir(
     Ok(path)
 }
 
-fn check(root: &Path, name: &str, requested: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn check(
+    root: &Path,
+    name: &str,
+    requested: Option<&Path>,
+    device: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let device = device.map(|path| device::load(root, path)).transpose()?;
     let labwired = root.join("third_party/labwired");
     let labwired_target = root.join("target/labwired-build");
     let output = output_dir(root, name, requested)?;
@@ -159,8 +170,12 @@ fn check(root: &Path, name: &str, requested: Option<&Path>) -> Result<(), Box<dy
                 STM32_TARGET,
             ],
         )?;
+        let script = match &device {
+            Some(device) => sim_config::write(root, device, &output.join("sim-config"))?,
+            None => root.join("bench/stm32-node.test.yaml"),
+        };
         (
-            root.join("bench/stm32-node.test.yaml"),
+            script,
             firmware_target
                 .join(STM32_TARGET)
                 .join("release/stm32-node"),
@@ -384,21 +399,41 @@ fn validate_session(root: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .canonicalize()?;
-    match (args.first().and_then(|name| name.to_str()), args.get(1), args.len()) {
-        (Some("circuit-web"), None, 1) => build_circuit_web(&root),
-        (Some(name @ ("circuit-check" | "firmware-check")), output, 1..=2) => {
-            check(&root, name, output.map(PathBuf::as_path))
+    match args.as_slice() {
+        ["circuit-web"] => build_circuit_web(&root),
+        ["firmware-check", "--device", device] => {
+            check(&root, "firmware-check", None, Some(Path::new(device)))
         }
-        (Some("validate-session"), None, 1) => validate_session(&root),
-        (Some("device-check"), Some(path), 2) => {
-            println!("device-check passed: {}", device::load(&root, path)?);
+        ["firmware-check", "--device", device, output] => check(
+            &root,
+            "firmware-check",
+            Some(Path::new(output)),
+            Some(Path::new(device)),
+        ),
+        [name @ ("circuit-check" | "firmware-check")] => check(&root, name, None, None),
+        [name @ ("circuit-check" | "firmware-check"), output] if !output.starts_with("--") => {
+            check(&root, name, Some(Path::new(output)), None)
+        }
+        ["validate-session"] => validate_session(&root),
+        ["device-check", path] => {
+            println!(
+                "device-check passed: {}",
+                device::load(&root, Path::new(path))?
+            );
             Ok(())
         }
-        _ => Err("usage: cargo xtask <circuit-check|firmware-check> [new-output-directory] or cargo xtask circuit-web or cargo xtask validate-session or cargo xtask device-check <device.yaml>".into()),
+        ["device-sim-config", path, "--out", out] => {
+            let device = device::load(&root, Path::new(path))?;
+            let script = sim_config::write(&root, &device, Path::new(out))?;
+            println!("LabWired test script: {}", script.display());
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
     }
 }
 

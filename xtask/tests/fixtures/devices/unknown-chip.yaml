@@ -8,6 +8,8 @@ firmware:
   features: [firmware]
 sensor:
   model: bme280
+  bus: i2c1
+  i2c_address: 0x77
   quantity: temperature
   unit: celsius
   valid_range: { min: -40.0, max: 85.0 }
@@ -15,6 +17,7 @@ reporting:
   interval_ms: 1000
 field_link:
   kind: uart
+  peripheral: uart2
   baud: 115200
   tx_pin: PA2
   rx_pin: PA3
