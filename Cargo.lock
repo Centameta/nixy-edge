@@ -3247,6 +3247,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "turso",
+ "wire-protocol",
+ "zenoh",
 ]
 
 [[package]]
