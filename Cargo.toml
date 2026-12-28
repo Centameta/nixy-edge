@@ -6,6 +6,7 @@ members = [
     "apps/edge-gateway",
     "apps/fleet-server",
     "apps/labwired-node",
+    "apps/mobile-gateway",
     "apps/node-sim",
     "crates/circuit-core",
     "crates/device-description",

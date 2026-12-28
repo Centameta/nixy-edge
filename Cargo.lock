@@ -3240,6 +3240,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mobile-gateway"
+version = "0.2.0"
+dependencies = [
+ "tempfile",
+ "tokio",
+ "turso",
+]
+
+[[package]]
 name = "nanorand"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
