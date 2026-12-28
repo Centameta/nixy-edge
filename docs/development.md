@@ -24,6 +24,7 @@ bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
+bash bench/check-sim-link.sh
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -151,6 +152,13 @@ round-tripped, stale window observed with spool unchanged, M records spooled
 during uplink outage, 0 duplicates`. The FIFO bench covers framing, spooling,
 config bridging, and reconnects; it does not exercise tty termios settings or
 UART hardware.
+
+`bash bench/check-sim-link.sh [device.yaml]` replaces the shell fixture with
+real firmware: it builds the device, runs it in LabWired through
+`labwired-node`, and joins it to the gateway's field link over two FIFOs. It
+waits for three readings, sends `POST /config` with a 200 ms interval, waits
+for the firmware's confirmation in `GET /config`, then requires ten more
+readings within six seconds and no duplicate records.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte

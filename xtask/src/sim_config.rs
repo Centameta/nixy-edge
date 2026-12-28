@@ -69,7 +69,8 @@ fn render(
     })
 }
 
-fn system_manifest(root: &Path, device: &Device, out: &Path) -> Result<String, Box<dyn Error>> {
+/// Render the LabWired system manifest as it should read when stored in `out`.
+pub fn system_manifest(root: &Path, device: &Device, out: &Path) -> Result<String, Box<dyn Error>> {
     let package = &device.firmware.package;
     let chip = chip_spec(root, &device.target.chip, out)?;
     let uart = &device.field_link.peripheral;

@@ -18,16 +18,16 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 
 ## Status against the milestone checks
 
-Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-04 have
-since updated checks 1 and 2. `pass` means a repeatable command in this
+Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-05 have
+since updated checks 1 to 3. `pass` means a repeatable command in this
 repository proves the check, `partial` means only part of it is proven, and
 `missing` means nothing implements it.
 
 | # | Check | Status | Evidence and gap |
 | --- | --- | --- | --- |
 | 1 | A node is defined from a device description and its firmware builds. | pass | `cargo xtask firmware-check --device devices/stm32-bme280/device.yaml` validates the [device description](#device-description-v0) and builds the firmware from it. |
-| 2 | The node runs in simulation and produces readings. | partial | `cargo xtask firmware-check` boots the firmware in LabWired and matches four `TELEMETRY` frames, and `--device` runs it from [generated manifests](#simulation-manifests). The run is a bounded test, not a live node. |
-| 3 | The gateway receives node data over the simulated link. | partial | `bash bench/check-field-link.sh` passes with a shell fixture writing the frames. LabWired UART output does not reach the gateway. |
+| 2 | The node runs in simulation and produces readings. | pass | `bash bench/check-sim-link.sh` runs the firmware in LabWired at real-time speed; `cargo xtask firmware-check` checks its exact frames. |
+| 3 | The gateway receives node data over the simulated link. | pass | `bash bench/check-sim-link.sh`: firmware UART output reaches the gateway field link and `/readings`, and `POST /config` reaches the firmware. |
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
 | 5 | The dashboard shows live readings from the stored data. | partial | A manual headless Chromium run showed the latest temperature updating. `bench/check.sh --dashboard` checks only the served page title, so no script in the repository proves rendering. |
 | 6 | Each injected fault type appears on the dashboard as a detected fault. | missing | No injector, no detection, no fault panel. |
@@ -90,6 +90,22 @@ features exist, and that the firmware crate supports the chip and wiring.
 The firmware build script compiles `node_id` and `reporting.interval_ms` into
 the ELF. `NIXY_DEVICE` names the description by absolute path; without it the
 build uses the reference device. `cargo xtask firmware-check --device` sets it.
+
+### Live simulated node
+
+`apps/labwired-node` runs a device's firmware in LabWired at real-time speed
+and connects its UART to the gateway's field link, in both directions. Try the
+whole path with:
+
+```sh
+bash bench/check-sim-link.sh devices/stm32-bme280/device.yaml
+```
+
+The script runs `cargo xtask device-build <device.yaml> --out <directory>`,
+which writes the firmware ELF, the LabWired system manifest, and a copy of the
+description into one directory for `labwired-node --build`. The modeled sensor
+reads the middle of `sensor.valid_range`. The node warns when it falls more
+than 250 ms behind real time, because its readings then arrive late.
 
 ### Supported targets
 
