@@ -9,6 +9,7 @@ members = [
     "apps/node-sim",
     "crates/circuit-core",
     "crates/device-description",
+    "crates/node-faults",
     "crates/storage",
     "crates/wire-protocol",
     "firmware/stm32-node",

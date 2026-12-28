@@ -11,6 +11,8 @@ device-description = { path = "../../crates/device-description" }
 labwired-config = { path = "../../third_party/labwired/crates/config" }
 labwired-core = { path = "../../third_party/labwired/crates/core", features = ["event-scheduler"] }
 labwired-loader = { path = "../../third_party/labwired/crates/loader" }
+node-faults = { path = "../../crates/node-faults" }
+serde_json = "1"
 
 [lints]
 workspace = true

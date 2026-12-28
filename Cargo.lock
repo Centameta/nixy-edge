@@ -2732,6 +2732,8 @@ dependencies = [
  "labwired-config",
  "labwired-core",
  "labwired-loader",
+ "node-faults",
+ "serde_json",
 ]
 
 [[package]]
@@ -3273,6 +3275,17 @@ name = "no-std-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43794a0ace135be66a25d3ae77d41b91615fb68ae937f904090203e81f755b65"
+
+[[package]]
+name = "node-faults"
+version = "0.2.0"
+dependencies = [
+ "device-description",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "wire-protocol",
+]
 
 [[package]]
 name = "node-sim"

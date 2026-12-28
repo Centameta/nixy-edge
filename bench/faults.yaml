@@ -1,0 +1,9 @@
+# One fault of each kind for the simulated field link.
+# Format: docs/sim-slice.md#fault-scenarios
+schema_version: 0
+seed: 1
+faults:
+  - { kind: dropped, readings: [3, 4] }
+  - { kind: delayed, readings: [6, 7], intervals: 1.0 }
+  - { kind: out_of_range, readings: [9, 10] }
+  - { kind: silent, readings: [12, 13], count: 4 }
