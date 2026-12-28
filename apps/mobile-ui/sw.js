@@ -1,14 +1,15 @@
 // Service worker for the Nixy Mobile Gateway PWA.
 //
-// Precaches the app shell and same-origin static assets so the app loads
-// offline, and never touches /api/* — live telemetry and config are always
-// fetched straight from the local mobile gateway.
-const SHELL_CACHE = "nixy-mobile-shell-v1";
+// Precaches the app shell (files that exist verbatim in the built dist/) so
+// the app opens offline, and never touches /api/* — live telemetry and config
+// are always fetched straight from the local mobile gateway. Trunk's hashed
+// JS/CSS/WASM bundles are cached on first load by the same-origin fetch
+// handler below.
+const SHELL_CACHE = "nixy-mobile-shell-v2";
 const SHELL_URLS = [
   "/",
   "/index.html",
   "/manifest.webmanifest",
-  "/style.css",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
 ];

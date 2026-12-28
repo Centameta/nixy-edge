@@ -19,10 +19,14 @@ cargo build --locked -p mobile-ui --target wasm32-unknown-unknown --features bro
 
 ## PWA
 
+`trunk build` copies the PWA shell into `dist/` alongside the hashed JS/CSS/WASM
+bundles, so the whole directory is deployable as-is.
+
 - `manifest.webmanifest` — standalone app, `start_url "/"`, 192×192 and
-  512×512 icons under `icons/`.
-- `sw.js` — precaches the app shell and static assets; `/api/*` is never
-  cached. After `navigator.serviceWorker.ready`, `<html data-sw="registered">`.
+  512×512 icons under `icons/`; linked as `/manifest.webmanifest`.
+- `sw.js` — precaches the app shell (`/`, `/index.html`, the manifest, and the
+  icons), caches same-origin static assets at runtime, and never caches
+  `/api/*`. After `navigator.serviceWorker.ready`, `<html data-sw="registered">`.
 
 ## Checks
 
