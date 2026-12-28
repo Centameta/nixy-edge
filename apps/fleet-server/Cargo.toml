@@ -8,9 +8,11 @@ repository.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+device-description = { path = "../../crates/device-description" }
+node-faults = { path = "../../crates/node-faults" }
 serde = { version = "1", features = ["derive"] }
 storage = { path = "../../crates/storage" }
-tokio = { workspace = true, features = ["net", "sync"] }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
 tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 wire-protocol.workspace = true
 zenoh.workspace = true

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verifies the live simulated node: device firmware running in LabWired sends
 # its UART output through the gateway field link to /readings, and a POST
-# /config reaches the running firmware, which confirms it and speeds up.
+# /config reaches the running firmware, which confirms it and speeds up. The
+# server must report no faults.
 # Usage: bench/check-sim-link.sh [device.yaml]
 set -euo pipefail
 export LC_ALL=C
@@ -63,5 +64,7 @@ duplicates="$(sort "$logs/records" | uniq -d | count_lines)"
 if grep -F 'outcome=duplicate' "$logs/server.log"; then
     fail "The fleet server received a record twice"
 fi
+faults="$(request "http://$addr/faults")"
+[[ "$faults" == "[]" ]] || fail "A clean run reported faults: $faults"
 
-echo "Simulated link bench passed: $(count_lines <"$logs/records") records from LabWired firmware, config confirmed, 0 duplicates"
+echo "Simulated link bench passed: $(count_lines <"$logs/records") records from LabWired firmware, config confirmed, 0 duplicates, 0 faults"

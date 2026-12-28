@@ -1616,6 +1616,8 @@ name = "fleet-server"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "device-description",
+ "node-faults",
  "serde",
  "storage",
  "tempfile",
@@ -5042,6 +5044,7 @@ dependencies = [
 name = "storage"
 version = "0.2.0"
 dependencies = [
+ "node-faults",
  "rusqlite",
  "tempfile",
  "wire-protocol",

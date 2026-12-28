@@ -7,7 +7,7 @@
 mod injector;
 mod scenario;
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use wire_protocol::{NodeId, RecordId};
@@ -47,6 +47,17 @@ impl FaultKind {
     }
 }
 
+impl FromStr for FaultKind {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        [Self::Dropped, Self::Delayed, Self::OutOfRange, Self::Silent]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+            .ok_or_else(|| format!("unknown fault kind {name:?}"))
+    }
+}
+
 impl fmt::Display for FaultKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
@@ -60,6 +71,16 @@ pub struct RecordNumber {
     pub prefix: u64,
     /// Sequence within the boot, in the low eight bytes.
     pub sequence: u64,
+}
+
+impl RecordNumber {
+    /// The record after this one in the same boot.
+    pub const fn next(self) -> Self {
+        Self {
+            prefix: self.prefix,
+            sequence: self.sequence.saturating_add(1),
+        }
+    }
 }
 
 impl From<RecordId> for RecordNumber {
@@ -88,6 +109,43 @@ pub fn fault_id(kind: FaultKind, node: NodeId, record: RecordNumber) -> String {
     format!("{kind}-{node:032x}-{}-{}", record.prefix, record.sequence)
 }
 
+/// A detected fault, as the fleet server stores and serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fault {
+    /// ID from [`fault_id`], unique per fault.
+    pub fault_id: String,
+    /// Kind of fault.
+    pub kind: FaultKind,
+    /// Affected node.
+    pub node: NodeId,
+    /// Affected reading, or the first missing one.
+    pub record: RecordId,
+    /// When the fault was detected, in Unix milliseconds.
+    pub detected_at_ms: i64,
+    /// Evidence for the fault, for people.
+    pub detail: String,
+}
+
+impl Fault {
+    /// Create a fault and derive its ID.
+    pub fn new(
+        kind: FaultKind,
+        node: NodeId,
+        record: RecordNumber,
+        detected_at_ms: i64,
+        detail: String,
+    ) -> Self {
+        Self {
+            fault_id: fault_id(kind, node, record),
+            kind,
+            node,
+            record: record.into(),
+            detected_at_ms,
+            detail,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +161,7 @@ mod tests {
             fault_id(FaultKind::OutOfRange, NodeId([0x0a; 16]), record),
             "out_of_range-0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a-3-17"
         );
+        assert_eq!("out_of_range".parse(), Ok(FaultKind::OutOfRange));
+        assert!("jitter".parse::<FaultKind>().is_err());
     }
 }

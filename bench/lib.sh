@@ -118,7 +118,7 @@ device_node_id() {
 
 # Builds a device and starts the simulated chain: gateway, fleet server, and
 # the device's firmware in LabWired, joined by two FIFOs. Sets addr to the
-# fleet API address. Extra arguments go to the fleet server.
+# fleet API address. Extra arguments go to labwired-node.
 start_sim_chain() {
     local device="$1" deadline
     shift
@@ -126,7 +126,8 @@ start_sim_chain() {
     mkfifo "$logs/uplink.fifo" "$logs/downlink.fifo"
     start gateway bench/gateway.json5 "$bin_dir/edge-gateway" --spool "$logs/spool.db" \
         --field-link "$logs/uplink.fifo" --field-link-out "$logs/downlink.fifo"
-    start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" "$@" 127.0.0.1:0
+    start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" \
+        --device "$device" 127.0.0.1:0
     addr=""
     deadline=$((SECONDS + 15))
     while [[ -z "$addr" ]]; do
@@ -139,5 +140,5 @@ start_sim_chain() {
         addr="$(fleet_addr)"
     done
     start node bench/client.json5 "$bin_dir/labwired-node" --build "$logs/device" \
-        --field-link-out "$logs/uplink.fifo" --field-link-in "$logs/downlink.fifo"
+        --field-link-out "$logs/uplink.fifo" --field-link-in "$logs/downlink.fifo" "$@"
 }

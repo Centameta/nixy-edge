@@ -1,7 +1,9 @@
 //! Receives gateway telemetry, acknowledges durable commits, and exposes a
 //! bounded recent history over HTTP backed by SQLite when `--db` is set. Also
 //! publishes desired reporting configurations and tracks node-confirmed
-//! applied configs.
+//! applied configs, and detects faults of the nodes given with `--device`.
+
+mod faults;
 
 use axum::{
     Json, Router,
@@ -9,6 +11,9 @@ use axum::{
     http::{StatusCode, header::CACHE_CONTROL},
     routing::get,
 };
+use device_description::Device;
+use faults::Watch;
+use node_faults::Fault;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -36,6 +41,9 @@ const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 const DB_FLAG: &str = "--db";
 const DB_INLINE_FLAG: &str = "--db=";
 const DB_PATH_ENV: &str = "NIXY_DB_PATH";
+const DEVICE_FLAG: &str = "--device";
+/// How often to look for silent nodes.
+const SILENCE_CHECK: Duration = Duration::from_millis(100);
 const DROP_FIRST_ACK_FLAG: &str = "--drop-first-ack";
 /// Environment variable that overrides the repository root for locating the dashboard.
 const NIXY_ROOT_ENV: &str = "NIXY_ROOT";
@@ -147,6 +155,7 @@ fn resolve_dashboard_dir() -> Result<PathBuf, String> {
 struct MemoryHistory {
     readings: VecDeque<Reading>,
     seen: BTreeSet<([u8; 16], [u8; 16])>,
+    faults: VecDeque<Fault>,
 }
 
 impl MemoryHistory {
@@ -165,6 +174,22 @@ impl MemoryHistory {
         self.readings.push_back(reading);
         true
     }
+
+    /// Inserts a fault, returning whether its ID is new.
+    fn insert_fault(&mut self, fault: &Fault) -> bool {
+        if self
+            .faults
+            .iter()
+            .any(|known| known.fault_id == fault.fault_id)
+        {
+            return false;
+        }
+        if self.faults.len() == HISTORY_LIMIT {
+            self.faults.pop_front();
+        }
+        self.faults.push_back(fault.clone());
+        true
+    }
 }
 
 /// Storage backend for committed readings.
@@ -178,6 +203,8 @@ enum Backend {
 /// Shared ingestion state: reading store, freshness marker, and bench fault toggle.
 struct FleetState {
     backend: Backend,
+    /// Nodes watched for faults; one writer at a time keeps their order.
+    watches: Mutex<Vec<Watch>>,
     last_received: StdMutex<Option<Instant>>,
     drop_first_ack: bool,
     first_ack_dropped: AtomicBool,
@@ -212,11 +239,90 @@ impl FleetState {
     fn new(backend: Backend, drop_first_ack: bool) -> Self {
         Self {
             backend,
+            watches: Mutex::default(),
             last_received: StdMutex::new(None),
             drop_first_ack,
             first_ack_dropped: AtomicBool::new(false),
             #[cfg(test)]
             ingest_fault: StdMutex::new(None),
+        }
+    }
+
+    /// Watches `nodes` for faults, continuing from their stored readings.
+    fn watch(mut self, mut nodes: Vec<Watch>, now_ms: i64) -> Result<Self, StorageError> {
+        if let Backend::Sqlite(storage) = &self.backend {
+            let storage = storage.lock().expect("storage mutex poisoned");
+            for watch in &mut nodes {
+                if let Some((reading, received_at_ms)) = storage.last_reading(watch.node())? {
+                    watch.resume(reading, received_at_ms, now_ms);
+                }
+            }
+        }
+        self.watches = Mutex::new(nodes);
+        Ok(self)
+    }
+
+    /// Stores each fault and logs the ones that are new.
+    async fn record_faults(&self, faults: Vec<Fault>, log: &Logger) -> Result<(), StorageError> {
+        for fault in faults {
+            let line = format!("Detected fault {}: {}", fault.fault_id, fault.detail);
+            let new = match &self.backend {
+                Backend::Memory(history) => history.lock().await.insert_fault(&fault),
+                Backend::Sqlite(storage) => {
+                    let storage = Arc::clone(storage);
+                    tokio::task::spawn_blocking(move || {
+                        storage
+                            .lock()
+                            .expect("storage mutex poisoned")
+                            .record_fault(&fault)
+                    })
+                    .await
+                    .expect("storage task panicked")?
+                }
+            };
+            if new {
+                log(&line);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a fault for each watched node that has gone silent.
+    async fn check_silence(&self, now_ms: i64, log: &Logger) -> Result<(), StorageError> {
+        for watch in self.watches.lock().await.iter_mut() {
+            let mut next = watch.clone();
+            if let Some(fault) = next.silence(now_ms) {
+                self.record_faults(vec![fault], log).await?;
+                *watch = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Judges the node's later readings by the interval it confirmed.
+    async fn note_applied(&self, config: &ReportingConfig, now_ms: i64) {
+        for watch in self.watches.lock().await.iter_mut() {
+            if watch.node() == config.node {
+                watch.applied(config, now_ms);
+            }
+        }
+    }
+
+    /// Returns the most recent faults, oldest first.
+    async fn recent_faults(&self) -> Result<Vec<Fault>, StorageError> {
+        match &self.backend {
+            Backend::Memory(history) => Ok(history.lock().await.faults.iter().cloned().collect()),
+            Backend::Sqlite(storage) => {
+                let storage = Arc::clone(storage);
+                tokio::task::spawn_blocking(move || {
+                    storage
+                        .lock()
+                        .expect("storage mutex poisoned")
+                        .recent_faults(HISTORY_LIMIT)
+                })
+                .await
+                .expect("storage task panicked")
+            }
         }
     }
 
@@ -383,13 +489,30 @@ enum QueryReply {
     StorageError,
 }
 
-/// Commits `reading` and logs the outcome required by the replay checks.
+/// Commits `reading` with the faults it reveals, and logs the outcome required
+/// by the replay checks.
+///
+/// The faults go first and the watch advances last. When either write fails,
+/// the gateway sends the reading again and the same faults are found again.
 async fn commit_and_log(
     state: &FleetState,
     reading: Reading,
+    received_at_ms: i64,
     log: &Logger,
 ) -> Result<IngestOutcome, StorageError> {
+    let mut watches = state.watches.lock().await;
+    let watch = watches
+        .iter_mut()
+        .find(|watch| watch.node() == reading.node);
+    let mut next = watch.as_deref().cloned();
+    if let Some(next) = &mut next {
+        let faults = next.reading(&reading, received_at_ms, now_unix_ms());
+        state.record_faults(faults, log).await?;
+    }
     let outcome = state.ingest(reading).await?;
+    if let (Some(watch), Some(next)) = (watch, next) {
+        *watch = next;
+    }
     log(&format!(
         "Committed node={} record={} outcome={}",
         encode_hex(&reading.node.0),
@@ -428,13 +551,33 @@ fn decode_telemetry_batch(payload: &[u8]) -> Option<Vec<Reading>> {
     Some(readings)
 }
 
+/// Decodes when the gateway received each of `count` frames: big-endian Unix
+/// milliseconds in frame order.
+///
+/// Uses the current time when the attachment does not fit the batch, so an
+/// older gateway still delivers telemetry.
+fn decode_received_at(attachment: Option<&[u8]>, count: usize) -> Vec<i64> {
+    let (times, rest) = attachment.unwrap_or_default().as_chunks();
+    if times.len() == count && rest.is_empty() {
+        times.iter().map(|time| i64::from_be_bytes(*time)).collect()
+    } else {
+        vec![now_unix_ms(); count]
+    }
+}
+
 /// Decodes 1..=16 telemetry frames, commits each, and only then builds the reply.
-async fn handle_telemetry_query(state: &FleetState, payload: &[u8], log: &Logger) -> QueryReply {
+async fn handle_telemetry_query(
+    state: &FleetState,
+    payload: &[u8],
+    received_at: Option<&[u8]>,
+    log: &Logger,
+) -> QueryReply {
     let Some(readings) = decode_telemetry_batch(payload) else {
         return QueryReply::InvalidTelemetry;
     };
-    for reading in &readings {
-        if let Err(error) = commit_and_log(state, *reading, log).await {
+    let received_at_ms = decode_received_at(received_at, readings.len());
+    for (reading, received_at_ms) in readings.iter().zip(received_at_ms) {
+        if let Err(error) = commit_and_log(state, *reading, received_at_ms, log).await {
             log(&format!("Storage ingest failed: {error}"));
             return QueryReply::StorageError;
         }
@@ -532,6 +675,7 @@ async fn configs(State(config): State<SharedConfig>) -> impl axum::response::Int
 async fn ingest_applied(
     session: &zenoh::Session,
     config: SharedConfig,
+    fleet: SharedState,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let subscriber = session.declare_subscriber(APPLIED_CONFIG_KEY).await?;
     loop {
@@ -540,6 +684,9 @@ async fn ingest_applied(
             Ok(Message::AppliedConfig(applied)) => {
                 let mut state = config.lock().await;
                 record_applied(&mut state.applied, applied);
+                if state.applied.get(&applied.node.0) == Some(&applied) {
+                    fleet.note_applied(&applied, now_unix_ms()).await;
+                }
             }
             Ok(_) => eprintln!("Ignoring non-config message on {}", sample.key_expr()),
             Err(error) => eprintln!(
@@ -562,7 +709,8 @@ async fn serve_queries(
             .payload()
             .map(|bytes| bytes.to_bytes().into_owned())
             .unwrap_or_default();
-        match handle_telemetry_query(&state, &payload, log).await {
+        let received_at = query.attachment().map(|bytes| bytes.to_bytes());
+        match handle_telemetry_query(&state, &payload, received_at.as_deref(), log).await {
             QueryReply::Ack(bytes) => {
                 if let Err(error) = query.reply(TELEMETRY_KEY, bytes).await {
                     log(&format!("Failed to send ack reply: {error}"));
@@ -581,6 +729,30 @@ async fn serve_queries(
             }
         }
     }
+}
+
+/// Looks for silent nodes until the server stops.
+async fn watch_silence(state: SharedState, log: &Logger) {
+    let mut ticks = tokio::time::interval(SILENCE_CHECK);
+    loop {
+        ticks.tick().await;
+        if let Err(error) = state.check_silence(now_unix_ms(), log).await {
+            // The next check finds the same fault again.
+            log(&format!("Storing a fault failed: {error}"));
+        }
+    }
+}
+
+async fn faults(
+    State(state): State<SharedState>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
+    let faults = state.recent_faults().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read faults: {error}"),
+        )
+    })?;
+    Ok(([(CACHE_CONTROL.as_str(), "no-store")], Json(faults)))
 }
 
 async fn readings(
@@ -606,6 +778,8 @@ struct Config {
     addr: SocketAddr,
     db_path: Option<PathBuf>,
     drop_first_ack: bool,
+    /// Descriptions of the nodes to watch for faults.
+    devices: Vec<PathBuf>,
 }
 
 fn parse_config(
@@ -615,6 +789,7 @@ fn parse_config(
     let mut addr = None;
     let mut db_path = None;
     let mut drop_first_ack = false;
+    let mut devices = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == DB_FLAG {
@@ -630,6 +805,12 @@ fn parse_config(
                 return Err(format!("{DB_FLAG} requires a non-empty database path"));
             }
             db_path = Some(PathBuf::from(value));
+        } else if arg == DEVICE_FLAG {
+            let value = args
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{DEVICE_FLAG} requires a device description path"))?;
+            devices.push(PathBuf::from(value));
         } else if arg == DROP_FIRST_ACK_FLAG {
             drop_first_ack = true;
         } else if arg.starts_with('-') {
@@ -652,7 +833,26 @@ fn parse_config(
         addr: addr.unwrap_or_else(|| DEFAULT_ADDR.parse().expect("default bind address is valid")),
         db_path,
         drop_first_ack,
+        devices,
     })
+}
+
+/// Reads the device descriptions of the nodes to watch.
+fn read_watches(devices: &[PathBuf]) -> Result<Vec<Watch>, String> {
+    let mut watches: Vec<Watch> = Vec::with_capacity(devices.len());
+    for path in devices {
+        let device = Device::read(path).map_err(|error| error.to_string())?;
+        let watch = Watch::new(&device)?;
+        if watches.iter().any(|known| known.node() == watch.node()) {
+            return Err(format!(
+                "{}: node {} is already watched",
+                path.display(),
+                device.node_id
+            ));
+        }
+        watches.push(watch);
+    }
+    Ok(watches)
 }
 
 #[tokio::main(worker_threads = 1)]
@@ -665,13 +865,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Resolve the dashboard assets before touching the network or Zenoh so a
     // missing directory fails startup immediately with the resolved path.
     let dashboard_dir = resolve_dashboard_dir()?;
+    let watches = read_watches(&config.devices)?;
     let state = match config.db_path {
-        Some(path) => Arc::new(FleetState::sqlite(
-            Storage::open(&path)?,
-            config.drop_first_ack,
-        )),
-        None => Arc::new(FleetState::memory(config.drop_first_ack)),
+        Some(path) => FleetState::sqlite(Storage::open(&path)?, config.drop_first_ack),
+        None => FleetState::memory(config.drop_first_ack),
     };
+    let state = Arc::new(state.watch(watches, now_unix_ms())?);
     let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
     let listener = TcpListener::bind(addr).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
@@ -682,6 +881,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }));
     let readings_app = Router::new()
         .route("/readings", get(readings))
+        .route("/faults", get(faults))
         .with_state(Arc::clone(&state));
     let config_app = Router::new()
         .route("/config", get(configs).post(post_config))
@@ -694,7 +894,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     tokio::select! {
         result = serve_queries(&session, Arc::clone(&state), &log) => result,
-        result = ingest_applied(&session, config) => result,
+        result = ingest_applied(&session, config, Arc::clone(&state)) => result,
+        () = watch_silence(Arc::clone(&state), &log) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
 }
@@ -788,7 +989,7 @@ mod tests {
         );
 
         let reading = sample(2, 2000);
-        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
         assert_eq!(state.telemetry_status(Instant::now()), "live");
         assert_eq!(state.recent_readings().await.unwrap(), vec![reading]);
@@ -821,7 +1022,7 @@ mod tests {
         let state = FleetState::memory(false);
         let (log, _lines) = recording_logger();
         let frame = telemetry_frame(sample(2, 2000));
-        let reply = handle_telemetry_query(&state, &frame, &log).await;
+        let reply = handle_telemetry_query(&state, &frame, None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
 
         let stale_at = Instant::now();
@@ -831,7 +1032,7 @@ mod tests {
         state.note_received(old);
         assert_eq!(state.telemetry_status(stale_at), "stale");
 
-        let reply = handle_telemetry_query(&state, &frame, &log).await;
+        let reply = handle_telemetry_query(&state, &frame, None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
         assert_eq!(state.telemetry_status(stale_at), "stale");
         assert_eq!(state.recent_readings().await.unwrap().len(), 1);
@@ -874,7 +1075,7 @@ mod tests {
         let reading = sample(2, 2000);
 
         assert!(state.recent_readings().await.unwrap().is_empty());
-        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), None, &log).await;
         let QueryReply::Ack(bytes) = reply else {
             panic!("expected ack reply, got {reply:?}");
         };
@@ -896,7 +1097,7 @@ mod tests {
         let (log, lines) = recording_logger();
 
         assert_eq!(
-            handle_telemetry_query(&state, b"not a frame", &log).await,
+            handle_telemetry_query(&state, b"not a frame", None, &log).await,
             QueryReply::InvalidTelemetry
         );
         let mut buffer = [0u8; 64];
@@ -909,28 +1110,28 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(
-            handle_telemetry_query(&state, &frame, &log).await,
+            handle_telemetry_query(&state, &frame, None, &log).await,
             QueryReply::InvalidTelemetry
         );
         assert_eq!(
-            handle_telemetry_query(&state, b"", &log).await,
+            handle_telemetry_query(&state, b"", None, &log).await,
             QueryReply::InvalidTelemetry
         );
         let reading = sample(2, 2000);
         let mut trailing = telemetry_frame(reading);
         trailing.extend_from_slice(b"garbage");
         assert_eq!(
-            handle_telemetry_query(&state, &trailing, &log).await,
+            handle_telemetry_query(&state, &trailing, None, &log).await,
             QueryReply::InvalidTelemetry
         );
         let frame_bytes = telemetry_frame(reading);
         assert_eq!(
-            handle_telemetry_query(&state, &frame_bytes[..frame_bytes.len() - 1], &log).await,
+            handle_telemetry_query(&state, &frame_bytes[..frame_bytes.len() - 1], None, &log).await,
             QueryReply::InvalidTelemetry
         );
         let ack_frame = encode_ack(&[reading]);
         assert_eq!(
-            handle_telemetry_query(&state, &ack_frame, &log).await,
+            handle_telemetry_query(&state, &ack_frame, None, &log).await,
             QueryReply::InvalidTelemetry
         );
         assert!(state.recent_readings().await.unwrap().is_empty());
@@ -944,7 +1145,7 @@ mod tests {
         let (log, lines) = recording_logger();
         let readings = [sample(2, 2000), sample(3, 2001), sample(4, 2002)];
 
-        let reply = handle_telemetry_query(&state, &batch_frame(&readings), &log).await;
+        let reply = handle_telemetry_query(&state, &batch_frame(&readings), None, &log).await;
         let QueryReply::Ack(bytes) = reply else {
             panic!("expected ack reply, got {reply:?}");
         };
@@ -972,7 +1173,7 @@ mod tests {
         let (log, lines) = recording_logger();
         let readings: Vec<Reading> = (1..=16u8).map(|byte| sample(byte, 2000)).collect();
 
-        let reply = handle_telemetry_query(&state, &batch_frame(&readings), &log).await;
+        let reply = handle_telemetry_query(&state, &batch_frame(&readings), None, &log).await;
         let QueryReply::Ack(bytes) = reply else {
             panic!("expected ack reply, got {reply:?}");
         };
@@ -989,7 +1190,7 @@ mod tests {
         let readings: Vec<Reading> = (1..=17u8).map(|byte| sample(byte, 2000)).collect();
 
         assert_eq!(
-            handle_telemetry_query(&state, &batch_frame(&readings), &log).await,
+            handle_telemetry_query(&state, &batch_frame(&readings), None, &log).await,
             QueryReply::InvalidTelemetry
         );
         assert!(state.recent_readings().await.unwrap().is_empty());
@@ -1008,7 +1209,7 @@ mod tests {
         };
 
         assert_eq!(
-            handle_telemetry_query(&state, &batch_frame(&[first, other]), &log).await,
+            handle_telemetry_query(&state, &batch_frame(&[first, other]), None, &log).await,
             QueryReply::InvalidTelemetry
         );
         assert!(state.recent_readings().await.unwrap().is_empty());
@@ -1023,7 +1224,7 @@ mod tests {
         let readings = [sample(2, 2000), sample(3, 2001)];
         let payload = batch_frame(&readings);
 
-        let first = handle_telemetry_query(&state, &payload, &log).await;
+        let first = handle_telemetry_query(&state, &payload, None, &log).await;
         assert!(matches!(first, QueryReply::Ack(_)));
 
         let stale_at = Instant::now();
@@ -1032,7 +1233,7 @@ mod tests {
             .expect("monotonic clock is older than ten seconds");
         state.note_received(old);
 
-        let duplicate = handle_telemetry_query(&state, &payload, &log).await;
+        let duplicate = handle_telemetry_query(&state, &payload, None, &log).await;
         let QueryReply::Ack(bytes) = duplicate else {
             panic!("expected ack reply, got {duplicate:?}");
         };
@@ -1086,14 +1287,14 @@ mod tests {
         });
 
         assert_eq!(
-            handle_telemetry_query(&state, &payload, &log).await,
+            handle_telemetry_query(&state, &payload, None, &log).await,
             QueryReply::StorageError
         );
         // The first record is durable, the second was never committed, and no
         // acknowledgment exists for either.
         assert_eq!(state.recent_readings().await.unwrap(), vec![readings[0]]);
 
-        let reply = handle_telemetry_query(&state, &payload, &log).await;
+        let reply = handle_telemetry_query(&state, &payload, None, &log).await;
         let QueryReply::Ack(bytes) = reply else {
             panic!("expected ack reply after the retry, got {reply:?}");
         };
@@ -1133,12 +1334,12 @@ mod tests {
         let payload = batch_frame(&readings);
 
         assert_eq!(
-            handle_telemetry_query(&state, &payload, &log).await,
+            handle_telemetry_query(&state, &payload, None, &log).await,
             QueryReply::DropAck
         );
         assert_eq!(state.recent_readings().await.unwrap(), readings);
 
-        let reply = handle_telemetry_query(&state, &payload, &log).await;
+        let reply = handle_telemetry_query(&state, &payload, None, &log).await;
         let QueryReply::Ack(bytes) = reply else {
             panic!("expected ack reply, got {reply:?}");
         };
@@ -1180,7 +1381,7 @@ mod tests {
         let reading = sample(2, 2000);
         let frame = telemetry_frame(reading);
 
-        let first = handle_telemetry_query(&state, &frame, &log).await;
+        let first = handle_telemetry_query(&state, &frame, None, &log).await;
         assert!(matches!(first, QueryReply::Ack(_)));
 
         let stale_at = Instant::now();
@@ -1189,7 +1390,7 @@ mod tests {
             .expect("monotonic clock is older than ten seconds");
         state.note_received(old);
 
-        let duplicate = handle_telemetry_query(&state, &frame, &log).await;
+        let duplicate = handle_telemetry_query(&state, &frame, None, &log).await;
         let QueryReply::Ack(bytes) = duplicate else {
             panic!("expected ack reply, got {duplicate:?}");
         };
@@ -1223,13 +1424,13 @@ mod tests {
         let second = sample(3, 2001);
 
         assert_eq!(
-            handle_telemetry_query(&state, &telemetry_frame(first), &log).await,
+            handle_telemetry_query(&state, &telemetry_frame(first), None, &log).await,
             QueryReply::DropAck
         );
         // The first record is committed even though its ack is dropped.
         assert_eq!(state.recent_readings().await.unwrap(), vec![first]);
 
-        let reply = handle_telemetry_query(&state, &telemetry_frame(second), &log).await;
+        let reply = handle_telemetry_query(&state, &telemetry_frame(second), None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
         assert_eq!(state.recent_readings().await.unwrap(), vec![first, second]);
 
@@ -1253,7 +1454,8 @@ mod tests {
     async fn drop_first_ack_is_off_by_default() {
         let state = FleetState::memory(false);
         let (log, lines) = recording_logger();
-        let reply = handle_telemetry_query(&state, &telemetry_frame(sample(2, 2000)), &log).await;
+        let reply =
+            handle_telemetry_query(&state, &telemetry_frame(sample(2, 2000)), None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
         assert!(
             lines
@@ -1274,7 +1476,8 @@ mod tests {
             let state = FleetState::sqlite(Storage::open(&path).unwrap(), false);
             let (log, _lines) = recording_logger();
             for reading in [first, second] {
-                let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+                let reply =
+                    handle_telemetry_query(&state, &telemetry_frame(reading), None, &log).await;
                 assert!(matches!(reply, QueryReply::Ack(_)));
             }
         }
@@ -1293,7 +1496,7 @@ mod tests {
         let (log, _lines) = recording_logger();
         for record_byte in 1..=u8::try_from(HISTORY_LIMIT + 1).unwrap() {
             let reading = sample(record_byte, 2000);
-            let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+            let reply = handle_telemetry_query(&state, &telemetry_frame(reading), None, &log).await;
             assert!(matches!(reply, QueryReply::Ack(_)));
         }
         let readings = state.recent_readings().await.unwrap();
@@ -1316,7 +1519,7 @@ mod tests {
         ));
         let (log, _lines) = recording_logger();
         let reading = sample(2, 2000);
-        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), &log).await;
+        let reply = handle_telemetry_query(&state, &telemetry_frame(reading), None, &log).await;
         assert!(matches!(reply, QueryReply::Ack(_)));
 
         let response = readings(State(Arc::clone(&state)))
@@ -1336,6 +1539,103 @@ mod tests {
             .unwrap();
         let axum::Json(parsed) = axum::Json::<Vec<Reading>>::from_bytes(&body).unwrap();
         assert_eq!(parsed, vec![reading]);
+    }
+
+    #[test]
+    fn received_times_must_match_the_batch() {
+        let times: Vec<u8> = [5_i64, 6].iter().flat_map(|t| t.to_be_bytes()).collect();
+        assert_eq!(decode_received_at(Some(&times), 2), [5, 6]);
+        for (attachment, count) in [(None, 2), (Some(&times[..]), 3), (Some(&times[..15]), 1)] {
+            let fallback = decode_received_at(attachment, count);
+            assert_eq!(fallback.len(), count);
+            assert!(fallback.iter().all(|time| *time > 1_000_000));
+        }
+    }
+
+    fn device_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/stm32-bme280/device.yaml")
+    }
+
+    /// The reference device's reading `sequence`, received at that second.
+    async fn send(state: &FleetState, sequence: u64, value: i16, log: &Logger) -> QueryReply {
+        let reading = Reading {
+            node: NodeId([2; 16]),
+            record: RecordId(u128::from(sequence).to_be_bytes()),
+            temperature_centi_c: value,
+        };
+        let received_at = (sequence as i64 * 1000).to_be_bytes();
+        handle_telemetry_query(state, &telemetry_frame(reading), Some(&received_at), log).await
+    }
+
+    async fn fault_kinds(state: &FleetState) -> Vec<&'static str> {
+        let faults = state.recent_faults().await.expect("faults are readable");
+        faults.iter().map(|fault| fault.kind.name()).collect()
+    }
+
+    #[tokio::test]
+    async fn faults_are_stored_once_across_restarts_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let (log, _) = recording_logger();
+        let open = || {
+            FleetState::sqlite(Storage::open(&path).unwrap(), false)
+                .watch(read_watches(&[device_path()]).unwrap(), now_unix_ms())
+                .unwrap()
+        };
+        {
+            let state = open();
+            for sequence in [1, 2, 4] {
+                send(&state, sequence, 2250, &log).await;
+            }
+            send(&state, 4, 2250, &log).await;
+            assert_eq!(fault_kinds(&state).await, ["dropped"]);
+        }
+
+        let state = open();
+        *state.ingest_fault.lock().unwrap() = Some(IngestFault {
+            ok_ingests: 0,
+            ingests: 0,
+            error: StorageError::MissingParent {
+                path: PathBuf::new(),
+                parent: PathBuf::new(),
+            },
+        });
+        assert_eq!(
+            send(&state, 5, 9000, &log).await,
+            QueryReply::StorageError,
+            "the first attempt fails"
+        );
+        send(&state, 5, 9000, &log).await;
+        assert_eq!(fault_kinds(&state).await, ["dropped", "out_of_range"]);
+    }
+
+    #[tokio::test]
+    async fn silence_is_recorded_once_and_only_for_watched_nodes() {
+        let (log, lines) = recording_logger();
+        let state = FleetState::memory(false)
+            .watch(read_watches(&[device_path()]).unwrap(), 0)
+            .unwrap();
+        handle_telemetry_query(&state, &telemetry_frame(sample(1, 9000)), None, &log).await;
+        let later = now_unix_ms() + 60_000;
+        state.check_silence(later, &log).await.unwrap();
+        assert!(fault_kinds(&state).await.is_empty());
+
+        send(&state, 1, 2250, &log).await;
+        state.check_silence(later, &log).await.unwrap();
+        state.check_silence(later + 1000, &log).await.unwrap();
+        assert_eq!(fault_kinds(&state).await, ["silent"]);
+        let logged = lines.lock().unwrap().join("\n");
+        assert_eq!(logged.matches("Detected fault silent-").count(), 1);
+    }
+
+    #[test]
+    fn devices_come_from_repeated_flags_and_name_distinct_nodes() {
+        let args = ["--device", "a.yaml", "--device", "b.yaml"].map(str::to_owned);
+        let config = parse_config(args, None).unwrap();
+        assert_eq!(config.devices, ["a.yaml", "b.yaml"].map(PathBuf::from));
+        assert!(parse_config(["--device".to_owned()], None).is_err());
+        let error = read_watches(&[device_path(), device_path()]).unwrap_err();
+        assert!(error.contains("already watched"), "{error}");
     }
 
     #[test]

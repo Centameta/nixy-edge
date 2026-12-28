@@ -1,6 +1,6 @@
-//! Durable fleet reading store backed by bundled SQLite.
+//! Durable fleet reading and fault store backed by bundled SQLite.
 //!
-//! The crate owns the fleet server's `readings` table and its versioned SQL
+//! The crate owns the fleet server's `readings` and `faults` tables and their versioned SQL
 //! migrations under `migrations/`. [`Storage::open`] applies pending migrations
 //! with `PRAGMA user_version`, and [`Storage::ingest`] inserts idempotently on
 //! the source-assigned `(node_id, record_id)` key so gateway replays never
@@ -11,17 +11,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use node_faults::{Fault, FaultKind};
+use rusqlite::{Connection, OptionalExtension, params, types::Type};
 use wire_protocol::{NodeId, Reading, RecordId};
 
 /// Ordered schema migrations loaded at compile time.
 ///
 /// Each entry's 1-based position is the `PRAGMA user_version` recorded in the
 /// same transaction that applies it.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "0001_readings",
-    include_str!("../migrations/0001_readings.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_readings",
+        include_str!("../migrations/0001_readings.sql"),
+    ),
+    ("0002_faults", include_str!("../migrations/0002_faults.sql")),
+];
 
 /// Busy timeout for SQLite lock contention, in milliseconds.
 const BUSY_TIMEOUT_MS: u64 = 5000;
@@ -291,6 +295,92 @@ impl Storage {
         Ok(readings)
     }
 
+    /// Returns the newest stored reading of `node` and when it was received.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the query fails.
+    pub fn last_reading(&self, node: NodeId) -> Result<Option<(Reading, i64)>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT record_id, temperature_centi_c, received_at_ms
+                 FROM readings
+                 WHERE node_id = ?1
+                 ORDER BY record_id DESC
+                 LIMIT 1",
+                [node.0],
+                |row| {
+                    let reading = Reading {
+                        node,
+                        record: RecordId(row.get(0)?),
+                        temperature_centi_c: row.get(1)?,
+                    };
+                    Ok((reading, row.get(2)?))
+                },
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Stores `fault` and returns whether its ID is new.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the insert fails.
+    pub fn record_fault(&mut self, fault: &Fault) -> Result<bool, StorageError> {
+        self.conn
+            .execute(
+                "INSERT INTO faults (fault_id, kind, node_id, record_id, detected_at_ms, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (fault_id) DO NOTHING",
+                params![
+                    fault.fault_id,
+                    fault.kind.name(),
+                    fault.node.0,
+                    fault.record.0,
+                    fault.detected_at_ms,
+                    fault.detail,
+                ],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Returns the most recent `limit` faults, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the query fails or a stored row
+    /// cannot be decoded as a [`Fault`].
+    pub fn recent_faults(&self, limit: usize) -> Result<Vec<Fault>, StorageError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let read = || {
+            let mut statement = self.conn.prepare(
+                "SELECT fault_id, kind, node_id, record_id, detected_at_ms, detail
+                 FROM faults
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = statement.query_map([limit], |row| {
+                let kind = row.get::<_, String>(1)?.parse::<FaultKind>();
+                Ok(Fault {
+                    fault_id: row.get(0)?,
+                    kind: kind.map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(1, Type::Text, error.into())
+                    })?,
+                    node: NodeId(row.get(2)?),
+                    record: RecordId(row.get(3)?),
+                    detected_at_ms: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        };
+        let mut faults = read().map_err(|source| self.sqlite_error(source))?;
+        faults.reverse();
+        Ok(faults)
+    }
+
     fn configure(&self) -> Result<(), StorageError> {
         self.conn
             .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
@@ -367,7 +457,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open fresh store");
 
         assert!(path.exists());
-        assert_eq!(storage.schema_version().expect("schema version"), 1);
+        assert_eq!(storage.schema_version().expect("schema version"), 2);
         assert_eq!(storage.count().expect("count"), 0);
         assert!(storage.recent(10).expect("recent").is_empty());
         let index_count: i64 = storage
@@ -394,11 +484,11 @@ mod tests {
                 storage.ingest(stored, 1_000).expect("first ingest"),
                 IngestOutcome::Inserted
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 1);
+            assert_eq!(storage.schema_version().expect("schema version"), 2);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 1);
+        assert_eq!(reopened.schema_version().expect("schema version"), 2);
         assert_eq!(reopened.count().expect("count"), 1);
         assert_eq!(reopened.recent(10).expect("recent"), vec![stored]);
         assert_eq!(
@@ -409,12 +499,69 @@ mod tests {
     }
 
     #[test]
+    fn version_1_store_gains_faults_and_keeps_readings() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        {
+            let conn = Connection::open(&path).expect("create raw database");
+            conn.execute_batch(MIGRATIONS[0].1).expect("first schema");
+            conn.pragma_update(None, "user_version", 1u32)
+                .expect("set schema version");
+            conn.execute(
+                "INSERT INTO readings (node_id, record_id, temperature_centi_c, received_at_ms)
+                 VALUES (?1, ?2, 2150, 1000)",
+                params![[1u8; 16], [1u8; 16]],
+            )
+            .expect("insert reading");
+        }
+
+        let storage = Storage::open(&path).expect("migrate store");
+        assert_eq!(storage.count().expect("count"), 1);
+        assert!(storage.recent_faults(10).expect("faults").is_empty());
+    }
+
+    #[test]
+    fn a_fault_id_is_stored_once() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let fault = |sequence, detected_at_ms| {
+            let record = node_faults::RecordNumber {
+                prefix: 0,
+                sequence,
+            };
+            let kind = FaultKind::OutOfRange;
+            Fault::new(kind, NodeId([1; 16]), record, detected_at_ms, "x".into())
+        };
+        assert!(storage.record_fault(&fault(1, 10)).expect("first"));
+        assert!(!storage.record_fault(&fault(1, 20)).expect("again"));
+        assert!(storage.record_fault(&fault(2, 30)).expect("second"));
+        assert_eq!(
+            storage.recent_faults(10).expect("faults"),
+            [fault(1, 10), fault(2, 30)]
+        );
+        assert_eq!(storage.recent_faults(1).expect("faults"), [fault(2, 30)]);
+    }
+
+    #[test]
+    fn last_reading_is_the_newest_record_of_the_node() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        for (record, received_at_ms) in [(reading(1, 1, 1), 10), (reading(1, 3, 3), 30)] {
+            storage.ingest(record, received_at_ms).expect("ingest");
+        }
+        storage.ingest(reading(2, 9, 9), 90).expect("ingest");
+        let last = |node| storage.last_reading(NodeId([node; 16])).expect("query");
+        assert_eq!(last(1), Some((reading(1, 3, 3), 30)));
+        assert_eq!(last(7), None);
+    }
+
+    #[test]
     fn open_rejects_newer_schema_version() {
         let dir = TempDir::new().expect("create temp dir");
         let path = store_path(&dir);
         {
             let conn = Connection::open(&path).expect("create raw database");
-            conn.pragma_update(None, "user_version", 2u32)
+            conn.pragma_update(None, "user_version", 3u32)
                 .expect("set newer schema version");
         }
 
@@ -427,8 +574,8 @@ mod tests {
                 supported,
             } => {
                 assert_eq!(error_path, &path);
-                assert_eq!(*found, 2);
-                assert_eq!(*supported, 1);
+                assert_eq!(*found, 3);
+                assert_eq!(*supported, 2);
             }
             other => panic!("expected UnsupportedSchema, got {other:?}"),
         }
@@ -438,11 +585,11 @@ mod tests {
             "message names path: {message}"
         );
         assert!(
-            message.contains("schema version 2"),
+            message.contains("schema version 3"),
             "message names found version: {message}"
         );
         assert!(
-            message.contains("supported version 1"),
+            message.contains("supported version 2"),
             "message names supported version: {message}"
         );
 
@@ -450,7 +597,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read version");
-        assert_eq!(version, 2, "failed open must not change user_version");
+        assert_eq!(version, 3, "failed open must not change user_version");
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'readings'",
