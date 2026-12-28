@@ -26,11 +26,40 @@ recent readings over a loopback HTTP API.
   error reply, or non-matching ack leaves the row pending for retry, and the
   server's `(node, record)` key deduplicates the replay.
 
+- A query may carry an attachment with one big-endian `i64` per frame: the
+  Unix milliseconds at which the gateway received it. Without one that matches
+  the batch, fault detection uses the arrival time at the server.
+
+## Fault detection
+
+`--device <device.yaml>` watches that device's node for faults. A reading is
+compared with the one before it, using the reporting interval that the node
+last confirmed, or else the one in the description:
+
+| Kind | Rule |
+| --- | --- |
+| `dropped` | Sequence numbers are missing. One fault covers a run of missing readings. |
+| `delayed` | A reading follows the previous one after more than 1.5 intervals. |
+| `out_of_range` | The value is outside `sensor.valid_range`. |
+| `silent` | Nothing arrives for more than 3 intervals. It replaces `dropped` and `delayed` for the same gap. |
+
+`GET /faults` serves the latest 128 faults as JSON, oldest first, each with
+`fault_id`, `kind`, `node`, `record`, `detected_at_ms` and `detail`. The
+[fault ID](../../docs/sim-slice.md#fault-scenarios) is unique, so a retried or
+replayed reading never adds a second record. With `--db`, faults are stored
+next to the readings.
+
+Limits: a node that has never reported is not silent. An uplink outage longer
+than 3 intervals also counts as silence, because the server cannot tell the
+two apart. A confirmed interval is held in memory, so after a server restart
+the description's interval applies until the node confirms a new one.
+
 ## Configuration
 
 | Flag | Environment | Default |
 | --- | --- | --- |
 | `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings in memory |
+| `--device <path>` (repeatable) | — | no node is watched |
 | `--drop-first-ack` | — | off |
 
 - `--db` stores readings in SQLite through `crates/storage` so they survive

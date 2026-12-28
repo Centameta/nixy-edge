@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Durable fleet reading store on SQLite with versioned migrations"
+description = "Durable fleet reading and fault store on SQLite with versioned migrations"
 
 [dependencies]
+node-faults = { path = "../node-faults" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 wire-protocol.workspace = true
 

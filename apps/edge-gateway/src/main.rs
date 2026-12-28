@@ -314,7 +314,10 @@ enum QueryResult {
 /// concatenated same-node batch of frames.
 trait Uplink {
     /// Sends `payload` on the telemetry key and collects the replies.
-    async fn query(&self, payload: &[u8]) -> QueryResult;
+    ///
+    /// `received_at_ms` says when the gateway received each frame in the
+    /// payload, in the same order.
+    async fn query(&self, payload: &[u8], received_at_ms: &[i64]) -> QueryResult;
 }
 
 /// Outcome of one delivery attempt for the lowest-`seq` pending row or
@@ -496,7 +499,7 @@ impl Gateway {
         let Some(row) = self.spool.next_pending().await? else {
             return Ok(Delivery::Idle);
         };
-        let result = uplink.query(&row.payload).await;
+        let result = uplink.query(&row.payload, &[row.received_at_ms]).await;
         let mut acked = false;
         if let QueryResult::Replies(replies) = &result {
             for reply in replies {
@@ -536,7 +539,8 @@ impl Gateway {
             encode_hex(&node_id),
             rows.len()
         ));
-        let result = uplink.query(&query).await;
+        let received_at_ms: Vec<_> = rows.iter().map(|row| row.received_at_ms).collect();
+        let result = uplink.query(&query, &received_at_ms).await;
         let mut acked_records: Vec<RecordId> = Vec::new();
         if let QueryResult::Replies(replies) = &result {
             for reply in replies {
@@ -634,11 +638,18 @@ struct ZenohUplink<'a> {
 }
 
 impl Uplink for ZenohUplink<'_> {
-    async fn query(&self, payload: &[u8]) -> QueryResult {
+    async fn query(&self, payload: &[u8], received_at_ms: &[i64]) -> QueryResult {
+        // Big-endian Unix milliseconds, one per frame. The frames themselves
+        // stay as the node sent them.
+        let received_at: Vec<u8> = received_at_ms
+            .iter()
+            .flat_map(|time| time.to_be_bytes())
+            .collect();
         let replies = match self
             .session
             .get(TELEMETRY_KEY)
             .payload(payload.to_vec())
+            .attachment(received_at)
             .timeout(QUERY_TIMEOUT)
             .await
         {
@@ -977,6 +988,7 @@ mod tests {
     struct FakeUplink {
         results: StdMutex<VecDeque<QueryResult>>,
         queries: StdMutex<Vec<Vec<u8>>>,
+        received_at_ms: StdMutex<Vec<Vec<i64>>>,
     }
 
     impl FakeUplink {
@@ -984,6 +996,7 @@ mod tests {
             Self {
                 results: StdMutex::new(results.into_iter().collect()),
                 queries: StdMutex::new(Vec::new()),
+                received_at_ms: StdMutex::new(Vec::new()),
             }
         }
 
@@ -993,8 +1006,12 @@ mod tests {
     }
 
     impl Uplink for FakeUplink {
-        async fn query(&self, payload: &[u8]) -> QueryResult {
+        async fn query(&self, payload: &[u8], received_at_ms: &[i64]) -> QueryResult {
             self.queries.lock().unwrap().push(payload.to_vec());
+            self.received_at_ms
+                .lock()
+                .unwrap()
+                .push(received_at_ms.to_vec());
             self.results
                 .lock()
                 .unwrap()
@@ -1932,6 +1949,7 @@ mod tests {
                 .unwrap();
         }
         lines.lock().unwrap().clear();
+        let sent = gateway.spool.next_pending_batch(2).await.unwrap();
 
         let ack = ack_frame(a1.node, &[a1.record, a2.record]);
         let uplink = FakeUplink::new([QueryResult::Replies(vec![UplinkReply::Payload(ack)])]);
@@ -1945,6 +1963,13 @@ mod tests {
         assert_eq!(
             uplink.queries(),
             vec![[telemetry_frame(a1), telemetry_frame(a2)].concat()]
+        );
+        assert_eq!(
+            *uplink.received_at_ms.lock().unwrap(),
+            [sent
+                .iter()
+                .map(|row| row.received_at_ms)
+                .collect::<Vec<_>>()]
         );
         let mut remaining = Vec::new();
         while let Some(row) = gateway.spool.next_pending().await.unwrap() {
