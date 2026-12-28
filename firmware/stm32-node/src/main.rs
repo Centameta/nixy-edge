@@ -6,14 +6,17 @@
 //! persists the next prefix before entering the loop. It then polls USART2
 //! for `CONFIG` lines, applies a higher-revision `DesiredConfig` for this
 //! node and answers `APPLIED`, and emits a `TELEMETRY` line every reporting
-//! interval. USART2 carries protocol lines only; sensor or line errors are
+//! interval. In between it sleeps. USART2 carries protocol lines only; sensor or line errors are
 //! dropped silently. A failed boot-prefix write or verification halts before
 //! any telemetry is emitted.
 #![no_std]
 #![no_main]
 
 use bme280::{Configuration, Oversampling, i2c::BME280};
-use cortex_m::{delay::Delay, peripheral::Peripherals};
+use cortex_m::{
+    delay::Delay,
+    peripheral::{Peripherals, SCB, syst::SystClkSource},
+};
 use cortex_m_rt::entry;
 use embassy_stm32::{i2c, pac, usart};
 use embedded_hal::delay::DelayNs;
@@ -30,12 +33,38 @@ include!(concat!(env!("OUT_DIR"), "/device.rs"));
 /// Sleep slice; RX is polled between slices so a `CONFIG` line applies promptly.
 const SLEEP_SLICE_MS: u32 = 10;
 
+/// Core clock after reset, which also drives SysTick.
+const CORE_HZ: u32 = 8_000_000;
+
 struct SensorDelay(Delay);
 
 impl DelayNs for SensorDelay {
     fn delay_ns(&mut self, ns: u32) {
         self.0.delay_us(ns.div_ceil(1_000));
     }
+}
+
+/// Sleep for [`SLEEP_SLICE_MS`] and hand the delay back.
+///
+/// SysTick wakes the core while interrupts are masked, so its handler never
+/// runs and the pending flag is all there is to clear.
+fn sleep_slice(SensorDelay(delay): SensorDelay) -> SensorDelay {
+    let mut syst = delay.free();
+    cortex_m::interrupt::free(|_| {
+        syst.set_clock_source(SystClkSource::Core);
+        syst.set_reload(CORE_HZ / 1_000 * SLEEP_SLICE_MS - 1);
+        syst.clear_current();
+        SCB::clear_pendst();
+        syst.enable_interrupt();
+        syst.enable_counter();
+        while !SCB::is_pendst_pending() {
+            cortex_m::asm::wfi();
+        }
+        syst.disable_counter();
+        syst.disable_interrupt();
+        SCB::clear_pendst();
+    });
+    SensorDelay(Delay::new(syst, CORE_HZ))
 }
 
 /// Stop without emitting anything on the field link.
@@ -147,7 +176,7 @@ impl Default for FieldLink {
 fn main() -> ! {
     let board = embassy_stm32::init(Default::default());
     let core = Peripherals::take().expect("core peripherals available");
-    let mut delay = SensorDelay(Delay::new(core.SYST, 8_000_000));
+    let mut delay = SensorDelay(Delay::new(core.SYST, CORE_HZ));
     let mut uart =
         usart::Uart::new_blocking(board.USART2, board.PA3, board.PA2, usart::Config::default())
             .expect("valid bench UART configuration");
@@ -197,7 +226,7 @@ fn main() -> ! {
             }
             continue;
         }
-        delay.delay_ms(SLEEP_SLICE_MS);
+        delay = sleep_slice(delay);
         elapsed_ms = elapsed_ms.saturating_add(SLEEP_SLICE_MS);
     }
 }
