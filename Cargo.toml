@@ -12,6 +12,7 @@ members = [
     "crates/circuit-core",
     "crates/device-description",
     "crates/node-faults",
+    "crates/ota",
     "crates/storage",
     "crates/wire-protocol",
     "firmware/stm32-node",
