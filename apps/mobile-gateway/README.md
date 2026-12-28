@@ -1,8 +1,70 @@
 # Mobile gateway
 
-Durable local store for the mobile gateway (roadmap Phase 4, `docs/architecture.md` M3):
-one embedded Turso database holding the pending telemetry queue, the acked
-local history, and the config-request/config-state tables at schema version 1.
+Phone-side gateway for roadmap Phase 4 (`docs/architecture.md` M3, plan
+`docs/m3-mobile-gateway.md`): a durable local store, a Zenoh subscriber that
+spools node telemetry, and an uplink that sends oldest-first batches to the
+fleet server and marks rows acked only after a matching v2 `Ack`.
+
+## CLI (`src/main.rs`)
+
+Same parsing style as `edge-gateway` and `fleet-server`: flags win over
+environment variables, empty flag values and unknown flags are rejected, every
+cap must be greater than zero, `--batch-max` is `1..=16`, and the positional
+`host:port` must be a loopback address. Empty environment values are treated as
+unset so the default applies.
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--store <path>` / `--store=<path>` | `NIXY_MOBILE_STORE` | `nixy-mobile.db` |
+| `--store-max-rows <n>` | `NIXY_MOBILE_STORE_MAX_ROWS` | `10000` (pending rows) |
+| `--store-max-bytes <n>` | `NIXY_MOBILE_STORE_MAX_BYTES` | `16777216` (pending payload bytes) |
+| `--history-max-rows <n>` | `NIXY_MOBILE_HISTORY_MAX_ROWS` | `2000` (acked history rows) |
+| `--history-max-bytes <n>` | `NIXY_MOBILE_HISTORY_MAX_BYTES` | `4194304` (acked payload bytes) |
+| `--batch-max <n>` | `NIXY_MOBILE_BATCH_MAX` | `1` (allowed `1..=16`) |
+| `--ui-dir <path>` | `NIXY_MOBILE_UI_DIR` | `apps/mobile-ui/dist` |
+| positional `host:port` | — | `127.0.0.1:8083` (loopback only) |
+
+Startup logs:
+
+- `Mobile gateway relaying node telemetry through store <path> (pending=<n>, history=<m>, batch_max=<k>)`
+- `Mobile gateway HTTP API listening on <addr>`
+
+The HTTP API and PWA static serving arrive in M3-6; this binary validates and
+prints the loopback bind address.
+
+## Ingest
+
+The binary subscribes to `bench/nodes/telemetry` and decodes version-1
+`Telemetry` frames into the local store:
+
+- a new record is committed as a pending row and logged
+  `Spooled node=<hex> record=<hex>`;
+- a duplicate `(node_id, record_id)` keeps the original row, payload, value,
+  and timestamps, evicts nothing, and is logged
+  `Duplicate node=<hex> record=<hex> ignored`;
+- invalid frames and non-telemetry messages are logged and dropped.
+
+## Upload, ack-after-commit, and retry (`src/uplink.rs`)
+
+The upload path selects up to `--batch-max` pending rows for the node of the
+oldest pending row, oldest-first, concatenates their stored v1 frames in store
+order, and sends one Zenoh query on `bench/gateway/telemetry` with a 2 s
+timeout. The fleet server commits each reading before replying with a version-2
+`Ack` carrying the record IDs it committed; a duplicate is still acknowledged.
+
+- A row is marked acked (moved to local history) only after decoding a v2
+  `Ack` whose `node` matches the batch node and whose `records` list contains
+  that row's record ID. Partial acks mark the listed rows only.
+- A timeout, error reply, malformed/wrong-node/missing ack leaves the selected
+  rows pending.
+- Failed attempts retry with backoff `500 ms -> 1 s -> 2 s -> 4 s -> 5 s`
+  (capped at 5 s), logging `Uplink unavailable for node=<hex> record=<hex>;
+  retrying in <n> ms (pending=<n>)` at most once per second. A matching ack
+  resets the backoff.
+- Every pending row is retried after a restart.
+- `UplinkStatus` tracks the last successful server reply: the `uplink` state is
+  `online` while that reply is under 5 s old and `offline` otherwise (starting
+  `offline`). The HTTP `/api/status` endpoint added in M3-6 reads this state.
 
 ## Store (`src/store.rs`)
 
@@ -46,11 +108,5 @@ local history, and the config-request/config-state tables at schema version 1.
   the cached revision/interval only when the incoming revision is greater
   than or equal to the cached one; `config_state` / `config_state_for` read
   the last known state for offline display.
-
-## Binary stub (M3-4)
-
-The binary prints a stub line; CLI parsing, Zenoh ingest/uplink, and the
-loopback HTTP API arrive in M3-5 and M3-6 (see
-`docs/m3-mobile-gateway.md` §4.3).
 
 Tests: `cargo test --locked -p mobile-gateway`.
