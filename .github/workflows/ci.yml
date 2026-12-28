@@ -117,6 +117,7 @@ jobs:
           cache-directories: ~/.cache/trunk
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cd apps/dashboard && trunk build --locked
+      - run: bash bench/check-dashboard.sh
       - run: bash bench/check.sh --dashboard
       - run: bash bench/check-controller.sh
       - run: bash bench/check-replay.sh
