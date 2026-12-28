@@ -73,6 +73,10 @@ cargo test --locked -p stm32-node
 Repeated-boot persistence and flash wear are covered by the host slot tests
 and the physical two-boot check in M2-14.
 
+Physical UART validation on a real bench board (termios, link-loss timing,
+physical field link) is pending (M2-14); this README covers LabWired scope
+only.
+
 Then run the same firmware on the physical board and verify telemetry reaches
 the gateway on a Raspberry Pi after adding a field adapter. Signed firmware
 updates and rollback are a later milestone.

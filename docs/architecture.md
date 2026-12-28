@@ -95,7 +95,7 @@ Neither the codec nor source IDs provide authentication.
 | --- | --- |
 | M0. Foundation | Versioned contract, locked Rust/Nix development environment, and host and cross-target CI checks. |
 | M1. Bench to cloud | Collect from two simulators over Zenoh with WAN blocked. Read back the same records after restarting the Pi service. Restore WAN, replay into a cloud store without duplicate rows, and display them on a dashboard. Change one node's reporting interval remotely and show applied only after that node confirms. |
-| M2. Hardware and offline recovery | Exercise the Pi as a source, add the [NUCLEO-F103RB/BME280 telemetry node](../firmware/stm32-node/README.md), and prove one additional field link with a real device. Test field-link loss separately from uplink loss, plus reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. |
+|| M2. Hardware and offline recovery | Exercise the Pi as a source, add the [NUCLEO-F103RB/BME280 telemetry node](../firmware/stm32-node/README.md), and prove one additional field link with a real device. Test field-link loss separately from uplink loss, plus reboot, capacity limits, and recovery. Decide whether nodes retain readings with neither gateway available. See [M2 hardware and offline recovery plan](m2-hardware-recovery.md) (M2-12 docs close-out at §7; container-verifiable slice M2-1..M2-12, physical-hardware split M2-13..M2-16). |
 | M3. Mobile gateway | Collect and plot data locally, upload it when connected, deduplicate across phone and Pi, and manage local configuration without silently overriding cloud changes. |
 | M4. Signed OTA | Prove verified installation, failed-update recovery and rollback, rollout status, and mobile-assisted delivery. Treat Pi OS and MCU firmware updates separately. |
 | M5. Scale and analytics | Measure storage and ingestion needs. Train on collected telemetry, validate a model before deployment, and prove that edge or server inference can surface an advisory alert. |
@@ -165,7 +165,7 @@ collection and replay before signed OTA or AI.
 
 | Rust-first blog goal | Repo milestones and decisions |
 | --- | --- |
-| 1. Cargo/Nix monorepo and binary cache | M0 provides the pinned workspace and Postcard codec. Keep `rust-overlay` for now; Fenix/Crane, Attic, and Headscale/WireGuard are not configured here. Add stream framing such as COBS when a byte-stream transport needs it. |
+| 1. Cargo/Nix monorepo and binary cache | M0 provides the pinned workspace and Postcard codec. Keep `rust-overlay` for now; Fenix/Crane, Attic, and Headscale/WireGuard are not configured here. Add stream framing for the M2 UART link: line-delimited ASCII frames (`encode_uart_line`/`decode_uart_line` in `crates/wire-protocol`); COBS binary framing is deferred until a link proves line framing insufficient. |
 | 2. Cross-platform edge and offline OTA | M1/M2 prove the gateway and offline recovery; M4 covers signed updates and rollback. The 8 GB image and update-size budgets are targets to measure on hardware, not verified capabilities. |
 | 3. Cloud, dashboard, and AI | M1 targets durable ingestion and dashboard visibility before M5 adds analytics. The [stack decision](decisions.md#7-select-rust-components-by-milestone) selects Turso for the gateway spool and SQLite for the fleet store rather than adopting the blueprint's PostgreSQL stack. |
 | 4. Embassy on STM32 | M2 covers physical telemetry; M4 covers signed MCU firmware updates separately from Pi OS updates. Compiling the codec for Cortex-M does not validate STM32 firmware. |

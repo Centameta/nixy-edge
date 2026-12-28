@@ -31,7 +31,7 @@ bash bench/check-restart.sh
 
 The codec checks cover embedded and browser targets. The separate STM32 build
 links a real firmware ELF; run the [LabWired smoke test](../firmware/stm32-node/README.md#run-the-firmware-smoke-test)
-locally to check modeled sensor input and UART telemetry. Trunk builds the
+locally to check modeled sensor input, UART telemetry, and boot-prefix slot assertions (magic `NIXY`, prefix 1 after first boot; first frame stays the golden packet). Trunk builds the
 dashboard separately from the native bench.
 
 Rust formatting and lint rules are configured in
