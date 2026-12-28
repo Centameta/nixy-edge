@@ -1,0 +1,1 @@
+{"schema": 1, "uplink": "offline", "pending": 3, "uploaded": 2, "history": 5, "nodes": ["01010101010101010101010101010101"], "last_ack_at_ms": null, "last_received_at_ms": 1798428000000, "caps": {"store_max_rows": 10000, "store_max_bytes": 16777216, "history_max_rows": 2000, "history_max_bytes": 4194304}}
