@@ -2,6 +2,7 @@
 
 mod firmware;
 mod mcp;
+mod ota;
 mod report;
 mod run_log;
 mod sim_config;
@@ -25,7 +26,7 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
-    slice-report [run ID] | mcp | \
+    slice-report [run ID] | mcp | ota-package <args> | ota-image <args> | \
     swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>]>, \
     where output is a new directory";
 
@@ -461,6 +462,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         ["mcp"] => mcp::serve(&root),
+        ["ota-package", args @ ..] => ota::package(args),
+        ["ota-image", args @ ..] => ota::image(args),
         ["slice", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
             let options = slice::Options::parse(args, &reference.to_string_lossy())
