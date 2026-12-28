@@ -90,3 +90,52 @@ wait_log_quiet() {
     echo "Log $1 was still growing after 20 seconds" >&2
     return 1
 }
+
+# Counts stdin lines with bash so checks need no wc/awk/python.
+count_lines() {
+    local n=0 _
+    while IFS= read -r _; do
+        n=$((n + 1))
+    done
+    printf '%d\n' "$n"
+}
+
+# Converts a 32-hex ID to the decimal JSON array the fleet API returns.
+hex_id_json() {
+    local hex="$1" out="" i
+    for ((i = 0; i < 32; i += 2)); do
+        out+="${out:+,}$((16#${hex:i:2}))"
+    done
+    printf '[%s]' "$out"
+}
+
+# Prints the node ID in a device description.
+device_node_id() {
+    sed -nE 's/^node_id: *"([0-9a-fA-F]{32})".*/\1/p' "$1"
+}
+
+# Builds a device and starts the simulated chain: gateway, fleet server, and
+# the device's firmware in LabWired, joined by two FIFOs. Sets addr to the
+# fleet API address. Extra arguments go to the fleet server.
+start_sim_chain() {
+    local device="$1" deadline
+    shift
+    cargo xtask device-build "$device" --out "$logs/device"
+    mkfifo "$logs/uplink.fifo" "$logs/downlink.fifo"
+    start gateway bench/gateway.json5 "$bin_dir/edge-gateway" --spool "$logs/spool.db" \
+        --field-link "$logs/uplink.fifo" --field-link-out "$logs/downlink.fifo"
+    start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" "$@" 127.0.0.1:0
+    addr=""
+    deadline=$((SECONDS + 15))
+    while [[ -z "$addr" ]]; do
+        check_processes
+        if ((SECONDS >= deadline)); then
+            echo "Fleet server did not report a listening address" >&2
+            exit 1
+        fi
+        sleep 0.1
+        addr="$(fleet_addr)"
+    done
+    start node bench/client.json5 "$bin_dir/labwired-node" --build "$logs/device" \
+        --field-link-out "$logs/uplink.fifo" --field-link-in "$logs/downlink.fifo"
+}

@@ -2725,6 +2725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "labwired-node"
+version = "0.2.0"
+dependencies = [
+ "device-description",
+ "labwired-config",
+ "labwired-core",
+ "labwired-loader",
+]
+
+[[package]]
 name = "labwired-physics"
 version = "0.26.0"
 

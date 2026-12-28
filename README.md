@@ -26,12 +26,14 @@ apps/
   bench-controller/          Local simulator page and process controls
   node-sim/src/main.rs       Simulated node (implemented)
   edge-gateway/src/main.rs   Zenoh relay with Turso spool and replay (implemented)
+  labwired-node/src/main.rs  Device firmware in LabWired, connected to the gateway (implemented)
   fleet-server/src/main.rs   HTTP readings API with SQLite store (implemented)
   dashboard/src/main.rs      Rust/WASM live bench dashboard (implemented)
   model-trainer/src/main.rs  Offline training and model export
 crates/
   circuit-core/src/lib.rs    Circuit Netlist 1.0 JSON schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
+  device-description/src/lib.rs  Device description parser and supported targets (implemented)
   storage/src/lib.rs         SQLite reading store with versioned migrations (implemented)
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server
@@ -41,7 +43,7 @@ hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-capacity.sh, check-batch.sh, check-restart.sh)
+bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-capacity.sh, check-batch.sh, check-restart.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```

@@ -1,0 +1,16 @@
+[package]
+name = "labwired-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+device-description = { path = "../../crates/device-description" }
+labwired-config = { path = "../../third_party/labwired/crates/config" }
+labwired-core = { path = "../../third_party/labwired/crates/core", features = ["event-scheduler"] }
+labwired-loader = { path = "../../third_party/labwired/crates/loader" }
+
+[lints]
+workspace = true

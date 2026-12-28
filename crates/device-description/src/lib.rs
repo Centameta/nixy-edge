@@ -23,6 +23,7 @@ const SUPPORT: &[FirmwareSupport] = &[FirmwareSupport {
     package: "stm32-node",
     chip: "stm32f103rb",
     rust_target: "thumbv7m-none-eabi",
+    core_hz: 8_000_000,
     sensor_bus: "i2c1",
     sensor_i2c_address: 0x77,
     uart: "uart2",
@@ -38,6 +39,8 @@ pub struct FirmwareSupport {
     chip: &'static str,
     /// Rust target triple the firmware is built for.
     pub rust_target: &'static str,
+    /// Core clock the firmware runs at.
+    pub core_hz: u32,
     sensor_bus: &'static str,
     sensor_i2c_address: u8,
     uart: &'static str,
@@ -97,7 +100,8 @@ pub struct Sensor {
     pub i2c_address: u8,
     quantity: Quantity,
     unit: Unit,
-    valid_range: ValidRange,
+    /// Plausible readings, in the sensor's unit.
+    pub valid_range: ValidRange,
 }
 
 /// Supported sensor parts.
@@ -120,9 +124,10 @@ enum Unit {
     Celsius,
 }
 
-#[derive(Debug, Deserialize)]
+/// Inclusive range of plausible readings.
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ValidRange {
+pub struct ValidRange {
     min: f64,
     max: f64,
 }
@@ -230,6 +235,13 @@ impl Device {
         u128::from_str_radix(&self.node_id, 16)
             .map(|id| NodeId(id.to_be_bytes()))
             .map_err(|error| format!("node_id: {:?}: {error}", self.node_id))
+    }
+}
+
+impl ValidRange {
+    /// Middle of the range.
+    pub fn midpoint(&self) -> f64 {
+        f64::midpoint(self.min, self.max)
     }
 }
 

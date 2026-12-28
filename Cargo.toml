@@ -5,6 +5,7 @@ members = [
     "apps/dashboard",
     "apps/edge-gateway",
     "apps/fleet-server",
+    "apps/labwired-node",
     "apps/node-sim",
     "crates/circuit-core",
     "crates/device-description",
@@ -38,3 +39,10 @@ new_without_default = "warn"
 ptr_arg = "warn"
 should_implement_trait = "warn"
 wrong_self_convention = "warn"
+
+# The node simulation must keep up with real time in development builds.
+[profile.dev.package.labwired-core]
+opt-level = 3
+
+[profile.dev.package.labwired-node]
+opt-level = 3

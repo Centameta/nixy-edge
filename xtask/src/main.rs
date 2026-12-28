@@ -17,7 +17,8 @@ const RC_TARGET: &str = "thumbv7em-none-eabi";
 const REFERENCE_DEVICE: &str = "devices/stm32-bme280/device.yaml";
 const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
-    device-check <device.yaml> | device-sim-config <device.yaml> --out <directory>>, \
+    device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
+    device-build <device.yaml> --out <directory>>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -383,6 +384,19 @@ fn validate_session(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Write everything `labwired-node` needs to run a device into `out`.
+fn build_device(root: &Path, description: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let firmware = firmware::load(root, description)?;
+    fs::create_dir_all(out)?;
+    let out = out.canonicalize()?;
+    fs::copy(firmware::build(root, &firmware)?, out.join("firmware.elf"))?;
+    let system = sim_config::system_manifest(root, &firmware.device, &out)?;
+    fs::write(out.join("system.yaml"), system)?;
+    fs::copy(description, out.join("device.yaml"))?;
+    println!("device-build passed: {}", out.display());
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -415,6 +429,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let script = sim_config::write(&root, &device, Path::new(out))?;
             println!("LabWired test script: {}", script.display());
             Ok(())
+        }
+        ["device-build", path, "--out", out] => {
+            build_device(&root, Path::new(path), Path::new(out))
         }
         _ => Err(USAGE.into()),
     }
