@@ -28,9 +28,7 @@ bash bench/check.sh --dashboard
 bash bench/check-controller.sh
 bash bench/check-replay.sh
 bash bench/check-field-link.sh
-bash bench/check-sim-link.sh
-bash bench/check-dashboard.sh
-bash bench/check-faults.sh
+cargo xtask slice --clean
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -158,6 +156,10 @@ round-tripped, stale window observed with spool unchanged, M records spooled
 during uplink outage, 0 duplicates`. The FIFO bench covers framing, spooling,
 config bridging, and reconnects; it does not exercise tty termios settings or
 UART hardware.
+
+`cargo xtask slice --clean` builds and checks the whole simulated chain, as
+[the slice guide](sim-slice.md#run-the-slice) describes. It runs the next
+three checks, which also work on their own.
 
 `bash bench/check-sim-link.sh [device.yaml]` replaces the shell fixture with
 real firmware: it builds the device, runs it in LabWired through

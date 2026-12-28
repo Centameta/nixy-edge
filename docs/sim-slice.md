@@ -16,12 +16,45 @@ names and scope.
 S1 proves logic and workflow. It does not prove radio behaviour, timing
 jitter, power draw, sensor accuracy, or that a physical device works.
 
+## Run the slice
+
+```sh
+NIXY_AGENT=<profile> NIXY_TASK=<card> cargo xtask slice --clean
+```
+
+From the device description, this builds the firmware, generates the LabWired
+manifest, builds and starts the chain, injects every fault type, runs the
+checks, and stops everything again. It stops at the first failing step and then
+exits non-zero. Checks that were not run do not fail it.
+
+- `--device <device.yaml>` runs another device. The default is
+  `devices/stm32-bme280/device.yaml`.
+- `--clean` first discards the build output of the chain's own packages.
+  Pinned third-party dependencies and LabWired keep theirs. Without `--clean`,
+  check 7 is reported as `not_run`.
+- `NIXY_AGENT` and `NIXY_TASK` name the agent profile and task in the
+  [run log](#run-log). Without both, the log names `xtask-slice` or
+  `unassigned`, and check 8 is reported as `not_run`. The log records what the
+  caller sets; it cannot prove who the caller is.
+
+It needs the [development environment](development.md) plus `python3` and
+Chrome or Chromium, and TCP ports 17447 and 17448 must be free. With
+dependencies built it takes about a minute at a 1 s reporting interval, and
+longer at a slower one. The first run on a fresh clone takes several minutes.
+
+Each run writes `target/slice-runs/<run_id>/`:
+
+| File | Content |
+| --- | --- |
+| `result.json` | Device, commit, and `pass`, `fail` or `not_run` for each check, with its evidence. |
+| `run.jsonl` | The [run log](#run-log). |
+| `<step>-<name>.log` | Output of each step. |
+| `device/` | The firmware, manifest and description that `device-build` wrote. |
+
 ## Status against the milestone checks
 
-Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-05 have
-since updated checks 1 to 3, S1-06 to S1-09 checks 5 and 6, and S1-10 check 8. `pass` means a repeatable command in this
-repository proves the check, `partial` means only part of it is proven, and
-`missing` means nothing implements it.
+`pass` means a repeatable command in this repository proves the check.
+`cargo xtask slice` reports the same eight checks in `result.json`.
 
 | # | Check | Status | Evidence and gap |
 | --- | --- | --- | --- |
@@ -31,13 +64,13 @@ repository proves the check, `partial` means only part of it is proven, and
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
 | 5 | The dashboard shows live readings from the stored data. | pass | `bash bench/check-faults.sh` renders the dashboard in a headless browser and finds the temperature it shows in `/readings`; `bash bench/check-dashboard.sh` checks the exact value from a fixture. |
 | 6 | Each injected fault type appears on the dashboard as a detected fault. | pass | `bash bench/check-faults.sh` [injects](#fault-scenarios) all four types; each fault ID appears once in `/faults` and once on the rendered dashboard, with no extras. `check-sim-link.sh` requires a clean run to report none. |
-| 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | missing | No such `xtask` subcommand in `xtask/src/main.rs`. |
-| 8 | No human step was needed; the run log shows which agent did each step. | partial | The [run log](#run-log) has a format and a validator, but nothing writes one yet. |
+| 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | pass | `cargo xtask slice --clean`, also run by CI. |
+| 8 | No human step was needed; the run log shows which agent did each step. | pass | `cargo xtask slice` writes and validates the [run log](#run-log). S1-13 proves it with an agent adding a device. |
 
 The fault types are a dropped message, an out-of-range reading, a node that
 goes silent, and a delayed message.
 
-At the audited commit, M2-1 to M2-11 are merged and M2-12 (docs close-out) is
+When S1 started, at `8c133da5`, M2-1 to M2-11 are merged and M2-12 (docs close-out) is
 open. The hardware cards M2-13 to M2-16 stay held until S1 closes.
 
 ## Owner decisions (2026-12-27)

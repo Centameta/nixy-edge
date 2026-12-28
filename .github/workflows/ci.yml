@@ -117,16 +117,18 @@ jobs:
           cache-directories: ~/.cache/trunk
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cd apps/dashboard && trunk build --locked
-      - run: bash bench/check-dashboard.sh
       - run: bash bench/check.sh --dashboard
       - run: bash bench/check-controller.sh
       - run: bash bench/check-replay.sh
       - run: bash bench/check-field-link.sh
-      - run: bash bench/check-sim-link.sh
-      - run: bash bench/check-faults.sh
       - run: bash bench/check-capacity.sh
       - run: bash bench/check-batch.sh
       - run: bash bench/check-restart.sh
+      # Runs check-dashboard.sh, check-sim-link.sh and check-faults.sh.
+      - run: cargo xtask slice --clean
+        env:
+          NIXY_AGENT: github-actions
+          NIXY_TASK: ci-${{ github.run_id }}
 
   # One result to look at before merging. Skipped jobs are fine; failed or
   # cancelled ones are not, and `changes` must have succeeded.
