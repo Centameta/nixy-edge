@@ -47,8 +47,9 @@ Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`).
 Also measured, not gated (run by hand):
 
 - **Mutation testing** of `wire-protocol` with `cargo mutants -p wire-protocol`:
-  see the result in the Duet Tasks scorecard. Run it monthly or when the
-  protocol changes; surviving mutants point to missing tests.
+  82.7% on Dec 28, 2026 (67 of 81 buildable mutants caught; 14 survived, for
+  example in the UART hex decoding). Run it monthly or when the protocol
+  changes; surviving mutants point to missing tests.
 - **Unmaintained crates** (reported by `cargo audit`, not blocked): `bincode`
   1.3, `bare-metal` 0.2, `chrono` 0.4 and others through dependencies. Replace
   when a direct dependency allows it.
