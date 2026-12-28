@@ -37,6 +37,7 @@ bash bench/check-restart.sh
 bash bench/check-mobile-ui.sh
 bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
+bash bench/check-mobile-config.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -222,6 +223,30 @@ more `Spooled` records on both gateways, restarts the server with the same
 duplicate outcomes, 0 duplicate rows`. Like `check-mobile-ui.sh`, it needs
 `apps/mobile-ui/dist/index.html` built first with
 `(cd apps/mobile-ui && trunk build --locked)`.
+
+`bash bench/check-mobile-config.sh` runs `edge-gateway` (Pi, hosting the bench
+router), `fleet-server`, `node-sim` at 1000 ms, and `mobile-gateway` (phone,
+with its own `--store` and the built PWA directory) to exercise the config
+request/apply conflict policy end to end. It requires a cloud `POST /config`
+revision 2 at 500 ms to be applied by the node with phone `/api/config` showing
+desired 2 / applied 2, then stops the fleet server and requires a phone
+`POST /api/config/request` at 250 ms to return `202` `pending` with
+`base_revision=2`, `revision=3` and a pending log line. It kills the phone with
+`kill -9`, restarts the fleet server with the same `--db`, and requires
+`GET /config` applied 2 and `GET /config/desired` revision 2 to survive. A cloud
+`POST /config` revision 4 at 200 ms must be applied by the node; restarting the
+phone with the same `--store` must resume the pending request, get a conflict,
+mark it `rejected_stale` with the server detail, show desired 4 / applied 4, and
+never publish revision 3 (the node stays at 4). A re-request at 250 ms must
+derive base 4 / revision 5, be accepted, stay unapplied until the node confirms
+it, and leave `/api/config` showing the accepted request with desired 5 /
+applied 5. A stale cloud `POST /config` revision 3 at 999 ms must return `200`,
+log `Ignored stale desired config`, publish nothing, and leave desired/applied
+5 across a final fleet-server restart. It prints `Mobile config bench passed:
+cloud revision 2 applied, offline request base 2 rev 3 rejected at cloud
+revision 4, re-request rev 5 applied, stale cloud post ignored, 0 regressions`.
+Like `check-mobile-ui.sh`, it needs `apps/mobile-ui/dist/index.html` built first
+with `(cd apps/mobile-ui && trunk build --locked)`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
