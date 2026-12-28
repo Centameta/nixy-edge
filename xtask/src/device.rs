@@ -9,6 +9,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use wire_protocol::NodeId;
 
 const SCHEMA_VERSION: u32 = 0;
 const NODE_ID_HEX_LEN: usize = 32;
@@ -21,33 +22,36 @@ const WIRE_LIMIT_C: f64 = i16::MAX as f64 / 100.0;
 pub struct Device {
     schema_version: u32,
     name: String,
-    node_id: String,
-    target: Target,
-    firmware: Firmware,
-    sensor: Sensor,
+    pub node_id: String,
+    pub target: Target,
+    pub firmware: Firmware,
+    pub sensor: Sensor,
     reporting: Reporting,
-    field_link: FieldLink,
+    pub field_link: FieldLink,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
+pub struct Target {
     /// LabWired chip manifest, relative to the repository root.
-    chip: String,
+    pub chip: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Firmware {
+pub struct Firmware {
     #[serde(rename = "crate")]
-    package: String,
+    pub package: String,
     features: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sensor {
-    model: SensorModel,
+pub struct Sensor {
+    pub model: SensorModel,
+    /// LabWired peripheral the sensor is attached to.
+    pub bus: String,
+    pub i2c_address: u8,
     quantity: Quantity,
     unit: Unit,
     valid_range: ValidRange,
@@ -55,7 +59,7 @@ struct Sensor {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SensorModel {
+pub enum SensorModel {
     Bme280,
 }
 
@@ -86,8 +90,10 @@ struct Reporting {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FieldLink {
+pub struct FieldLink {
     kind: LinkKind,
+    /// LabWired UART peripheral that carries the link.
+    pub peripheral: String,
     baud: NonZeroU32,
     tx_pin: String,
     rx_pin: String,
@@ -97,6 +103,24 @@ struct FieldLink {
 #[serde(rename_all = "lowercase")]
 enum LinkKind {
     Uart,
+}
+
+impl Device {
+    /// The node ID as the wire protocol carries it.
+    pub fn node(&self) -> Result<NodeId, String> {
+        u128::from_str_radix(&self.node_id, 16)
+            .map(|id| NodeId(id.to_be_bytes()))
+            .map_err(|error| format!("node_id: {:?}: {error}", self.node_id))
+    }
+}
+
+impl SensorModel {
+    /// The LabWired external-device type that models this sensor.
+    pub fn labwired_type(&self) -> &'static str {
+        match self {
+            Self::Bme280 => "bme280",
+        }
+    }
 }
 
 impl fmt::Display for Device {
@@ -112,18 +136,24 @@ impl fmt::Display for Device {
         )?;
         writeln!(
             f,
-            "  sensor: {:?} {:?}, {min} to {max} {:?}, every {} ms",
-            self.sensor.model, self.sensor.quantity, self.sensor.unit, self.reporting.interval_ms
+            "  sensor: {:?} on {} at {:#04x}, {:?} {min} to {max} {:?}, every {} ms",
+            self.sensor.model,
+            self.sensor.bus,
+            self.sensor.i2c_address,
+            self.sensor.quantity,
+            self.sensor.unit,
+            self.reporting.interval_ms
         )?;
         let FieldLink {
             kind,
+            peripheral,
             baud,
             tx_pin,
             rx_pin,
         } = &self.field_link;
         write!(
             f,
-            "  field link: {kind:?} at {baud} baud, TX {tx_pin}, RX {rx_pin}"
+            "  field link: {kind:?} on {peripheral} at {baud} baud, TX {tx_pin}, RX {rx_pin}"
         )
     }
 }
@@ -150,6 +180,9 @@ fn parse(root: &Path, text: &str) -> Result<Device, Box<dyn Error>> {
     check_chip(root, &device.target.chip)?;
     check_firmware(root, &device.firmware)?;
     check_range(&device.sensor.valid_range)?;
+    check_peripheral("sensor.bus", &device.sensor.bus)?;
+    check_i2c_address(device.sensor.i2c_address)?;
+    check_peripheral("field_link.peripheral", &device.field_link.peripheral)?;
     check_pins(&device.field_link)?;
     Ok(device)
 }
@@ -244,6 +277,26 @@ fn check_range(range: &ValidRange) -> Result<(), String> {
     Ok(())
 }
 
+fn check_peripheral(field: &str, id: &str) -> Result<(), String> {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    if id.is_empty() || !id.chars().all(valid) {
+        return Err(format!(
+            "{field}: {id:?} must be a LabWired peripheral ID such as \"i2c1\""
+        ));
+    }
+    Ok(())
+}
+
+fn check_i2c_address(address: u8) -> Result<(), String> {
+    // 7-bit addresses outside this range are reserved by the I2C specification.
+    if !(0x08..=0x77).contains(&address) {
+        return Err(format!(
+            "sensor.i2c_address: {address:#04x} is outside 0x08..=0x77"
+        ));
+    }
+    Ok(())
+}
+
 fn check_pins(link: &FieldLink) -> Result<(), String> {
     for (field, pin) in [("tx_pin", &link.tx_pin), ("rx_pin", &link.rx_pin)] {
         if pin.trim().is_empty() {
@@ -328,6 +381,13 @@ mod tests {
             ("crate: stm32-node", "crate: missing-node", "firmware.crate"),
             ("[firmware]", "[turbo]", "firmware.features"),
             ("model: bme280", "model: dht22", "sensor.model"),
+            ("bus: i2c1", "bus: I2C 1", "sensor.bus"),
+            ("0x77", "0x78", "sensor.i2c_address"),
+            (
+                "peripheral: uart2",
+                "peripheral: \"\"",
+                "field_link.peripheral",
+            ),
             ("max: 85.0", "max: 400.0", "sensor.valid_range.max"),
             ("min: -40.0", "min: .nan", "sensor.valid_range.min"),
             (

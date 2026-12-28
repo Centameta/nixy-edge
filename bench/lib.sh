@@ -67,3 +67,26 @@ fleet_addr() {
 request() {
     curl --noproxy '*' --fail --silent --show-error --max-time 2 "$@"
 }
+
+# Wait until a gateway log has had no new Spooled or Evicted line for at least
+# one second, giving up after 20 seconds. SECONDS counts whole seconds, so a
+# difference of 2 guarantees at least one.
+# Use this before crashing a gateway whose log must match its spool: a frame is
+# committed before it is logged, so a fixed sleep can end between the two on a
+# slow machine. Only call it once no process is publishing to the gateway.
+wait_log_quiet() {
+    local log="$logs/$1.log" lines last="" quiet_since=$SECONDS
+    local deadline=$((SECONDS + 20))
+    while ((SECONDS < deadline)); do
+        lines="$({ grep -cE '^(Spooled|Evicted) ' "$log" || true; })"
+        if [[ "$lines" != "$last" ]]; then
+            last="$lines"
+            quiet_since=$SECONDS
+        elif ((SECONDS - quiet_since >= 2)); then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "Log $1 was still growing after 20 seconds" >&2
+    return 1
+}

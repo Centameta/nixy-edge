@@ -439,7 +439,7 @@ done
     fail "Timed out waiting for $min_pending Spooled records with prefix $prefix_pending while the fleet server was down (saw $pending_spooled)"
 kill "$node_pid" 2>/dev/null || true
 wait "$node_pid" 2>/dev/null || true
-sleep 0.4
+wait_log_quiet gateway1
 
 kill -9 "$gateway_pid" 2>/dev/null || true
 wait "$gateway_pid" 2>/dev/null || true

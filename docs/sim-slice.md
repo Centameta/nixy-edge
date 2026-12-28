@@ -18,14 +18,14 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 
 ## Status against the milestone checks
 
-Audited on 2026-12-28 at `8c133da5`; S1-02 has since updated check 1. `pass` means a repeatable command in this
+Audited on 2026-12-28 at `8c133da5`; S1-02 and S1-03 have since updated checks 1 and 2. `pass` means a repeatable command in this
 repository proves the check, `partial` means only part of it is proven, and
 `missing` means nothing implements it.
 
 | # | Check | Status | Evidence and gap |
 | --- | --- | --- | --- |
 | 1 | A node is defined from a device description and its firmware builds. | partial | `cargo xtask firmware-check` builds `firmware/stm32-node`. `cargo xtask device-check` validates its [device description](#device-description-v0), but the build does not read it yet. |
-| 2 | The node runs in simulation and produces readings. | partial | `cargo xtask firmware-check` boots the firmware in LabWired and matches four `TELEMETRY` frames. The run is a bounded test with hand-written manifests in `bench/stm32-node.*.yaml`. |
+| 2 | The node runs in simulation and produces readings. | partial | `cargo xtask firmware-check` boots the firmware in LabWired and matches four `TELEMETRY` frames, and `--device` runs it from [generated manifests](#simulation-manifests). The run is a bounded test, not a live node. |
 | 3 | The gateway receives node data over the simulated link. | partial | `bash bench/check-field-link.sh` passes with a shell fixture writing the frames. LabWired UART output does not reach the gateway. |
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
 | 5 | The dashboard shows live readings from the stored data. | partial | A manual headless Chromium run showed the latest temperature updating. `bench/check.sh --dashboard` checks only the served page title, so no script in the repository proves rendering. |
@@ -73,17 +73,38 @@ field. Every field is required and unknown fields are rejected.
 | `target.chip` | LabWired chip manifest, relative to the repository root. |
 | `firmware.crate`, `firmware.features` | Workspace package and the Cargo features to build it with. |
 | `sensor.model` | `bme280`. |
+| `sensor.bus`, `sensor.i2c_address` | LabWired peripheral ID of the sensor's I2C bus, for example `i2c1`, and its 7-bit address. |
 | `sensor.quantity`, `sensor.unit` | `temperature` in `celsius`, the only reading the wire protocol carries. |
 | `sensor.valid_range.min`, `.max` | Plausible readings in `sensor.unit`; `min` is below `max`, both within ±327.67. |
 | `reporting.interval_ms` | Reporting interval in milliseconds, above zero. |
 | `field_link.kind` | `uart`. |
+| `field_link.peripheral` | LabWired peripheral ID of the UART, for example `uart2`. |
 | `field_link.baud` | Line rate in baud, above zero. |
 | `field_link.tx_pin`, `field_link.rx_pin` | Node-side pins, for example `PA2`. |
 
 [`devices/stm32-bme280/device.yaml`](../devices/stm32-bme280/device.yaml) is a
 complete example. `device-check` confirms that the chip manifest, crate, and
 features exist. It does not compare `node_id`, the interval, or the pins with
-the constants compiled into the firmware.
+the constants compiled into the firmware. `cargo xtask firmware-check --device`
+fails when `node_id` differs from the firmware's.
+
+### Simulation manifests
+
+Generate the LabWired system manifest and smoke-test script for a device, or
+run the firmware check from generated manifests:
+
+```sh
+cargo xtask device-sim-config devices/stm32-bme280/device.yaml --out target/device-sim/stm32-bme280
+cargo xtask firmware-check --device devices/stm32-bme280/device.yaml
+```
+
+The second command keeps the manifests it used in the run's `sim-config/`
+directory. The chip, node ID, UART, sensor bus, and address come from the
+device description. The scenario (temperatures, the 10 ms config change, and
+the boot-prefix flash assertions) belongs to `firmware/stm32-node`, so other
+firmware crates are rejected. `cargo xtask firmware-check` without `--device`
+still uses the committed `bench/stm32-node.*.yaml`, and a unit test keeps the
+two equal.
 
 ## Cards
 
