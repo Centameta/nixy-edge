@@ -19,7 +19,7 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 ## Status against the milestone checks
 
 Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-05 have
-since updated checks 1 to 3, and S1-06 to S1-09 checks 5 and 6. `pass` means a repeatable command in this
+since updated checks 1 to 3, S1-06 to S1-09 checks 5 and 6, and S1-10 check 8. `pass` means a repeatable command in this
 repository proves the check, `partial` means only part of it is proven, and
 `missing` means nothing implements it.
 
@@ -32,7 +32,7 @@ repository proves the check, `partial` means only part of it is proven, and
 | 5 | The dashboard shows live readings from the stored data. | pass | `bash bench/check-faults.sh` renders the dashboard in a headless browser and finds the temperature it shows in `/readings`; `bash bench/check-dashboard.sh` checks the exact value from a fixture. |
 | 6 | Each injected fault type appears on the dashboard as a detected fault. | pass | `bash bench/check-faults.sh` [injects](#fault-scenarios) all four types; each fault ID appears once in `/faults` and once on the rendered dashboard, with no extras. `check-sim-link.sh` requires a clean run to report none. |
 | 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | missing | No such `xtask` subcommand in `xtask/src/main.rs`. |
-| 8 | No human step was needed; the run log shows which agent did each step. | missing | No run log format or writer. |
+| 8 | No human step was needed; the run log shows which agent did each step. | partial | The [run log](#run-log) has a format and a validator, but nothing writes one yet. |
 
 The fault types are a dropped message, an out-of-range reading, a node that
 goes silent, and a delayed message.
@@ -168,6 +168,29 @@ the boot-prefix flash assertions) belongs to `firmware/stm32-node`, so other
 firmware crates are rejected. `cargo xtask firmware-check` without `--device`
 still uses the committed `bench/stm32-node.*.yaml`, and a unit test keeps the
 two equal.
+
+## Run log
+
+A slice run writes `target/slice-runs/<run_id>/run.jsonl`: one JSON object per
+line and step, in order. It shows which agent did what, without a human step.
+
+| Field | Meaning |
+| --- | --- |
+| `run_id` | The run, the same on every line. |
+| `step` | Position in the run: 1, 2, 3 and so on. |
+| `started_at_ms`, `duration_ms` | Start in Unix milliseconds, and duration. |
+| `actor.agent` | Agent profile that ran the step, for example `hermes-dev`. |
+| `actor.task` | Task the agent was working on, for example `S1-13`. |
+| `command` | The command as typed at the repository root. |
+| `result` | `pass` or `fail`. |
+
+Every field is required, unknown fields are rejected, and text must not be
+empty. Validate a log with the command below. It names the first bad line and
+exits non-zero.
+
+```sh
+cargo xtask run-log-check xtask/tests/fixtures/run-log/valid.jsonl
+```
 
 ## Cards
 

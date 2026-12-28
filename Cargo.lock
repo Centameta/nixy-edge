@@ -6453,6 +6453,7 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "device-description",
+ "serde",
  "serde_json",
  "serde_yaml",
  "wire-protocol",
