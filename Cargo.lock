@@ -1621,6 +1621,7 @@ dependencies = [
  "device-description",
  "node-faults",
  "serde",
+ "serde_json",
  "storage",
  "tempfile",
  "tokio",

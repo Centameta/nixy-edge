@@ -55,6 +55,10 @@ const TELEMETRY_KEY: &str = "bench/gateway/telemetry";
 const CONFIG_KEY: &str = "bench/nodes/config";
 /// Zenoh key on which nodes publish confirmed `AppliedConfig` messages.
 const APPLIED_CONFIG_KEY: &str = "bench/nodes/config-applied";
+/// Zenoh key for native-to-native JSON config control queries (schema 1).
+const GATEWAY_CONFIG_KEY: &str = "bench/gateway/config";
+/// Schema version of the `bench/gateway/config` request and reply envelope.
+const GATEWAY_CONFIG_SCHEMA: u32 = 1;
 /// Maximum length in bytes of a version-2 acknowledgment frame carrying
 /// [`MAX_ACK_RECORDS`] record IDs.
 const ACK_FRAME_MAX_LEN: usize = 1 + 1 + 16 + 1 + MAX_ACK_RECORDS * 16;
@@ -430,15 +434,20 @@ fn now_unix_ms() -> i64 {
         })
 }
 
-/// Formats a 16-byte identifier as 32 lowercase hex characters.
-fn encode_hex(bytes: &[u8; 16]) -> String {
+/// Formats bytes as lowercase hex characters.
+fn encode_hex_slice(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Formats a 16-byte identifier as 32 lowercase hex characters.
+fn encode_hex(bytes: &[u8; 16]) -> String {
+    encode_hex_slice(bytes)
 }
 
 fn outcome_label(outcome: IngestOutcome) -> &'static str {
@@ -643,6 +652,9 @@ struct ConfigState {
     desired: BTreeMap<[u8; 16], DesiredConfig>,
     /// Latest node-confirmed applied config per node, keyed by node ID.
     applied: BTreeMap<[u8; 16], AppliedConfig>,
+    /// Test-only single-shot failure for the next desired config request.
+    #[cfg(test)]
+    request_fault: StdMutex<Option<StorageError>>,
 }
 
 impl ConfigState {
@@ -672,6 +684,8 @@ impl ConfigState {
                 .into_iter()
                 .map(|config| (config.node.0, config))
                 .collect(),
+            #[cfg(test)]
+            request_fault: StdMutex::new(None),
         })
     }
 
@@ -691,6 +705,17 @@ impl ConfigState {
         revision: u32,
         interval_ms: u32,
     ) -> Result<DesiredResult, StorageError> {
+        #[cfg(test)]
+        {
+            if let Some(error) = self
+                .request_fault
+                .lock()
+                .expect("request fault mutex poisoned")
+                .take()
+            {
+                return Err(error);
+            }
+        }
         let now_ms = now_unix_ms();
         let Some(storage) = self.storage.clone() else {
             return Ok(self.request_desired_in_memory(
@@ -1007,6 +1032,339 @@ async fn ingest_applied(
     }
 }
 
+/// JSON request on `bench/gateway/config` (schema 1).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct GatewayConfigRequest {
+    schema: u32,
+    node: Vec<u8>,
+    base_revision: u32,
+    revision: u32,
+    interval_ms: u32,
+}
+
+/// Desired or applied config snapshot carried in a gateway config reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ConfigSnapshot {
+    revision: u32,
+    interval_ms: u32,
+}
+
+impl From<&DesiredConfig> for ConfigSnapshot {
+    fn from(config: &DesiredConfig) -> Self {
+        Self {
+            revision: config.revision,
+            interval_ms: config.interval_ms,
+        }
+    }
+}
+
+impl From<&AppliedConfig> for ConfigSnapshot {
+    fn from(config: &AppliedConfig) -> Self {
+        Self {
+            revision: config.revision,
+            interval_ms: config.interval_ms,
+        }
+    }
+}
+
+/// Outcome word in a `bench/gateway/config` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GatewayConfigOutcome {
+    Accepted,
+    Conflict,
+    Invalid,
+    Error,
+}
+
+/// JSON reply on `bench/gateway/config` (schema 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GatewayConfigReply {
+    schema: u32,
+    outcome: GatewayConfigOutcome,
+    desired: Option<ConfigSnapshot>,
+    applied: Option<ConfigSnapshot>,
+    detail: String,
+}
+
+impl GatewayConfigReply {
+    fn new(
+        outcome: GatewayConfigOutcome,
+        desired: Option<ConfigSnapshot>,
+        applied: Option<ConfigSnapshot>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema: GATEWAY_CONFIG_SCHEMA,
+            outcome,
+            desired,
+            applied,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Formats a config revision for conflict logs, or `none` when absent.
+fn revision_or_none(revision: Option<u32>) -> String {
+    revision.map_or_else(|| "none".to_string(), |revision| revision.to_string())
+}
+
+/// Logs and builds an `invalid` reply for a malformed or out-of-range request.
+fn gateway_config_invalid(
+    state: &ConfigState,
+    request: Option<&GatewayConfigRequest>,
+    detail: String,
+) -> GatewayConfigReply {
+    match request {
+        Some(request) => (state.log)(&format!(
+            "Config request invalid node={} base={} revision={} interval_ms={} detail={detail}",
+            encode_hex_slice(&request.node),
+            request.base_revision,
+            request.revision,
+            request.interval_ms,
+        )),
+        None => (state.log)(&format!("Config request invalid detail={detail}")),
+    }
+    GatewayConfigReply::new(GatewayConfigOutcome::Invalid, None, None, detail)
+}
+
+/// Validated `bench/gateway/config` request ready for the compare-and-swap.
+struct ValidatedGatewayConfig {
+    node: NodeId,
+    base_revision: u32,
+    revision: NonZeroU32,
+    interval_ms: NonZeroU32,
+}
+
+/// Parses and validates one `bench/gateway/config` payload, logging and
+/// returning the `invalid` reply on the first failure.
+fn validate_gateway_config_request(
+    state: &ConfigState,
+    payload: &[u8],
+) -> Result<ValidatedGatewayConfig, GatewayConfigReply> {
+    let request: GatewayConfigRequest = match serde_json::from_slice(payload) {
+        Ok(request) => request,
+        Err(error) => {
+            return Err(gateway_config_invalid(
+                state,
+                None,
+                format!("invalid json: {error}"),
+            ));
+        }
+    };
+    if request.schema != GATEWAY_CONFIG_SCHEMA {
+        let detail = format!("unsupported schema: {}", request.schema);
+        return Err(gateway_config_invalid(state, Some(&request), detail));
+    }
+    let node_bytes: [u8; 16] = match <[u8; 16]>::try_from(request.node.as_slice()) {
+        Ok(node) => node,
+        Err(_) => {
+            let detail = format!("node must be 16 bytes, got {}", request.node.len());
+            return Err(gateway_config_invalid(state, Some(&request), detail));
+        }
+    };
+    let Some(revision) = NonZeroU32::new(request.revision) else {
+        return Err(gateway_config_invalid(
+            state,
+            Some(&request),
+            "revision must be greater than zero".to_string(),
+        ));
+    };
+    let Some(interval_ms) = NonZeroU32::new(request.interval_ms) else {
+        return Err(gateway_config_invalid(
+            state,
+            Some(&request),
+            "interval_ms must be greater than zero".to_string(),
+        ));
+    };
+    Ok(ValidatedGatewayConfig {
+        node: NodeId(node_bytes),
+        base_revision: request.base_revision,
+        revision,
+        interval_ms,
+    })
+}
+
+/// Logs and builds an `error` reply carrying the last known config snapshot.
+fn gateway_config_error(
+    state: &ConfigState,
+    request: &ValidatedGatewayConfig,
+    detail: String,
+) -> GatewayConfigReply {
+    (state.log)(&format!(
+        "Config request error node={} base={} revision={} interval_ms={} detail={detail}",
+        encode_hex(&request.node.0),
+        request.base_revision,
+        request.revision,
+        request.interval_ms,
+    ));
+    GatewayConfigReply::new(
+        GatewayConfigOutcome::Error,
+        state.desired.get(&request.node.0).map(ConfigSnapshot::from),
+        state.applied.get(&request.node.0).map(ConfigSnapshot::from),
+        detail,
+    )
+}
+
+/// Logs and builds a `conflict` reply for a rejected compare-and-swap.
+fn gateway_config_conflict(
+    state: &ConfigState,
+    request: &ValidatedGatewayConfig,
+    reason: RejectReason,
+    desired: Option<&DesiredConfig>,
+    applied: Option<&AppliedConfig>,
+) -> GatewayConfigReply {
+    let current_desired = desired.map_or(0, |config| config.revision);
+    let current_applied = applied.map_or(0, |config| config.revision);
+    let (reason_label, detail) = match reason {
+        RejectReason::BaseMismatch => (
+            "base_mismatch",
+            format!(
+                "base revision {} does not match current desired revision {current_desired}",
+                request.base_revision
+            ),
+        ),
+        RejectReason::RevisionNotNewer => (
+            "revision_not_newer",
+            format!(
+                "revision {} is not newer than current revision {}",
+                request.revision,
+                current_desired.max(current_applied)
+            ),
+        ),
+    };
+    (state.log)(&format!(
+        "Config request conflict node={} base={} revision={} reason={reason_label} current_desired={} current_applied={}",
+        encode_hex(&request.node.0),
+        request.base_revision,
+        request.revision,
+        revision_or_none(desired.map(|config| config.revision)),
+        revision_or_none(applied.map(|config| config.revision)),
+    ));
+    GatewayConfigReply::new(
+        GatewayConfigOutcome::Conflict,
+        desired.map(ConfigSnapshot::from),
+        applied.map(ConfigSnapshot::from),
+        detail,
+    )
+}
+
+/// Publishes the committed desired config as a v1 `DesiredConfig` and builds
+/// the `accepted` reply; a publish failure becomes an `error` reply.
+async fn accept_gateway_config(
+    state: &ConfigState,
+    request: &ValidatedGatewayConfig,
+    desired: &DesiredConfig,
+    applied: Option<&AppliedConfig>,
+) -> GatewayConfigReply {
+    let reporting = ReportingConfig {
+        node: request.node,
+        revision: request.revision,
+        interval_ms: request.interval_ms,
+    };
+    let mut buffer = [0; 64];
+    let bytes = match encode(&Message::DesiredConfig(reporting), &mut buffer) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let detail = format!("failed to encode desired config: {error}");
+            return gateway_config_error(state, request, detail);
+        }
+    };
+    if let Err(error) = state.publisher.put(bytes).await {
+        let detail = format!("failed to publish desired config: {error}");
+        return gateway_config_error(state, request, detail);
+    }
+    (state.log)(&format!(
+        "Config request accepted node={} base={} revision={} interval_ms={}",
+        encode_hex(&request.node.0),
+        request.base_revision,
+        request.revision,
+        request.interval_ms,
+    ));
+    GatewayConfigReply::new(
+        GatewayConfigOutcome::Accepted,
+        Some(ConfigSnapshot::from(desired)),
+        applied.map(ConfigSnapshot::from),
+        "desired config accepted",
+    )
+}
+
+/// Processes one `bench/gateway/config` payload under the config lock.
+///
+/// Validation failures reply `invalid`; compare-and-swap rejections reply
+/// `conflict` with the current snapshot and publish nothing; an accepted
+/// request commits through storage, publishes the v1 `DesiredConfig` on
+/// `bench/nodes/config`, and only then replies `accepted`.
+async fn handle_gateway_config_request(
+    state: &mut ConfigState,
+    payload: &[u8],
+) -> GatewayConfigReply {
+    let request = match validate_gateway_config_request(state, payload) {
+        Ok(request) => request,
+        Err(reply) => return reply,
+    };
+    let result = state
+        .request_desired(
+            request.node,
+            Some(request.base_revision),
+            request.revision.get(),
+            request.interval_ms.get(),
+        )
+        .await;
+    match result {
+        Ok(DesiredResult::Accepted { desired, applied }) => {
+            accept_gateway_config(state, &request, &desired, applied.as_ref()).await
+        }
+        Ok(DesiredResult::Rejected {
+            reason,
+            desired,
+            applied,
+        }) => gateway_config_conflict(state, &request, reason, desired.as_ref(), applied.as_ref()),
+        Err(error) => {
+            let detail = format!("storage error: {error}");
+            gateway_config_error(state, &request, detail)
+        }
+    }
+}
+
+/// Locks the shared config state for the whole request so concurrent config
+/// queries, `POST /config`, and `AppliedConfig` ingest serialize.
+async fn process_gateway_config_request(
+    config: &SharedConfig,
+    payload: &[u8],
+) -> GatewayConfigReply {
+    let mut state = config.lock().await;
+    handle_gateway_config_request(&mut state, payload).await
+}
+
+/// Serves `bench/gateway/config` JSON config control queries until the server
+/// stops.
+async fn serve_config_queries(
+    session: &zenoh::Session,
+    config: SharedConfig,
+    log: &Logger,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let queryable = session.declare_queryable(GATEWAY_CONFIG_KEY).await?;
+    loop {
+        let query = queryable.recv_async().await?;
+        let payload: Vec<u8> = query
+            .payload()
+            .map(|bytes| bytes.to_bytes().into_owned())
+            .unwrap_or_default();
+        let reply = process_gateway_config_request(&config, &payload).await;
+        let bytes = match serde_json::to_vec(&reply) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log(&format!("Failed to encode config reply: {error}"));
+                continue;
+            }
+        };
+        if let Err(error) = query.reply(GATEWAY_CONFIG_KEY, bytes).await {
+            log(&format!("Failed to send config reply: {error}"));
+        }
+    }
+}
+
 async fn serve_queries(
     session: &zenoh::Session,
     state: SharedState,
@@ -1207,7 +1565,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     tokio::select! {
         result = serve_queries(&session, Arc::clone(&state), &log) => result,
-        result = ingest_applied(&session, config, Arc::clone(&state), &log) => result,
+        result = ingest_applied(&session, Arc::clone(&config), Arc::clone(&state), &log) => result,
+        result = serve_config_queries(&session, Arc::clone(&config), &log) => result,
         () = watch_silence(Arc::clone(&state), &log) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
@@ -2503,6 +2862,480 @@ mod tests {
         assert!(matches!(accepted, DesiredResult::Accepted { .. }));
         assert_eq!(state.desired.get(&node.0).unwrap().revision, 6);
         assert!(published.lock().unwrap().is_empty());
+    }
+
+    fn gateway_config_envelope(
+        schema: u32,
+        node: &[u8],
+        base_revision: u32,
+        revision: u32,
+        interval_ms: u32,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": schema,
+            "node": node,
+            "base_revision": base_revision,
+            "revision": revision,
+            "interval_ms": interval_ms,
+        }))
+        .expect("gateway config envelope serializes")
+    }
+
+    fn gateway_config_request(
+        node: &[u8],
+        base_revision: u32,
+        revision: u32,
+        interval_ms: u32,
+    ) -> Vec<u8> {
+        gateway_config_envelope(1, node, base_revision, revision, interval_ms)
+    }
+
+    #[tokio::test]
+    async fn gateway_config_request_accepts_after_commit_publishes_v1_and_returns_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let (log, lines) = recording_logger();
+        let (config, published) = sqlite_config_state(&path, Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+        {
+            let mut state = config.lock().await;
+            handle_applied_config(&mut state, &fleet, reporting(1, 1, 1_000), &log)
+                .await
+                .unwrap();
+        }
+
+        let reply =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 0, 2, 200))
+                .await;
+        assert_eq!(
+            reply,
+            GatewayConfigReply {
+                schema: 1,
+                outcome: GatewayConfigOutcome::Accepted,
+                desired: Some(ConfigSnapshot {
+                    revision: 2,
+                    interval_ms: 200,
+                }),
+                applied: Some(ConfigSnapshot {
+                    revision: 1,
+                    interval_ms: 1_000,
+                }),
+                detail: "desired config accepted".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"schema":1,"outcome":"accepted","desired":{"revision":2,"interval_ms":200},"applied":{"revision":1,"interval_ms":1000},"detail":"desired config accepted"}"#
+        );
+        {
+            let published = published.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(
+                decode(&published[0]).unwrap(),
+                Message::DesiredConfig(reporting(1, 2, 200))
+            );
+        }
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request accepted node={} base=0 revision=2 interval_ms=200",
+                hex(1)
+            )
+        );
+
+        // The desired config is durable in storage, not only in the reply.
+        drop(config);
+        let (reopened, _) = sqlite_config_state(&path, log);
+        let state = reopened.lock().await;
+        let stored = state
+            .desired
+            .get(&[1; 16])
+            .expect("desired config was committed");
+        assert_eq!((stored.revision, stored.interval_ms), (2, 200));
+    }
+
+    #[tokio::test]
+    async fn gateway_config_request_conflicts_on_base_mismatch_without_publishing() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+
+        // No desired config exists yet, so only base 0 matches.
+        let empty =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 1, 1, 200))
+                .await;
+        assert_eq!(
+            empty,
+            GatewayConfigReply {
+                schema: 1,
+                outcome: GatewayConfigOutcome::Conflict,
+                desired: None,
+                applied: None,
+                detail: "base revision 1 does not match current desired revision 0".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"schema":1,"outcome":"conflict","desired":null,"applied":null,"detail":"base revision 1 does not match current desired revision 0"}"#
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request conflict node={} base=1 revision=1 reason=base_mismatch current_desired=none current_applied=none",
+                hex(1)
+            )
+        );
+        assert!(published.lock().unwrap().is_empty());
+
+        let accepted =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 0, 2, 200))
+                .await;
+        assert_eq!(accepted.outcome, GatewayConfigOutcome::Accepted);
+
+        let reply =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 1, 3, 250))
+                .await;
+        assert_eq!(
+            reply,
+            GatewayConfigReply {
+                schema: 1,
+                outcome: GatewayConfigOutcome::Conflict,
+                desired: Some(ConfigSnapshot {
+                    revision: 2,
+                    interval_ms: 200,
+                }),
+                applied: None,
+                detail: "base revision 1 does not match current desired revision 2".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"schema":1,"outcome":"conflict","desired":{"revision":2,"interval_ms":200},"applied":null,"detail":"base revision 1 does not match current desired revision 2"}"#
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request conflict node={} base=1 revision=3 reason=base_mismatch current_desired=2 current_applied=none",
+                hex(1)
+            )
+        );
+        assert_eq!(published.lock().unwrap().len(), 1);
+        let state = config.lock().await;
+        let desired = state.desired.get(&[1; 16]).unwrap();
+        assert_eq!((desired.revision, desired.interval_ms), (2, 200));
+    }
+
+    #[tokio::test]
+    async fn gateway_config_request_conflicts_when_revision_not_newer() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let fleet = FleetState::memory(false);
+        let accepted =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 0, 2, 200))
+                .await;
+        assert_eq!(accepted.outcome, GatewayConfigOutcome::Accepted);
+        {
+            let mut state = config.lock().await;
+            handle_applied_config(&mut state, &fleet, reporting(1, 4, 400), &log)
+                .await
+                .unwrap();
+        }
+
+        // base matches desired 2, but revision 4 is not newer than applied 4.
+        let behind_applied =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 2, 4, 250))
+                .await;
+        assert_eq!(
+            behind_applied,
+            GatewayConfigReply {
+                schema: 1,
+                outcome: GatewayConfigOutcome::Conflict,
+                desired: Some(ConfigSnapshot {
+                    revision: 2,
+                    interval_ms: 200,
+                }),
+                applied: Some(ConfigSnapshot {
+                    revision: 4,
+                    interval_ms: 400,
+                }),
+                detail: "revision 4 is not newer than current revision 4".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&behind_applied).unwrap(),
+            r#"{"schema":1,"outcome":"conflict","desired":{"revision":2,"interval_ms":200},"applied":{"revision":4,"interval_ms":400},"detail":"revision 4 is not newer than current revision 4"}"#
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request conflict node={} base=2 revision=4 reason=revision_not_newer current_desired=2 current_applied=4",
+                hex(1)
+            )
+        );
+
+        // Equal to the current desired revision is also rejected.
+        let equal =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 2, 2, 100))
+                .await;
+        assert_eq!(equal.outcome, GatewayConfigOutcome::Conflict);
+        assert_eq!(
+            equal.detail,
+            "revision 2 is not newer than current revision 4"
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request conflict node={} base=2 revision=2 reason=revision_not_newer current_desired=2 current_applied=4",
+                hex(1)
+            )
+        );
+        assert_eq!(published.lock().unwrap().len(), 1);
+        let state = config.lock().await;
+        assert_eq!(state.desired.get(&[1; 16]).unwrap().revision, 2);
+        assert_eq!(state.applied.get(&[1; 16]).unwrap().revision, 4);
+    }
+
+    #[tokio::test]
+    async fn gateway_config_request_rejects_invalid_envelopes_without_changes() {
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let node = [1u8; 16];
+
+        let unparseable = process_gateway_config_request(&config, b"not json").await;
+        assert_eq!(unparseable.schema, 1);
+        assert_eq!(unparseable.outcome, GatewayConfigOutcome::Invalid);
+        assert_eq!(unparseable.desired, None);
+        assert_eq!(unparseable.applied, None);
+        assert!(
+            unparseable.detail.starts_with("invalid json: "),
+            "detail was: {}",
+            unparseable.detail
+        );
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("Config request invalid detail=invalid json: ")
+        );
+
+        let bad_schema =
+            process_gateway_config_request(&config, &gateway_config_envelope(2, &node, 0, 1, 200))
+                .await;
+        assert_eq!(
+            bad_schema,
+            GatewayConfigReply {
+                schema: 1,
+                outcome: GatewayConfigOutcome::Invalid,
+                desired: None,
+                applied: None,
+                detail: "unsupported schema: 2".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&bad_schema).unwrap(),
+            r#"{"schema":1,"outcome":"invalid","desired":null,"applied":null,"detail":"unsupported schema: 2"}"#
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request invalid node={} base=0 revision=1 interval_ms=200 detail=unsupported schema: 2",
+                hex(1)
+            )
+        );
+
+        for (bad_node, len) in [([1u8; 15].to_vec(), 15), ([1u8; 17].to_vec(), 17)] {
+            let reply = process_gateway_config_request(
+                &config,
+                &gateway_config_request(&bad_node, 0, 1, 200),
+            )
+            .await;
+            assert_eq!(reply.outcome, GatewayConfigOutcome::Invalid);
+            assert_eq!(reply.detail, format!("node must be 16 bytes, got {len}"));
+            assert_eq!(reply.desired, None);
+            assert_eq!(reply.applied, None);
+        }
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request invalid node={} base=0 revision=1 interval_ms=200 detail=node must be 16 bytes, got 17",
+                "01".repeat(17)
+            )
+        );
+
+        let zero_revision =
+            process_gateway_config_request(&config, &gateway_config_request(&node, 0, 0, 200))
+                .await;
+        assert_eq!(zero_revision.detail, "revision must be greater than zero");
+        let zero_interval =
+            process_gateway_config_request(&config, &gateway_config_request(&node, 0, 1, 0)).await;
+        assert_eq!(
+            zero_interval.detail,
+            "interval_ms must be greater than zero"
+        );
+        for reply in [&zero_revision, &zero_interval] {
+            assert_eq!(reply.outcome, GatewayConfigOutcome::Invalid);
+            assert_eq!(reply.desired, None);
+            assert_eq!(reply.applied, None);
+        }
+
+        {
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 6);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.starts_with("Config request invalid "))
+            );
+        }
+        assert!(published.lock().unwrap().is_empty());
+        let state = config.lock().await;
+        assert!(state.desired.is_empty());
+        assert!(state.applied.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_config_request_storage_error_replies_error_and_never_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let (log, lines) = recording_logger();
+        let (config, published) = sqlite_config_state(&path, Arc::clone(&log));
+        let accepted =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 0, 2, 200))
+                .await;
+        assert_eq!(accepted.outcome, GatewayConfigOutcome::Accepted);
+        {
+            let state = config.lock().await;
+            *state.request_fault.lock().unwrap() = Some(StorageError::MissingParent {
+                path: dir.path().join("missing").join("fleet.db"),
+                parent: dir.path().join("missing"),
+            });
+        }
+
+        let reply =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 2, 3, 250))
+                .await;
+        assert_eq!(reply.schema, 1);
+        assert_eq!(reply.outcome, GatewayConfigOutcome::Error);
+        assert_eq!(
+            reply.desired,
+            Some(ConfigSnapshot {
+                revision: 2,
+                interval_ms: 200,
+            })
+        );
+        assert_eq!(reply.applied, None);
+        assert!(
+            reply.detail.starts_with("storage error: "),
+            "detail was: {}",
+            reply.detail
+        );
+        assert!(
+            serde_json::to_string(&reply)
+                .unwrap()
+                .starts_with(
+                    r#"{"schema":1,"outcome":"error","desired":{"revision":2,"interval_ms":200},"applied":null,"detail":"storage error: "#
+                )
+        );
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Config request error node={} base=2 revision=3 interval_ms=250 detail={}",
+                hex(1),
+                reply.detail
+            )
+        );
+        assert_eq!(published.lock().unwrap().len(), 1);
+        {
+            let state = config.lock().await;
+            assert_eq!(state.desired.get(&[1; 16]).unwrap().revision, 2);
+        }
+
+        // A retry after the storage failure clears commits and publishes.
+        let retried =
+            process_gateway_config_request(&config, &gateway_config_request(&[1; 16], 2, 3, 250))
+                .await;
+        assert_eq!(retried.outcome, GatewayConfigOutcome::Accepted);
+        assert_eq!(
+            retried.desired,
+            Some(ConfigSnapshot {
+                revision: 3,
+                interval_ms: 250,
+            })
+        );
+        {
+            let published = published.lock().unwrap();
+            assert_eq!(published.len(), 2);
+            assert_eq!(
+                decode(&published[1]).unwrap(),
+                Message::DesiredConfig(reporting(1, 3, 250))
+            );
+        }
+        drop(config);
+        let (reopened, _) = sqlite_config_state(&path, log);
+        let state = reopened.lock().await;
+        assert_eq!(state.desired.get(&[1; 16]).unwrap().revision, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_gateway_config_requests_serialize_and_keep_desired_monotonic() {
+        let (log, _lines) = recording_logger();
+        let (config, published) = memory_config_state(log);
+
+        const TASKS: usize = 4;
+        const ACCEPTS_PER_TASK: usize = 5;
+        const MAX_ATTEMPTS: usize = 500;
+        let mut handles = Vec::new();
+        for _ in 0..TASKS {
+            let config = Arc::clone(&config);
+            handles.push(tokio::spawn(async move {
+                let mut accepted = 0;
+                for _ in 0..MAX_ATTEMPTS {
+                    if accepted == ACCEPTS_PER_TASK {
+                        break;
+                    }
+                    let base = {
+                        let state = config.lock().await;
+                        state
+                            .desired
+                            .get(&[1; 16])
+                            .map_or(0, |config| config.revision)
+                    };
+                    let reply = process_gateway_config_request(
+                        &config,
+                        &gateway_config_request(&[1; 16], base, base + 1, 200),
+                    )
+                    .await;
+                    match reply.outcome {
+                        GatewayConfigOutcome::Accepted => accepted += 1,
+                        GatewayConfigOutcome::Conflict => {}
+                        other => panic!("unexpected outcome: {other:?}"),
+                    }
+                }
+                accepted
+            }));
+        }
+        let mut total = 0;
+        for handle in handles {
+            total += handle.await.unwrap();
+        }
+        assert_eq!(total, TASKS * ACCEPTS_PER_TASK);
+
+        {
+            let state = config.lock().await;
+            let desired = state.desired.get(&[1; 16]).expect("desired exists");
+            assert_eq!(desired.revision as usize, total);
+        }
+        let published = published.lock().unwrap();
+        assert_eq!(published.len(), total);
+        let revisions: Vec<u32> = published
+            .iter()
+            .map(|bytes| match decode(bytes).unwrap() {
+                Message::DesiredConfig(config) => config.revision.get(),
+                other => panic!("unexpected published message: {other:?}"),
+            })
+            .collect();
+        assert_eq!(revisions, (1..=total as u32).collect::<Vec<_>>());
     }
 
     #[tokio::test]
