@@ -1,11 +1,13 @@
 //! Parses and validates device descriptions (`devices/<name>/device.yaml`).
+//!
+//! [`Device::read`] checks a description on its own. [`Device::firmware_support`]
+//! also checks that the firmware can run on the described chip and wiring.
 
 use std::{
     error::Error,
     fmt, fs,
     num::NonZeroU32,
     path::{Component, Path},
-    process::Command,
 };
 
 use serde::Deserialize;
@@ -16,20 +18,55 @@ const NODE_ID_HEX_LEN: usize = 32;
 /// Telemetry carries temperature as an `i16` in hundredths of a degree.
 const WIRE_LIMIT_C: f64 = i16::MAX as f64 / 100.0;
 
+/// Chips that `firmware/stm32-node` supports, with the board wiring compiled into it.
+const SUPPORT: &[FirmwareSupport] = &[FirmwareSupport {
+    package: "stm32-node",
+    chip: "stm32f103rb",
+    rust_target: "thumbv7m-none-eabi",
+    sensor_bus: "i2c1",
+    sensor_i2c_address: 0x77,
+    uart: "uart2",
+    baud: 115_200,
+    tx_pin: "PA2",
+    rx_pin: "PA3",
+}];
+
+/// A chip that a firmware crate runs on, and the wiring it expects there.
+#[derive(Debug)]
+pub struct FirmwareSupport {
+    package: &'static str,
+    chip: &'static str,
+    /// Rust target triple the firmware is built for.
+    pub rust_target: &'static str,
+    sensor_bus: &'static str,
+    sensor_i2c_address: u8,
+    uart: &'static str,
+    baud: u32,
+    tx_pin: &'static str,
+    rx_pin: &'static str,
+}
+
 /// A nixy-edge device description, format version 0.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     schema_version: u32,
-    name: String,
+    /// Device name, also the directory it lives in.
+    pub name: String,
+    /// Node ID as 32 hex digits; [`Device::node`] decodes it.
     pub node_id: String,
+    /// Chip the node runs on.
     pub target: Target,
+    /// Firmware the node runs.
     pub firmware: Firmware,
+    /// Sensor attached to the node.
     pub sensor: Sensor,
     reporting: Reporting,
+    /// Link from the node to the gateway.
     pub field_link: FieldLink,
 }
 
+/// Chip selection.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -37,29 +74,37 @@ pub struct Target {
     pub chip: String,
 }
 
+/// Firmware crate selection.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Firmware {
+    /// Workspace package that builds the firmware.
     #[serde(rename = "crate")]
     pub package: String,
-    features: Vec<String>,
+    /// Cargo features to build it with.
+    pub features: Vec<String>,
 }
 
+/// Sensor model, wiring and plausible readings.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sensor {
+    /// Sensor part.
     pub model: SensorModel,
     /// LabWired peripheral the sensor is attached to.
     pub bus: String,
+    /// 7-bit I2C address.
     pub i2c_address: u8,
     quantity: Quantity,
     unit: Unit,
     valid_range: ValidRange,
 }
 
+/// Supported sensor parts.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SensorModel {
+    /// Bosch BME280.
     Bme280,
 }
 
@@ -88,6 +133,7 @@ struct Reporting {
     interval_ms: NonZeroU32,
 }
 
+/// Node-side end of the field link.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldLink {
@@ -106,11 +152,113 @@ enum LinkKind {
 }
 
 impl Device {
+    /// Read and validate the description at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the offending field, or the file when it cannot
+    /// be read.
+    pub fn read(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let text =
+            fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
+    }
+
+    /// Parse and validate a description from its YAML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the offending field.
+    pub fn parse(text: &str) -> Result<Self, Box<dyn Error>> {
+        let device: Self = serde_yaml::from_str(text)?;
+        if device.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "schema_version: expected {SCHEMA_VERSION}, got {}",
+                device.schema_version
+            )
+            .into());
+        }
+        check_name(&device.name)?;
+        check_node_id(&device.node_id)?;
+        check_range(&device.sensor.valid_range)?;
+        check_peripheral("sensor.bus", &device.sensor.bus)?;
+        check_i2c_address(device.sensor.i2c_address)?;
+        check_peripheral("field_link.peripheral", &device.field_link.peripheral)?;
+        check_pins(&device.field_link)?;
+        Ok(device)
+    }
+
+    /// Find the firmware support for this device's chip and wiring.
+    ///
+    /// The chip manifest is read from the repository at `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the field that the firmware does not support.
+    pub fn firmware_support(&self, root: &Path) -> Result<&'static FirmwareSupport, String> {
+        let chip = chip_name(root, &self.target.chip)?;
+        let package = &self.firmware.package;
+        let supported = || SUPPORT.iter().filter(|entry| entry.package == package);
+        if supported().next().is_none() {
+            return Err(format!("firmware.crate: {package:?} supports no chip"));
+        }
+        let support = supported()
+            .find(|entry| entry.chip == chip)
+            .ok_or_else(|| {
+                let chips: Vec<_> = supported().map(|entry| entry.chip).collect();
+                format!(
+                    "target.chip: {package:?} does not support {chip:?}; supported: {}",
+                    chips.join(", ")
+                )
+            })?;
+        support.check_wiring(self)?;
+        Ok(support)
+    }
+
+    /// Reporting interval in milliseconds, until a configuration changes it.
+    pub fn interval_ms(&self) -> NonZeroU32 {
+        self.reporting.interval_ms
+    }
+
     /// The node ID as the wire protocol carries it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `node_id` was changed to something that is not
+    /// hexadecimal after validation.
     pub fn node(&self) -> Result<NodeId, String> {
         u128::from_str_radix(&self.node_id, 16)
             .map(|id| NodeId(id.to_be_bytes()))
             .map_err(|error| format!("node_id: {:?}: {error}", self.node_id))
+    }
+}
+
+impl FirmwareSupport {
+    fn check_wiring(&self, device: &Device) -> Result<(), String> {
+        let expect = |field: &str, actual: &str, expected: &str| {
+            if actual == expected {
+                return Ok(());
+            }
+            Err(format!(
+                "{field}: {:?} on {} is wired for {expected}, got {actual}",
+                self.package, self.chip
+            ))
+        };
+        let (sensor, link) = (&device.sensor, &device.field_link);
+        expect("sensor.bus", &sensor.bus, self.sensor_bus)?;
+        expect(
+            "sensor.i2c_address",
+            &format!("{:#04x}", sensor.i2c_address),
+            &format!("{:#04x}", self.sensor_i2c_address),
+        )?;
+        expect("field_link.peripheral", &link.peripheral, self.uart)?;
+        expect(
+            "field_link.baud",
+            &link.baud.to_string(),
+            &self.baud.to_string(),
+        )?;
+        expect("field_link.tx_pin", &link.tx_pin, self.tx_pin)?;
+        expect("field_link.rx_pin", &link.rx_pin, self.rx_pin)
     }
 }
 
@@ -158,35 +306,6 @@ impl fmt::Display for Device {
     }
 }
 
-/// Load `path` and validate it against the repository at `root`.
-///
-/// Errors name the offending field.
-pub fn load(root: &Path, path: &Path) -> Result<Device, Box<dyn Error>> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    parse(root, &text).map_err(|error| format!("{}: {error}", path.display()).into())
-}
-
-fn parse(root: &Path, text: &str) -> Result<Device, Box<dyn Error>> {
-    let device: Device = serde_yaml::from_str(text)?;
-    if device.schema_version != SCHEMA_VERSION {
-        return Err(format!(
-            "schema_version: expected {SCHEMA_VERSION}, got {}",
-            device.schema_version
-        )
-        .into());
-    }
-    check_name(&device.name)?;
-    check_node_id(&device.node_id)?;
-    check_chip(root, &device.target.chip)?;
-    check_firmware(root, &device.firmware)?;
-    check_range(&device.sensor.valid_range)?;
-    check_peripheral("sensor.bus", &device.sensor.bus)?;
-    check_i2c_address(device.sensor.i2c_address)?;
-    check_peripheral("field_link.peripheral", &device.field_link.peripheral)?;
-    check_pins(&device.field_link)?;
-    Ok(device)
-}
-
 fn check_name(name: &str) -> Result<(), String> {
     let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
     if name.is_empty() || !name.chars().all(valid) {
@@ -206,7 +325,8 @@ fn check_node_id(node_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_chip(root: &Path, chip: &str) -> Result<(), String> {
+/// Name of the LabWired chip that the manifest at `chip` describes.
+fn chip_name(root: &Path, chip: &str) -> Result<String, String> {
     let inside_repo = Path::new(chip)
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
@@ -219,44 +339,16 @@ fn check_chip(root: &Path, chip: &str) -> Result<(), String> {
         .map_err(|error| format!("target.chip: unknown chip manifest {chip:?}: {error}"))?;
     let manifest: serde_yaml::Value = serde_yaml::from_str(&manifest)
         .map_err(|error| format!("target.chip: {chip:?} is not valid YAML: {error}"))?;
-    for key in ["name", "arch"] {
-        if manifest.get(key).and_then(|value| value.as_str()).is_none() {
-            return Err(format!(
-                "target.chip: {chip:?} is not a LabWired chip manifest: missing {key}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn check_firmware(root: &Path, firmware: &Firmware) -> Result<(), Box<dyn Error>> {
-    let output = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let name = &firmware.package;
-    let package = metadata["packages"]
-        .as_array()
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|package| package["name"] == name.as_str())
-        })
-        .ok_or_else(|| format!("firmware.crate: {name:?} is not a workspace member"))?;
-    for feature in &firmware.features {
-        if package["features"].get(feature).is_none() {
-            return Err(format!("firmware.features: {name:?} has no feature {feature:?}").into());
-        }
-    }
-    Ok(())
+    let text = |key: &str| {
+        manifest
+            .get(key)
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| {
+                format!("target.chip: {chip:?} is not a LabWired chip manifest: missing {key}")
+            })
+    };
+    text("arch")?;
+    text("name").map(str::to_owned)
 }
 
 fn check_range(range: &ValidRange) -> Result<(), String> {
@@ -316,12 +408,19 @@ fn check_pins(link: &FieldLink) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const VALID: &str = include_str!("../../devices/stm32-bme280/device.yaml");
+    const VALID: &str = include_str!("../../../devices/stm32-bme280/device.yaml");
 
     fn root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask sits in the repository root")
+            .ancestors()
+            .nth(2)
+            .expect("crate sits two levels below the repository root")
+    }
+
+    fn validate(text: &str) -> Result<Device, Box<dyn Error>> {
+        let device = Device::parse(text)?;
+        device.firmware_support(root())?;
+        Ok(device)
     }
 
     /// Validate the reference device with `from` replaced by `to`.
@@ -330,23 +429,26 @@ mod tests {
             VALID.contains(from),
             "reference device no longer contains {from:?}"
         );
-        parse(root(), &VALID.replace(from, to))
+        validate(&VALID.replace(from, to))
             .expect_err("mutated device must be rejected")
             .to_string()
     }
 
     fn fixture_error(name: &str) -> String {
-        let path = root().join("xtask/tests/fixtures/devices").join(name);
-        load(root(), &path)
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/devices")
+            .join(name);
+        let text = fs::read_to_string(path).expect("fixture is readable");
+        validate(&text)
             .expect_err("bad fixture must be rejected")
             .to_string()
     }
 
     #[test]
     fn reference_device_is_valid() {
-        let device = parse(root(), VALID).expect("reference device is valid");
+        let device = validate(VALID).expect("reference device is valid");
         assert_eq!(device.name, "stm32-bme280");
-        assert_eq!(device.reporting.interval_ms.get(), 1000);
+        assert_eq!(device.interval_ms().get(), 1000);
     }
 
     #[test]
@@ -366,6 +468,15 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_chip_error_lists_the_supported_ones() {
+        let error = error_after("chips/stm32f103rb.yaml", "chips/stm32f401.yaml");
+        assert!(
+            error.contains("stm32f401") && error.contains("supported: stm32f103rb"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn mutated_fields_are_named() {
         let cases = [
             ("schema_version: 0", "schema_version: 1", "schema_version"),
@@ -378,11 +489,20 @@ mod tests {
                 "systems/nucleo-f103rb-bme280.yaml",
                 "target.chip",
             ),
+            (
+                "chips/stm32f103rb.yaml",
+                "chips/stm32f401.yaml",
+                "target.chip",
+            ),
             ("crate: stm32-node", "crate: missing-node", "firmware.crate"),
-            ("[firmware]", "[turbo]", "firmware.features"),
             ("model: bme280", "model: dht22", "sensor.model"),
             ("bus: i2c1", "bus: I2C 1", "sensor.bus"),
+            ("bus: i2c1", "bus: i2c2", "sensor.bus"),
             ("0x77", "0x78", "sensor.i2c_address"),
+            ("0x77", "0x76", "sensor.i2c_address"),
+            ("uart2", "uart1", "field_link.peripheral"),
+            ("baud: 115200", "baud: 9600", "field_link.baud"),
+            ("tx_pin: PA2", "tx_pin: PB6", "field_link.tx_pin"),
             (
                 "peripheral: uart2",
                 "peripheral: \"\"",

@@ -22,15 +22,19 @@ exact version-one telemetry bytes on USART2, printed as hex for the test
 console. This uses the full STM32F103RB model because the narrower chip-ID
 fixture lacks the debug control registers Embassy touches on startup.
 The firmware uses the Embassy blocking HAL: BME280 is initialised once, then
-sampled every configured interval (default 1 s; the test's CONFIG line
+sampled every configured interval (1 s for the reference device; the test's CONFIG line
 requests 10 ms). Each frame is `TELEMETRY <hex>\r\n` with an incrementing
 record id, and the boot frame is byte-identical to the golden packet in
 `docs/m2-hardware-recovery.md`.
 A field-link UART protocol runs on the same USART2: `CONFIG <hex>\r\n`
-installs a higher-revision `DesiredConfig` for node `[2; 16]`, which the node
+installs a higher-revision `DesiredConfig` for this node, which the node
 acknowledges with `APPLIED <hex>` and applies (new reporting interval takes
 effect immediately). There is no executor dependency and no debug text on
 USART2.
+
+The node ID and the interval before the first `CONFIG` come from a
+[device description](../../docs/sim-slice.md#device-description-v0) at build
+time.
 
 ## Boot-prefix identity
 
