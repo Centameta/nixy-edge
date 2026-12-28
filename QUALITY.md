@@ -37,7 +37,7 @@ Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`). `main` th
 |---|---|---|---|---|---|---|
 | 1 | `tests`: fmt, clippy `-D warnings`, all workspace tests | gate | 257 pass, 0 fail, 0 warnings | 267 pass (includes 3 new decoder robustness tests) | 100% pass, 0 warnings | Already clean; keep it that way |
 | 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 83.2% | Never below baseline - 0.5; aim for 85% | Weakest file is `xtask/src/slice.rs` (34%); raise it when slice code changes |
-| 3 | `dependencies`: `cargo deny` advisories, licenses, bans, sources | gate | 3 known advisories, licenses and sources clean | 0 new; 3 accepted with reasons in `deny.toml` | 0 accepted | All three come through zenoh or vendored LabWired; see below |
+| 3 | `dependencies`: `cargo deny` advisories, licenses, bans, sources | gate | 3 known advisories, licenses and sources clean | 0 new; 4 accepted with reasons in `deny.toml` | 0 accepted | All come through zenoh, vendored LabWired, or crates/ota; see below |
 | 4 | `secrets`: `gitleaks` on history and files | gate | 0 (5 false positives in LabWired fixtures allowlisted) | 0 | 0 | Any real key is a stop-and-rotate problem |
 | 5 | `unsafe`: unsafe sites in own code, each with `// SAFETY:` | ratchet + gate on comments | 2 (firmware flash reads/writes) | 2 | Stay at 2 | Workspace forbids unsafe; the firmware needs volatile flash access |
 | 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 28 (M3-2 added 5 in `fleet-server`) | 15 | Network-facing services should return errors, not abort |
@@ -61,6 +61,7 @@ Also measured, not gated (run by hand):
 | RUSTSEC-2026-0041 (high) | `lz4_flex` 0.10 | `zenoh-transport` 1.10.2 | The vulnerable decompress code compiles only with zenoh's `transport_compression` feature, which is off | Upgrade when zenoh moves to `lz4_flex` >= 0.11.6 |
 | RUSTSEC-2026-0344 (high) | `ruzstd` 0.5 | `object` 0.32, vendored `labwired-loader` | Only a crafted compressed firmware ELF can trigger it (memory exhaustion in a local tool) | Next LabWired subtree update (`object` >= 0.36) |
 | RUSTSEC-2026-0387 | `crypto-bigint` 0.5 | `p256`, vendored `labwired-core` | Models a crypto peripheral in simulation; no real secrets | Next LabWired subtree update |
+| RUSTSEC-2026-0620 | `curve25519-dalek` 4.1.4 | `ed25519-dalek` 2.2.0 via `crates/ota` | AVX-512 IFMA scalar-mult bug; 4.1.4 is the security backport for issue #934, advisory-db patched range still only lists >= 5.1.0; AVX-512 backend not compiled on stable | Keep ed25519-dalek 2.2.0 per plan §2.1; Embassy Boot 0.7 needs ed25519-dalek ^2 |
 
 ## Not used, and why
 
