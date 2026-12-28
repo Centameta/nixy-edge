@@ -118,7 +118,7 @@ device_node_id() {
 # the device's firmware in LabWired, joined by two FIFOs. Sets addr to the
 # fleet API address. Extra arguments go to the fleet server.
 start_sim_chain() {
-    local device="$1" deadline=$((SECONDS + 15))
+    local device="$1" deadline
     shift
     cargo xtask device-build "$device" --out "$logs/device"
     mkfifo "$logs/uplink.fifo" "$logs/downlink.fifo"
@@ -126,6 +126,7 @@ start_sim_chain() {
         --field-link "$logs/uplink.fifo" --field-link-out "$logs/downlink.fifo"
     start server bench/client.json5 "$bin_dir/fleet-server" --db "$logs/fleet.db" "$@" 127.0.0.1:0
     addr=""
+    deadline=$((SECONDS + 15))
     while [[ -z "$addr" ]]; do
         check_processes
         if ((SECONDS >= deadline)); then
