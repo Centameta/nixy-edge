@@ -27,10 +27,11 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      # Same checkout as ci.yml: newer versions fail on the LabWired subtree's
+      # gitlink that has no .gitmodules entry.
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          persist-credentials: false
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
@@ -42,10 +43,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # gitleaks scans the whole history
-          persist-credentials: false
       # rust-toolchain.toml pins the toolchain and targets; rustup installs them.
       - run: rustup show active-toolchain && rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
