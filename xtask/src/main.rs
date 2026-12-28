@@ -3,6 +3,7 @@
 mod firmware;
 mod run_log;
 mod sim_config;
+mod slice;
 
 use std::{
     error::Error,
@@ -19,7 +20,8 @@ const REFERENCE_DEVICE: &str = "devices/stm32-bme280/device.yaml";
 const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     firmware-check [--device <device.yaml>] [output] | circuit-web | validate-session | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
-    device-build <device.yaml> --out <directory> | run-log-check <run.jsonl>>, \
+    device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
+    slice [--clean] [--device <device.yaml>]>, \
     where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -437,6 +439,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         ["run-log-check", path] => {
             let steps = run_log::check(Path::new(path))?;
             println!("run-log-check passed: {} steps", steps.len());
+            Ok(())
+        }
+        ["slice", args @ ..] => {
+            let reference = root.join(REFERENCE_DEVICE);
+            let options = slice::Options::parse(args, &reference.to_string_lossy())
+                .map_err(|error| format!("{error}; {USAGE}"))?;
+            if !slice::run(&root, &options)? {
+                return Err("slice failed".into());
+            }
             Ok(())
         }
         _ => Err(USAGE.into()),
