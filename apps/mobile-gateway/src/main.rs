@@ -1,14 +1,16 @@
-//! `mobile-gateway` binary (M3-6).
+//! `mobile-gateway` binary (M3-7).
 //!
 //! Ingests node telemetry from Zenoh into the local durable store, spools it to
 //! the fleet server with ack-after-commit and exponential retry, caches desired
-//! and applied node config from Zenoh, and serves the loopback HTTP API plus the
-//! PWA static files.
+//! and applied node config from Zenoh, submits queued config requests and
+//! reconciles the fleet server replies, and serves the loopback HTTP API plus
+//! the PWA static files.
 
+mod config;
 mod http;
 mod uplink;
 
-#[allow(dead_code)] // M3-7 consumes the remaining config-request queue store API.
+#[allow(dead_code)] // Some store query helpers are exercised only by unit tests.
 mod store;
 
 use std::error::Error;
@@ -20,7 +22,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use http::{ApiState, LocalStatus};
 use store::{CommitOutcome, Logger, Store, StoreCaps, StoreError};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep_until;
 use uplink::{Delivery, Gateway, ZenohUplink};
 use wire_protocol::{MAX_ACK_RECORDS, Message, decode};
@@ -537,8 +539,20 @@ async fn telemetry_and_upload(
     }
 }
 
+/// Runs the config request queue until the process exits.
+async fn config_requests(
+    session: &zenoh::Session,
+    mut queue: config::ConfigQueue,
+    wake: Arc<Notify>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let transport = config::ZenohConfigTransport::new(session);
+    config::run_queue(&transport, &mut queue, &wake).await?;
+    Ok(())
+}
+
 /// Runs the gateway until the process exits: serves the HTTP API and PWA,
-/// drains the upload queue, ingests telemetry, and caches config updates.
+/// drains the upload and config request queues, ingests telemetry, and caches
+/// config updates.
 async fn run(
     session: zenoh::Session,
     store: SharedStore,
@@ -563,6 +577,12 @@ async fn run(
         Arc::clone(&local_status),
         caps,
     );
+    let config_wake = state.config_wake();
+    let config_queue = config::ConfigQueue::with_shared(
+        Arc::clone(&store),
+        log.clone(),
+        Arc::clone(gateway.uplink_status()),
+    );
 
     for line in startup_lines(&store, gateway.batch_max(), listen_addr).await? {
         log(&line);
@@ -577,10 +597,11 @@ async fn run(
         result = telemetry_and_upload(telemetry, uplink, gateway, log.clone(), local_status) => result,
         result = ingest_config_samples(desired, Arc::clone(&store), ConfigKind::Desired, log.clone()) => result,
         result = ingest_config_samples(applied, store, ConfigKind::Applied, log) => result,
+        result = config_requests(&session, config_queue, config_wake) => result,
     }
 }
 
-async fn wait_until(deadline: Option<Instant>) {
+pub(crate) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => {
             sleep_until(tokio::time::Instant::from_std(deadline)).await;

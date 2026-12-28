@@ -2,8 +2,10 @@
 
 Phone-side gateway for roadmap Phase 4 (`docs/architecture.md` M3, plan
 `docs/m3-mobile-gateway.md`): a durable local store, a Zenoh subscriber that
-spools node telemetry, and an uplink that sends oldest-first batches to the
-fleet server and marks rows acked only after a matching v2 `Ack`.
+spools node telemetry, an uplink that sends oldest-first batches to the
+fleet server and marks rows acked only after a matching v2 `Ack`, and a
+config request queue that reconciles pending requests against the fleet
+server's compare-and-swap config queryable.
 
 ## CLI (`src/main.rs`)
 
@@ -110,6 +112,41 @@ timeout. The fleet server commits each reading before replying with a version-2
 - `UplinkStatus` tracks the last successful server reply: the `uplink` state is
   `online` while that reply is under 5 s old and `offline` otherwise (starting
   `offline`). `GET /api/status` reads this state.
+
+## Config request queue and reconciliation (`src/config.rs`)
+
+Pending `config_requests` rows (queued by `POST /api/config/request`) are
+submitted oldest-first on Zenoh `bench/gateway/config` with the JSON `schema: 1`
+request envelope
+`{"schema":1,"node":[16 ints],"base_revision":B,"revision":R,"interval_ms":M}`
+and a 2 s query timeout. A newly queued request wakes the idle queue
+immediately; pending rows stored before a restart are submitted on startup.
+
+Replies are parsed as the JSON `schema: 1` envelope
+`{"schema":1,"outcome":"accepted"|"conflict"|"invalid"|"error","desired":{"revision":N,"interval_ms":M}|null,"applied":{...}|null,"detail":"..."}`:
+
+- `accepted`: the request becomes `accepted` with the server detail; the
+  `desired`/`applied` reply snapshot refreshes `config_state` (a requested
+  change is still not shown as applied until the node confirms it on
+  `bench/nodes/config-applied`).
+- `conflict`: the request becomes `rejected_stale` with the server detail and
+  `config_state` is refreshed from the reply snapshot (current desired and
+  applied); the phone never auto-increments the revision and never resubmits
+  the request.
+- `invalid`: the request becomes `invalid` with the server detail.
+- `error`, a timeout, no reply, or a malformed/unsupported-schema reply leaves
+  the request `pending` and retries with backoff `500 ms -> 1 s -> 2 s -> 4 s
+  -> 5 s` (capped at 5 s).
+
+Log lines:
+
+- terminal outcomes:
+  `Config request node=<32 hex> base=<b> revision=<r> outcome=accepted|conflict|invalid`
+- failed attempts (rate-limited to at most once per second):
+  `Config request pending node=<32 hex> base=<b> revision=<r>; retrying in <n> ms`
+
+A parsed config reply also refreshes the shared uplink freshness state read by
+`GET /api/status`, and a terminal outcome resets the retry backoff.
 
 ## Store (`src/store.rs`)
 
