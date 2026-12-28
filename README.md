@@ -34,6 +34,7 @@ crates/
   circuit-core/src/lib.rs    Circuit Netlist 1.0 JSON schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   device-description/src/lib.rs  Device description parser and supported targets (implemented)
+  node-faults/src/lib.rs     Fault IDs, scenarios, and the field-link injector (implemented)
   storage/src/lib.rs         SQLite reading store with versioned migrations (implemented)
   features/src/lib.rs        Shared feature extraction
   inference/src/lib.rs       Model loading and scoring on edge or server

@@ -1,0 +1,19 @@
+[package]
+name = "node-faults"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+device-description = { path = "../device-description" }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9.34"
+wire-protocol.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

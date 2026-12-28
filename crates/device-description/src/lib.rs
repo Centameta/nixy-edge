@@ -243,6 +243,13 @@ impl ValidRange {
     pub fn midpoint(&self) -> f64 {
         f64::midpoint(self.min, self.max)
     }
+
+    /// Lowest and highest reading in hundredths, as telemetry carries them.
+    pub fn centi(&self) -> (i16, i16) {
+        // `check_range` keeps both ends within an `i16`.
+        let centi = |value: f64| (value * 100.0).round() as i16;
+        (centi(self.min), centi(self.max))
+    }
 }
 
 impl FirmwareSupport {

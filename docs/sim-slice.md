@@ -19,7 +19,7 @@ jitter, power draw, sensor accuracy, or that a physical device works.
 ## Status against the milestone checks
 
 Audited on 2026-12-28 at `8c133da5`; S1-02 to S1-05 have
-since updated checks 1 to 3. `pass` means a repeatable command in this
+since updated checks 1 to 3, and S1-06 check 6. `pass` means a repeatable command in this
 repository proves the check, `partial` means only part of it is proven, and
 `missing` means nothing implements it.
 
@@ -30,7 +30,7 @@ repository proves the check, `partial` means only part of it is proven, and
 | 3 | The gateway receives node data over the simulated link. | pass | `bash bench/check-sim-link.sh`: firmware UART output reaches the gateway field link and `/readings`, and `POST /config` reaches the firmware. |
 | 4 | The server receives data from the gateway and stores it. | pass | `bash bench/check.sh --dashboard` and `bash bench/check-field-link.sh` read committed records back from a SQLite `--db`. |
 | 5 | The dashboard shows live readings from the stored data. | partial | A manual headless Chromium run showed the latest temperature updating. `bench/check.sh --dashboard` checks only the served page title, so no script in the repository proves rendering. |
-| 6 | Each injected fault type appears on the dashboard as a detected fault. | missing | No injector, no detection, no fault panel. |
+| 6 | Each injected fault type appears on the dashboard as a detected fault. | missing | The [injector](#fault-scenarios) exists; detection and the fault panel do not. |
 | 7 | One command rebuilds the whole chain from scratch and the checks above pass again. | missing | No such `xtask` subcommand in `xtask/src/main.rs`. |
 | 8 | No human step was needed; the run log shows which agent did each step. | missing | No run log format or writer. |
 
@@ -106,6 +106,31 @@ which writes the firmware ELF, the LabWired system manifest, and a copy of the
 description into one directory for `labwired-node --build`. The modeled sensor
 reads the middle of `sensor.valid_range`. The node warns when it falls more
 than 250 ms behind real time, because its readings then arrive late.
+
+### Fault scenarios
+
+`labwired-node --faults <scenario.yaml> --fault-log <path>` faults the readings
+between the firmware's UART and the gateway. The log gets one JSON line per
+injected fault, with its fault ID. It holds no timestamps: the same scenario
+and seed give a byte-identical log. [`bench/faults.yaml`](../bench/faults.yaml)
+has one fault of each kind.
+
+| `kind` | Effect | Extra field |
+| --- | --- | --- |
+| `dropped` | One reading is removed. | |
+| `delayed` | One reading, and what follows it, is held back. | `intervals`: 0.75 to 1.5 reporting intervals. |
+| `out_of_range` | The value is replaced by one outside `sensor.valid_range`. | |
+| `silent` | Several readings in a row are removed. | `count`: at least 3 readings. |
+
+`seed` picks the affected reading from `readings: [first, last]`, counted from
+1 since boot. Faults are listed in reading order with an untouched reading
+between them, and the first reading is never faulted, so each fault has one
+unambiguous symptom.
+
+A fault ID is `<kind>-<node_id>-<boot prefix>-<sequence>`, where the sequence is
+that of the affected reading, or of the first missing one. It depends only on
+the telemetry, so the injector and the detector name a fault alike without
+sharing state ([`crates/node-faults`](../crates/node-faults/src/lib.rs)).
 
 ### Supported targets
 
