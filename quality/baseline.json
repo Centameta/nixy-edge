@@ -1,6 +1,6 @@
 {
   "complexity": 5,
-  "coverage": 82.2,
-  "panics": 23,
+  "coverage": 83.2,
+  "panics": 28,
   "unsafe": 2
 }

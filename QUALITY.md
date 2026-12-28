@@ -31,16 +31,16 @@ modelled scenarios, not hardware measurements.
 
 ## Scorecard
 
-Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`).
+Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`). `main` then gained M3-2 (#59), which added 5 panic sites and some tests, so the baselines were re-set from `c87becc` plus this PR: panics 28, coverage 83.2%.
 
 | # | Check | Kind | Start | Current | Target | Why this target |
 |---|---|---|---|---|---|---|
-| 1 | `tests`: fmt, clippy `-D warnings`, all workspace tests | gate | 257 pass, 0 fail, 0 warnings | 260 pass (adds 3 decoder robustness tests) | 100% pass, 0 warnings | Already clean; keep it that way |
-| 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 82.2% | Never below baseline - 0.5; aim for 85% | Weakest file is `xtask/src/slice.rs` (34%); raise it when slice code changes |
+| 1 | `tests`: fmt, clippy `-D warnings`, all workspace tests | gate | 257 pass, 0 fail, 0 warnings | 267 pass (includes 3 new decoder robustness tests) | 100% pass, 0 warnings | Already clean; keep it that way |
+| 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 83.2% | Never below baseline - 0.5; aim for 85% | Weakest file is `xtask/src/slice.rs` (34%); raise it when slice code changes |
 | 3 | `dependencies`: `cargo deny` advisories, licenses, bans, sources | gate | 3 known advisories, licenses and sources clean | 0 new; 3 accepted with reasons in `deny.toml` | 0 accepted | All three come through zenoh or vendored LabWired; see below |
 | 4 | `secrets`: `gitleaks` on history and files | gate | 0 (5 false positives in LabWired fixtures allowlisted) | 0 | 0 | Any real key is a stop-and-rotate problem |
 | 5 | `unsafe`: unsafe sites in own code, each with `// SAFETY:` | ratchet + gate on comments | 2 (firmware flash reads/writes) | 2 | Stay at 2 | Workspace forbids unsafe; the firmware needs volatile flash access |
-| 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 23 | 15 | Network-facing services should return errors, not abort |
+| 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 28 (M3-2 added 5 in `fleet-server`) | 15 | Network-facing services should return errors, not abort |
 | 7 | `complexity`: functions over clippy's cognitive complexity 25 or 100 lines | ratchet | 5 | 5 | 3 | Split `erc.rs` checks and the gateway's main loop when they next change |
 | 8 | `simulator`: two `cargo xtask circuit-check` runs give byte-identical `waveform.csv` and `uart.log`; RC time constant vs `tau = R*C = 1 ms` | gate | identical; tau 1005.2 us, error 0.52% | same | identical, error <= 2% | 4x headroom over today; LabWired's own assertion only checks +-20% |
 
