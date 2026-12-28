@@ -122,6 +122,7 @@ jobs:
       - run: bash bench/check-replay.sh
       - run: bash bench/check-field-link.sh
       - run: bash bench/check-sim-link.sh
+      - run: bash bench/check-faults.sh
       - run: bash bench/check-capacity.sh
       - run: bash bench/check-batch.sh
       - run: bash bench/check-restart.sh
