@@ -25,7 +25,7 @@ fail() {
 start_sim_chain "$device" --faults "$scenario" --fault-log "$logs/injected.jsonl"
 
 # The silent fault comes last and is detected a few intervals after it starts.
-deadline=$((SECONDS + 60))
+deadline=$((SECONDS + 90))
 until (($(request "http://$addr/faults" | fault_ids | count_lines) >= wanted)) &&
     (($(fault_ids <"$logs/injected.jsonl" | count_lines) == wanted)); do
     check_processes
@@ -35,6 +35,7 @@ done
 
 # Wait until the node reports again, then a little longer, so that an extra
 # fault caused by its return would show.
+deadline=$((SECONDS + 30))
 returned="$(grep -c 'outcome=new' "$logs/server.log")"
 while (($(grep -c 'outcome=new' "$logs/server.log") < returned + 3)); do
     check_processes

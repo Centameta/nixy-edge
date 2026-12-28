@@ -113,7 +113,7 @@ hex_id_json() {
 
 # Prints the node ID in a device description.
 device_node_id() {
-    sed -nE 's/^node_id: *"([0-9a-fA-F]{32})".*/\1/p' "$1"
+    sed -nE "s/^node_id: *[\"']([0-9a-fA-F]{32})[\"'].*/\1/p" "$1"
 }
 
 # Builds a device and starts the simulated chain: gateway, fleet server, and
