@@ -19,6 +19,8 @@ cargo check --locked -p wire-protocol --target thumbv7em-none-eabihf
 cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
 cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
 cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
+cargo clippy --locked -p stm32-bootloader --features firmware --target thumbv7m-none-eabi --release -- -D warnings
+cargo build --locked -p stm32-bootloader --features firmware --target thumbv7m-none-eabi --release
 cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
 cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/dashboard && trunk build --locked)
@@ -44,12 +46,13 @@ bash bench/check-mobile-config.sh
 bash bench/check-ota-agent.sh
 bash bench/check-ota-rollout.sh
 bash bench/check-mobile-ota.sh
+bash bench/check-ota-mcu.sh
 bash bench/check-mobile-arm.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
 links a real firmware ELF; run the [LabWired smoke test](../firmware/stm32-node/README.md#run-the-firmware-smoke-test)
-locally to check modeled sensor input, UART telemetry, and boot-prefix slot assertions (magic `NIXY`, prefix 1 after first boot; first frame stays the golden packet). Trunk builds the
+locally to check modeled sensor input, UART telemetry, and boot-prefix slot assertions (magic `NIXY`, prefix 1 after first boot; first frame stays the golden packet). `stm32-bootloader` links the Embassy Boot bootloader for the same chip against the §4.7.2 partition table; its README covers the [layout, build, and hardware gate](../firmware/stm32-bootloader/README.md). Trunk builds the
 dashboard and mobile PWA separately from the native bench.
 
 Rust formatting and lint rules are configured in
@@ -353,6 +356,18 @@ while uplink down, acked after Pi commit, report survived phone kill and fleet
 restart, bad-health v4 rolled back to v1, v5 installed, 0 duplicates`. Like
 `check-mobile-ui.sh`, it needs `apps/mobile-ui/dist/index.html` built first
 with `(cd apps/mobile-ui && trunk build --locked)`.
+
+`bash bench/check-ota-mcu.sh` covers the MCU path that can be checked in this
+container: it runs `cargo test --locked -p ota` (the `mcu-v1.nixyota` fixture
+and tamper tests), `cargo test --locked -p stm32-bootloader` (host layout
+tests for the §4.7.2 partition table), and builds
+`stm32-bootloader --features firmware` and `stm32-node --features firmware`
+for `thumbv7m-none-eabi` in release mode. It asserts both ELFs exist and are
+ELF files, then prints `OTA MCU check passed: MCU package fixtures verified,
+embassy-boot bootloader and stm32-node build for thumbv7m-none-eabi`. The
+bootloader is linked but not flashed or run; swap/revert and power-loss
+behavior on a NUCLEO-F103RB is hardware-gated (M4-H2/M4-H3, see
+[`firmware/stm32-bootloader/README.md`](../firmware/stm32-bootloader/README.md)).
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
