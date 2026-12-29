@@ -224,8 +224,8 @@ Reply:
 - `rejected` with `reason` `wrong_target`, `downgrade`, `version_conflict`,
   `failed_unchanged`, `too_large`, or `busy` (another install is in progress,
   or a delivery session for a different sha256 is open). Metadata rejections
-  are recorded like package rejections (`state = 'failed'`,
-  `detail = "rejected:<reason>"`).
+  other than `busy` are recorded like package rejections (`state = 'failed'`,
+  `detail = "rejected:<reason>"`); `busy` leaves the device state unchanged.
 - Malformed requests get `rejected` with `reason = "invalid"`; internal
   failures use `io_error` / `state_error`.
 
