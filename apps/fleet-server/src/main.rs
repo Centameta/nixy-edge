@@ -7,20 +7,29 @@ mod faults;
 
 use axum::{
     Json, Router,
-    extract::State,
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, State,
+        rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
+    },
     http::{StatusCode, header::CACHE_CONTROL},
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use device_description::Device;
 use faults::Watch;
 use node_faults::Fault;
+use ota::{Package, PackageKind, TrustStore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error,
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +37,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use storage::{
-    AppliedConfig, DesiredConfig, DesiredResult, IngestOutcome, RejectReason, Storage, StorageError,
+    AppliedConfig, DeliveryAck, DeliveryOutcome, DesiredConfig, DesiredResult, DeviceState,
+    HeartbeatReport, IngestOutcome, OtaDeviceStatus, OtaKind, OtaPackageMeta, OtaStatus,
+    RejectReason, Rollout, RolloutDevice, RolloutError, RolloutEvent, RolloutState, Storage,
+    StorageError,
 };
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::services::ServeDir;
@@ -62,11 +74,52 @@ const GATEWAY_CONFIG_SCHEMA: u32 = 1;
 /// Maximum length in bytes of a version-2 acknowledgment frame carrying
 /// [`MAX_ACK_RECORDS`] record IDs.
 const ACK_FRAME_MAX_LEN: usize = 1 + 1 + 16 + 1 + MAX_ACK_RECORDS * 16;
+/// Zenoh key for native-to-native JSON OTA queries (schema 1).
+const GATEWAY_OTA_KEY: &str = "bench/gateway/ota";
+/// Schema version of the OTA HTTP and Zenoh JSON envelopes.
+const OTA_SCHEMA: u32 = 1;
+const OTA_TRUSTED_KEYS_FLAG: &str = "--ota-trusted-keys";
+const OTA_TRUSTED_KEYS_INLINE_FLAG: &str = "--ota-trusted-keys=";
+const OTA_MAX_PACKAGE_BYTES_FLAG: &str = "--ota-max-package-bytes";
+const OTA_MAX_PACKAGE_BYTES_INLINE_FLAG: &str = "--ota-max-package-bytes=";
+const CHUNK_SIZE_FLAG: &str = "--chunk-size";
+const CHUNK_SIZE_INLINE_FLAG: &str = "--chunk-size=";
+const HEARTBEAT_TIMEOUT_MS_FLAG: &str = "--heartbeat-timeout-ms";
+const HEARTBEAT_TIMEOUT_MS_INLINE_FLAG: &str = "--heartbeat-timeout-ms=";
+const HEARTBEAT_SWEEP_MS_FLAG: &str = "--heartbeat-sweep-ms";
+const HEARTBEAT_SWEEP_MS_INLINE_FLAG: &str = "--heartbeat-sweep-ms=";
+/// Default maximum `POST /ota/packages` body size (64 MiB).
+const DEFAULT_OTA_MAX_PACKAGE_BYTES: usize = 67_108_864;
+/// Default OTA chunk size in bytes.
+const DEFAULT_CHUNK_SIZE: usize = 16_384;
+/// Allowed range for `--chunk-size`.
+const MIN_CHUNK_SIZE: usize = 1;
+const MAX_CHUNK_SIZE: usize = 65_536;
+/// Default silence window after which a device heartbeat is stale.
+const DEFAULT_HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
+/// Default heartbeat sweep interval.
+const DEFAULT_HEARTBEAT_SWEEP_MS: u64 = 1_000;
+/// Error detail returned by OTA endpoints when OTA is disabled.
+const OTA_DISABLED_DETAIL: &str = "OTA requires --db and --ota-trusted-keys";
 
 type SharedState = Arc<FleetState>;
 type SharedConfig = Arc<Mutex<ConfigState>>;
+type SharedOta = Arc<OtaState>;
 /// Sink for fleet-server log lines; production writes each line to stderr.
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Value-taking flags that also accept an inline `--flag=value` form.
+const INLINE_FLAGS: [(&str, &str); 6] = [
+    (DB_INLINE_FLAG, DB_FLAG),
+    (OTA_TRUSTED_KEYS_INLINE_FLAG, OTA_TRUSTED_KEYS_FLAG),
+    (
+        OTA_MAX_PACKAGE_BYTES_INLINE_FLAG,
+        OTA_MAX_PACKAGE_BYTES_FLAG,
+    ),
+    (CHUNK_SIZE_INLINE_FLAG, CHUNK_SIZE_FLAG),
+    (HEARTBEAT_TIMEOUT_MS_INLINE_FLAG, HEARTBEAT_TIMEOUT_MS_FLAG),
+    (HEARTBEAT_SWEEP_MS_INLINE_FLAG, HEARTBEAT_SWEEP_MS_FLAG),
+];
 
 /// Relative components from the repository root to the built dashboard assets.
 const DASHBOARD_DIST: [&str; 3] = ["apps", "dashboard", "dist"];
@@ -1441,6 +1494,1028 @@ async fn readings(
     ))
 }
 
+/// Shared OTA state: trusted keys, storage handle, tuning flags, and logger.
+struct OtaState {
+    trust_store: Option<TrustStore>,
+    storage: Option<Arc<StdMutex<Storage>>>,
+    max_package_bytes: usize,
+    chunk_size: usize,
+    heartbeat_timeout_ms: i64,
+    heartbeat_sweep_ms: u64,
+    log: Logger,
+    /// Test-only single-shot storage failure for OTA operations.
+    #[cfg(test)]
+    storage_fault: StdMutex<Option<String>>,
+}
+
+impl OtaState {
+    /// OTA is enabled only when both `--db` and `--ota-trusted-keys` are set.
+    fn enabled(&self) -> bool {
+        self.trust_store.is_some() && self.storage.is_some()
+    }
+
+    fn log_line(&self, line: &str) {
+        (self.log)(line);
+    }
+
+    /// Runs one storage operation on the blocking pool under the shared mutex.
+    async fn storage_call<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Storage) -> Result<T, String> + Send + 'static,
+    {
+        #[cfg(test)]
+        {
+            if let Some(detail) = self
+                .storage_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                return Err(detail);
+            }
+        }
+        let Some(storage) = self.storage.as_ref() else {
+            return Err("OTA disabled".to_string());
+        };
+        let storage = Arc::clone(storage);
+        match tokio::task::spawn_blocking(move || {
+            let mut guard = storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut guard)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err("storage task failed".to_string()),
+        }
+    }
+}
+
+/// `POST /ota/packages` success body (§4.3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaPackagePayload {
+    schema: u32,
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+}
+
+/// Error body shared by the OTA HTTP endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OtaHttpError {
+    schema: u32,
+    error: &'static str,
+    detail: String,
+}
+
+/// JSON request on `POST /ota/rollouts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaRolloutRequest {
+    schema: u32,
+    kind: String,
+    target: String,
+    version: u32,
+    sha256: String,
+    devices: Vec<String>,
+}
+
+/// Validated rollout creation request ready for storage.
+struct ValidatedRollout {
+    kind: OtaKind,
+    target: String,
+    version: u32,
+    sha256: String,
+    devices: Vec<String>,
+}
+
+/// Per-device rollout JSON used in rollout replies and `/ota/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaRolloutDevicePayload {
+    device_id: String,
+    position: u32,
+    state: String,
+    detail: String,
+    updated_at_ms: i64,
+}
+
+/// Rollout JSON used in `POST /ota/rollouts` replies and `/ota/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaRolloutPayload {
+    id: i64,
+    kind: String,
+    target: String,
+    version: u32,
+    sha256: String,
+    state: String,
+    canary: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    devices: Vec<OtaRolloutDevicePayload>,
+}
+
+impl From<&RolloutDevice> for OtaRolloutDevicePayload {
+    fn from(device: &RolloutDevice) -> Self {
+        Self {
+            device_id: device.device_id.clone(),
+            position: device.position,
+            state: device.state.as_str().to_string(),
+            detail: device.detail.clone(),
+            updated_at_ms: device.updated_at_ms,
+        }
+    }
+}
+
+impl From<&Rollout> for OtaRolloutPayload {
+    fn from(rollout: &Rollout) -> Self {
+        Self {
+            id: rollout.id,
+            kind: rollout.kind.as_str().to_string(),
+            target: rollout.target.clone(),
+            version: rollout.version,
+            sha256: rollout.sha256.clone(),
+            state: rollout.state.as_str().to_string(),
+            canary: rollout.canary_device.clone(),
+            created_at_ms: rollout.created_at_ms,
+            updated_at_ms: rollout.updated_at_ms,
+            devices: rollout
+                .devices
+                .iter()
+                .map(OtaRolloutDevicePayload::from)
+                .collect(),
+        }
+    }
+}
+
+/// Package entry in `GET /ota/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaPackageStatusPayload {
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+}
+
+impl From<&OtaPackageMeta> for OtaPackageStatusPayload {
+    fn from(meta: &OtaPackageMeta) -> Self {
+        Self {
+            sha256: meta.sha256.clone(),
+            kind: meta.kind.as_str().to_string(),
+            target: meta.target.clone(),
+            version: meta.version,
+            label: meta.label.clone(),
+            size: meta.size,
+        }
+    }
+}
+
+/// Device entry in `GET /ota/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaDeviceStatusPayload {
+    device_id: String,
+    kind: String,
+    target: String,
+    installed_version: u32,
+    installed_sha256: Option<String>,
+    state: String,
+    detail: String,
+    last_heartbeat_at_ms: i64,
+    heartbeat: String,
+}
+
+impl From<&OtaDeviceStatus> for OtaDeviceStatusPayload {
+    fn from(device: &OtaDeviceStatus) -> Self {
+        Self {
+            device_id: device.device_id.clone(),
+            kind: device.kind.as_str().to_string(),
+            target: device.target.clone(),
+            installed_version: device.installed_version,
+            installed_sha256: device.installed_sha256.clone(),
+            state: device.state.as_str().to_string(),
+            detail: device.detail.clone(),
+            last_heartbeat_at_ms: device.last_heartbeat_at_ms,
+            heartbeat: device.heartbeat.as_str().to_string(),
+        }
+    }
+}
+
+/// Body of `GET /ota/status` (§4.3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaStatusPayload {
+    schema: u32,
+    enabled: bool,
+    packages: Vec<OtaPackageStatusPayload>,
+    devices: Vec<OtaDeviceStatusPayload>,
+    rollouts: Vec<OtaRolloutPayload>,
+}
+
+impl OtaStatusPayload {
+    fn disabled() -> Self {
+        Self {
+            schema: OTA_SCHEMA,
+            enabled: false,
+            packages: Vec::new(),
+            devices: Vec::new(),
+            rollouts: Vec::new(),
+        }
+    }
+
+    fn from_status(status: OtaStatus) -> Self {
+        Self {
+            schema: OTA_SCHEMA,
+            enabled: true,
+            packages: status
+                .packages
+                .iter()
+                .map(OtaPackageStatusPayload::from)
+                .collect(),
+            devices: status
+                .devices
+                .iter()
+                .map(OtaDeviceStatusPayload::from)
+                .collect(),
+            rollouts: status
+                .rollouts
+                .iter()
+                .map(OtaRolloutPayload::from)
+                .collect(),
+        }
+    }
+}
+
+/// `op: "heartbeat"` request fields on `bench/gateway/ota`.
+#[derive(Debug, Deserialize)]
+struct OtaHeartbeatRequest {
+    device_id: String,
+    kind: String,
+    target: String,
+    installed_version: u32,
+    installed_sha256: Option<String>,
+    state: String,
+    detail: String,
+}
+
+/// `op: "chunk"` request fields on `bench/gateway/ota`.
+#[derive(Debug, Deserialize)]
+struct OtaChunkRequest {
+    sha256: String,
+    offset: u64,
+}
+
+/// `op: "delivery_ack"` request fields on `bench/gateway/ota`.
+#[derive(Debug, Deserialize)]
+struct OtaDeliveryAckRequest {
+    device_id: String,
+    kind: String,
+    target: String,
+    version: u32,
+    sha256: String,
+    outcome: String,
+    active_version: u32,
+    active_sha256: Option<String>,
+    detail: String,
+}
+
+/// Update offer embedded in an accepted heartbeat reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaUpdateOfferPayload {
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+    chunk_size: usize,
+}
+
+/// Reply to `op: "heartbeat"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaHeartbeatReply {
+    schema: u32,
+    outcome: String,
+    heartbeat: String,
+    update: Option<OtaUpdateOfferPayload>,
+}
+
+/// Reply to `op: "chunk"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaChunkReply {
+    schema: u32,
+    outcome: String,
+    sha256: String,
+    offset: u64,
+    total_size: u64,
+    data: String,
+}
+
+/// Reply to an accepted `op: "delivery_ack"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaAcceptedReply {
+    schema: u32,
+    outcome: String,
+}
+
+/// `invalid`, `not_found`, or `error` reply on `bench/gateway/ota`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaQueryErrorReply {
+    schema: u32,
+    outcome: String,
+    detail: String,
+}
+
+/// One JSON reply serialized onto `bench/gateway/ota`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum OtaQueryReply {
+    Heartbeat(OtaHeartbeatReply),
+    Chunk(OtaChunkReply),
+    Accepted(OtaAcceptedReply),
+    Error(OtaQueryErrorReply),
+}
+
+fn ota_query_error(outcome: &str, detail: impl Into<String>) -> OtaQueryReply {
+    OtaQueryReply::Error(OtaQueryErrorReply {
+        schema: OTA_SCHEMA,
+        outcome: outcome.to_string(),
+        detail: detail.into(),
+    })
+}
+
+/// Whether `value` is exactly 64 lowercase hexadecimal characters.
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex_slice(&Sha256::digest(bytes))
+}
+
+fn ota_kind_from_package(kind: PackageKind) -> OtaKind {
+    match kind {
+        PackageKind::PiOs => OtaKind::PiOs,
+        PackageKind::Stm32Node => OtaKind::Stm32Node,
+    }
+}
+
+/// Loads and validates `--ota-trusted-keys` (JSON 1..=4 keys).
+fn read_trust_store(path: &Path) -> Result<TrustStore, String> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!(
+            "failed to read OTA trusted keys {}: {error}",
+            path.display()
+        )
+    })?;
+    TrustStore::from_json_bytes(&bytes)
+        .map_err(|error| format!("invalid OTA trusted keys {}: {error}", path.display()))
+}
+
+/// Logs a rollout pause or completion transition (§4.5.3).
+fn log_rollout_event(log: &Logger, event: Option<&RolloutEvent>) {
+    match event {
+        Some(RolloutEvent::Paused {
+            rollout_id,
+            device_id,
+            reason,
+            ..
+        }) => log(&format!(
+            "OTA rollout paused id={rollout_id} device={device_id} reason={}",
+            reason.as_str()
+        )),
+        Some(RolloutEvent::Completed {
+            rollout_id,
+            version,
+        }) => log(&format!(
+            "OTA rollout completed id={rollout_id} version={version}"
+        )),
+        None => {}
+    }
+}
+
+fn ota_json_response<T: Serialize>(status: StatusCode, body: T) -> Response {
+    (status, [(CACHE_CONTROL.as_str(), "no-store")], Json(body)).into_response()
+}
+
+fn ota_http_error(status: StatusCode, error: &'static str, detail: impl Into<String>) -> Response {
+    ota_json_response(
+        status,
+        OtaHttpError {
+            schema: OTA_SCHEMA,
+            error,
+            detail: detail.into(),
+        },
+    )
+}
+
+/// Builds the stored-package metadata from a verified package.
+fn package_meta_for_upload(package: &Package, bytes: &[u8]) -> Result<OtaPackageMeta, String> {
+    let manifest = package.manifest();
+    let manifest_json = String::from_utf8(package.manifest_bytes().to_vec())
+        .map_err(|_| "manifest is not valid UTF-8".to_string())?;
+    Ok(OtaPackageMeta {
+        sha256: sha256_hex(bytes),
+        kind: ota_kind_from_package(manifest.kind()),
+        target: manifest.target().to_string(),
+        version: manifest.version(),
+        label: manifest.label().to_string(),
+        size: u64::try_from(bytes.len()).map_err(|_| "package is too large".to_string())?,
+        manifest_json,
+    })
+}
+
+/// `POST /ota/packages`: verifies a raw `NIXYOTA1` body with the trusted keys
+/// and stores it by SHA-256.
+async fn post_ota_package(
+    State(ota): State<SharedOta>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if !ota.enabled() {
+        return ota_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            return ota_http_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                format!("package exceeds {} bytes", ota.max_package_bytes),
+            );
+        }
+        Err(other) => {
+            return ota_http_error(StatusCode::BAD_REQUEST, "invalid", other.to_string());
+        }
+    };
+    if bytes.len() > ota.max_package_bytes {
+        return ota_http_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!("package exceeds {} bytes", ota.max_package_bytes),
+        );
+    }
+    let package = match Package::parse_with_limit(&bytes, ota.max_package_bytes) {
+        Ok(package) => package,
+        Err(error) => return ota_http_error(StatusCode::BAD_REQUEST, "invalid", error.to_string()),
+    };
+    let Some(trust_store) = ota.trust_store.as_ref() else {
+        return ota_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    };
+    if let Err(error) = package.verify(trust_store) {
+        return ota_http_error(StatusCode::BAD_REQUEST, "invalid", error.to_string());
+    }
+    let meta = match package_meta_for_upload(&package, &bytes) {
+        Ok(meta) => meta,
+        Err(detail) => return ota_http_error(StatusCode::BAD_REQUEST, "invalid", detail),
+    };
+    let payload = OtaPackagePayload {
+        schema: OTA_SCHEMA,
+        sha256: meta.sha256.clone(),
+        kind: meta.kind.as_str().to_string(),
+        target: meta.target.clone(),
+        version: meta.version,
+        label: meta.label.clone(),
+        size: meta.size,
+    };
+    let stored_meta = meta.clone();
+    let now_ms = now_unix_ms();
+    let stored = ota
+        .storage_call(move |storage| {
+            storage
+                .store_ota_package(&stored_meta, &bytes, now_ms)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    match stored {
+        Ok(true) => {
+            ota.log_line(&format!(
+                "OTA package stored sha256={} kind={} target={} version={} label={} size={}",
+                meta.sha256, meta.kind, meta.target, meta.version, meta.label, meta.size
+            ));
+            ota_json_response(StatusCode::CREATED, payload)
+        }
+        Ok(false) => {
+            ota.log_line(&format!("OTA package duplicate sha256={}", meta.sha256));
+            ota_json_response(StatusCode::OK, payload)
+        }
+        Err(detail) => ota_http_error(StatusCode::INTERNAL_SERVER_ERROR, "storage", detail),
+    }
+}
+
+fn validate_rollout_request(request: OtaRolloutRequest) -> Result<ValidatedRollout, String> {
+    if request.schema != OTA_SCHEMA {
+        return Err(format!("unsupported schema: {}", request.schema));
+    }
+    let kind = OtaKind::from_str(&request.kind)?;
+    if request.target.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    if request.version == 0 {
+        return Err("version must be greater than zero".to_string());
+    }
+    if !is_lower_hex_64(&request.sha256) {
+        return Err("sha256 must be 64 lowercase hex characters".to_string());
+    }
+    Ok(ValidatedRollout {
+        kind,
+        target: request.target,
+        version: request.version,
+        sha256: request.sha256,
+        devices: request.devices,
+    })
+}
+
+fn rollout_error_response(error: RolloutError) -> Response {
+    match &error {
+        RolloutError::Existing(rollout) => {
+            ota_json_response(StatusCode::OK, OtaRolloutPayload::from(rollout.as_ref()))
+        }
+        RolloutError::UnknownPackage(_) => {
+            ota_http_error(StatusCode::NOT_FOUND, "unknown_package", error.to_string())
+        }
+        RolloutError::PackageMismatch { .. } | RolloutError::InvalidDevices(_) => {
+            ota_http_error(StatusCode::BAD_REQUEST, "invalid", error.to_string())
+        }
+        RolloutError::DeviceBusy(_) => {
+            ota_http_error(StatusCode::CONFLICT, "device_busy", error.to_string())
+        }
+        RolloutError::Storage(_) => ota_http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            error.to_string(),
+        ),
+    }
+}
+
+/// `POST /ota/rollouts`: creates a canary-gated rollout or returns an
+/// identical in-progress/paused rollout.
+async fn post_ota_rollout(
+    State(ota): State<SharedOta>,
+    payload: Result<Json<OtaRolloutRequest>, JsonRejection>,
+) -> Response {
+    if !ota.enabled() {
+        return ota_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    let request = match payload {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            return ota_http_error(StatusCode::BAD_REQUEST, "invalid", rejection.body_text());
+        }
+    };
+    let validated = match validate_rollout_request(request) {
+        Ok(validated) => validated,
+        Err(detail) => return ota_http_error(StatusCode::BAD_REQUEST, "invalid", detail),
+    };
+    let now_ms = now_unix_ms();
+    let result = ota
+        .storage_call(move |storage| {
+            Ok(storage.create_ota_rollout(
+                validated.kind,
+                &validated.target,
+                validated.version,
+                &validated.sha256,
+                &validated.devices,
+                now_ms,
+            ))
+        })
+        .await;
+    match result {
+        Err(detail) => ota_http_error(StatusCode::INTERNAL_SERVER_ERROR, "storage", detail),
+        Ok(Ok(rollout)) => {
+            ota.log_line(&format!(
+                "OTA rollout created id={} version={} sha256={} devices={} canary={}",
+                rollout.id,
+                rollout.version,
+                rollout.sha256,
+                rollout.devices.len(),
+                rollout.canary_device
+            ));
+            ota_json_response(StatusCode::CREATED, OtaRolloutPayload::from(&rollout))
+        }
+        Ok(Err(error)) => rollout_error_response(error),
+    }
+}
+
+/// Builds the `/ota/status` snapshot for `now_ms` (or the disabled shape).
+async fn build_ota_status(ota: &OtaState, now_ms: i64) -> Result<OtaStatusPayload, String> {
+    if !ota.enabled() {
+        return Ok(OtaStatusPayload::disabled());
+    }
+    let timeout_ms = ota.heartbeat_timeout_ms;
+    let status = ota
+        .storage_call(move |storage| {
+            storage
+                .ota_status(now_ms, timeout_ms)
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+    Ok(OtaStatusPayload::from_status(status))
+}
+
+/// `GET /ota/status`: packages, devices with heartbeat health, and rollouts.
+async fn get_ota_status(State(ota): State<SharedOta>) -> Response {
+    match build_ota_status(&ota, now_unix_ms()).await {
+        Ok(payload) => ota_json_response(StatusCode::OK, payload),
+        Err(detail) => ota_http_error(StatusCode::INTERNAL_SERVER_ERROR, "storage", detail),
+    }
+}
+
+/// Loopback OTA HTTP routes; `DefaultBodyLimit` caps package uploads.
+fn ota_router(ota: SharedOta) -> Router {
+    let max_package_bytes = ota.max_package_bytes;
+    Router::new()
+        .route(
+            "/ota/packages",
+            post(post_ota_package).layer(DefaultBodyLimit::max(max_package_bytes)),
+        )
+        .route("/ota/rollouts", post(post_ota_rollout))
+        .route("/ota/status", get(get_ota_status))
+        .with_state(ota)
+}
+
+fn build_heartbeat_report(request: OtaHeartbeatRequest) -> Result<HeartbeatReport, String> {
+    if request.device_id.is_empty() {
+        return Err("device_id must not be empty".to_string());
+    }
+    let kind = OtaKind::from_str(&request.kind)?;
+    if request.target.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    if let Some(sha256) = &request.installed_sha256
+        && !is_lower_hex_64(sha256)
+    {
+        return Err("installed_sha256 must be 64 lowercase hex characters".to_string());
+    }
+    let state = DeviceState::from_str(&request.state)?;
+    Ok(HeartbeatReport {
+        device_id: request.device_id,
+        kind,
+        target: request.target,
+        installed_version: request.installed_version,
+        installed_sha256: request.installed_sha256,
+        state,
+        detail: request.detail,
+    })
+}
+
+async fn handle_ota_heartbeat(ota: &OtaState, value: serde_json::Value) -> OtaQueryReply {
+    let request: OtaHeartbeatRequest = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(error) => return ota_query_error("invalid", format!("invalid heartbeat: {error}")),
+    };
+    let report = match build_heartbeat_report(request) {
+        Ok(report) => report,
+        Err(detail) => return ota_query_error("invalid", detail),
+    };
+    let device_id = report.device_id.clone();
+    let installed_version = report.installed_version;
+    let state = report.state.as_str();
+    let now_ms = now_unix_ms();
+    let stored = ota
+        .storage_call(move |storage| {
+            storage
+                .record_ota_heartbeat(&report, now_ms)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    let result = match stored {
+        Ok(result) => result,
+        Err(detail) => return ota_query_error("error", detail),
+    };
+    ota.log_line(&format!(
+        "OTA heartbeat device={device_id} version={installed_version} state={state}"
+    ));
+    if result.recovered {
+        ota.log_line(&format!("OTA heartbeat recovered device={device_id}"));
+    }
+    log_rollout_event(&ota.log, result.rollout_event.as_ref());
+    let update = result.update.map(|offer| OtaUpdateOfferPayload {
+        sha256: offer.sha256,
+        kind: offer.kind.as_str().to_string(),
+        target: offer.target,
+        version: offer.version,
+        label: offer.label,
+        size: offer.size,
+        chunk_size: ota.chunk_size,
+    });
+    if let Some(offer) = &update {
+        ota.log_line(&format!(
+            "OTA update offered device={device_id} version={} sha256={}",
+            offer.version, offer.sha256
+        ));
+    }
+    OtaQueryReply::Heartbeat(OtaHeartbeatReply {
+        schema: OTA_SCHEMA,
+        outcome: "accepted".to_string(),
+        heartbeat: "online".to_string(),
+        update,
+    })
+}
+
+async fn handle_ota_chunk(ota: &OtaState, value: serde_json::Value) -> OtaQueryReply {
+    let request: OtaChunkRequest = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(error) => return ota_query_error("invalid", format!("invalid chunk: {error}")),
+    };
+    if !is_lower_hex_64(&request.sha256) {
+        return ota_query_error("invalid", "sha256 must be 64 lowercase hex characters");
+    }
+    let sha256 = request.sha256.clone();
+    let fetched = ota
+        .storage_call(move |storage| {
+            storage
+                .ota_package(&sha256)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    let package = match fetched {
+        Ok(Some(package)) => package,
+        Ok(None) => {
+            return ota_query_error("not_found", format!("unknown package {}", request.sha256));
+        }
+        Err(detail) => return ota_query_error("error", detail),
+    };
+    let Ok(total_size) = u64::try_from(package.bytes.len()) else {
+        return ota_query_error("error", "package size overflow");
+    };
+    if request.offset >= total_size {
+        return ota_query_error(
+            "invalid",
+            format!(
+                "offset {} is out of range for package of {total_size} bytes",
+                request.offset
+            ),
+        );
+    }
+    let Ok(start) = usize::try_from(request.offset) else {
+        return ota_query_error("invalid", "offset is out of range");
+    };
+    let end = start
+        .saturating_add(ota.chunk_size)
+        .min(package.bytes.len());
+    let Some(slice) = package.bytes.get(start..end) else {
+        return ota_query_error("error", "chunk range is out of bounds");
+    };
+    OtaQueryReply::Chunk(OtaChunkReply {
+        schema: OTA_SCHEMA,
+        outcome: "chunk".to_string(),
+        sha256: request.sha256,
+        offset: request.offset,
+        total_size,
+        data: BASE64_STANDARD.encode(slice),
+    })
+}
+
+fn build_delivery_ack(request: OtaDeliveryAckRequest) -> Result<DeliveryAck, String> {
+    if request.device_id.is_empty() {
+        return Err("device_id must not be empty".to_string());
+    }
+    let kind = OtaKind::from_str(&request.kind)?;
+    if request.target.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    if request.version == 0 {
+        return Err("version must be greater than zero".to_string());
+    }
+    if !is_lower_hex_64(&request.sha256) {
+        return Err("sha256 must be 64 lowercase hex characters".to_string());
+    }
+    let outcome = DeliveryOutcome::from_str(&request.outcome)?;
+    if let Some(sha256) = &request.active_sha256
+        && !is_lower_hex_64(sha256)
+    {
+        return Err("active_sha256 must be 64 lowercase hex characters".to_string());
+    }
+    Ok(DeliveryAck {
+        device_id: request.device_id,
+        kind,
+        target: request.target,
+        version: request.version,
+        sha256: request.sha256,
+        outcome,
+        active_version: request.active_version,
+        active_sha256: request.active_sha256,
+        detail: request.detail,
+    })
+}
+
+async fn handle_ota_delivery_ack(ota: &OtaState, value: serde_json::Value) -> OtaQueryReply {
+    let request: OtaDeliveryAckRequest = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(error) => return ota_query_error("invalid", format!("invalid delivery_ack: {error}")),
+    };
+    let ack = match build_delivery_ack(request) {
+        Ok(ack) => ack,
+        Err(detail) => return ota_query_error("invalid", detail),
+    };
+    let device_id = ack.device_id.clone();
+    let version = ack.version;
+    let outcome = ack.outcome.as_str();
+    let now_ms = now_unix_ms();
+    let stored = ota
+        .storage_call(move |storage| {
+            storage
+                .record_ota_delivery_ack(&ack, now_ms)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    let event = match stored {
+        Ok(event) => event,
+        Err(detail) => return ota_query_error("error", detail),
+    };
+    ota.log_line(&format!(
+        "OTA delivery ack device={device_id} version={version} outcome={outcome}"
+    ));
+    log_rollout_event(&ota.log, event.as_ref());
+    OtaQueryReply::Accepted(OtaAcceptedReply {
+        schema: OTA_SCHEMA,
+        outcome: "accepted".to_string(),
+    })
+}
+
+/// Processes one `bench/gateway/ota` payload, committing before returning.
+async fn handle_ota_query(ota: &OtaState, payload: &[u8]) -> OtaQueryReply {
+    if !ota.enabled() {
+        return ota_query_error("error", "ota_disabled");
+    }
+    let value: serde_json::Value = match serde_json::from_slice(payload) {
+        Ok(value) => value,
+        Err(error) => return ota_query_error("invalid", format!("invalid json: {error}")),
+    };
+    let schema = value.get("schema").and_then(serde_json::Value::as_u64);
+    if schema != Some(u64::from(OTA_SCHEMA)) {
+        let detail = match schema {
+            Some(schema) => format!("unsupported schema: {schema}"),
+            None => "missing schema".to_string(),
+        };
+        return ota_query_error("invalid", detail);
+    }
+    let Some(op) = value
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return ota_query_error("invalid", "missing op");
+    };
+    match op.as_str() {
+        "heartbeat" => handle_ota_heartbeat(ota, value).await,
+        "chunk" => handle_ota_chunk(ota, value).await,
+        "delivery_ack" => handle_ota_delivery_ack(ota, value).await,
+        other => ota_query_error("invalid", format!("unknown op {other:?}")),
+    }
+}
+
+async fn process_ota_query(ota: &OtaState, payload: &[u8]) -> Vec<u8> {
+    let reply = handle_ota_query(ota, payload).await;
+    serde_json::to_vec(&reply).unwrap_or_else(|_| {
+        b"{\"schema\":1,\"outcome\":\"error\",\"detail\":\"reply encoding failed\"}".to_vec()
+    })
+}
+
+/// Serves `bench/gateway/ota` queries when OTA is enabled; otherwise stays
+/// pending without declaring the queryable.
+async fn serve_ota_queries(
+    session: &zenoh::Session,
+    ota: SharedOta,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if !ota.enabled() {
+        return std::future::pending::<Result<(), Box<dyn Error + Send + Sync>>>().await;
+    }
+    let queryable = session.declare_queryable(GATEWAY_OTA_KEY).await?;
+    loop {
+        let query = queryable.recv_async().await?;
+        let payload: Vec<u8> = query
+            .payload()
+            .map(|bytes| bytes.to_bytes().into_owned())
+            .unwrap_or_default();
+        let bytes = process_ota_query(&ota, &payload).await;
+        if let Err(error) = query.reply(GATEWAY_OTA_KEY, bytes).await {
+            ota.log_line(&format!("Failed to send OTA reply: {error}"));
+        }
+    }
+}
+
+/// Status before and after one heartbeat sweep, plus newly stale device ids.
+struct SweepOutcome {
+    newly_stale: Vec<String>,
+    before: OtaStatus,
+    after: OtaStatus,
+}
+
+/// Marks stale heartbeats and pauses affected rollouts, logging transitions.
+async fn sweep_once(ota: &OtaState, now_ms: i64) {
+    if !ota.enabled() {
+        return;
+    }
+    let timeout_ms = ota.heartbeat_timeout_ms;
+    let outcome = ota
+        .storage_call(move |storage| {
+            let before = storage
+                .ota_status(now_ms, timeout_ms)
+                .map_err(|error| error.to_string())?;
+            let newly_stale = storage
+                .sweep_stale_heartbeats(now_ms, timeout_ms)
+                .map_err(|error| error.to_string())?;
+            let after = storage
+                .ota_status(now_ms, timeout_ms)
+                .map_err(|error| error.to_string())?;
+            Ok(SweepOutcome {
+                newly_stale,
+                before,
+                after,
+            })
+        })
+        .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(detail) => {
+            ota.log_line(&format!("OTA heartbeat sweep failed: {detail}"));
+            return;
+        }
+    };
+    log_newly_stale(ota, &outcome, now_ms);
+    log_sweep_paused(ota, &outcome);
+}
+
+fn log_newly_stale(ota: &OtaState, outcome: &SweepOutcome, now_ms: i64) {
+    for device_id in &outcome.newly_stale {
+        let age_ms = outcome
+            .after
+            .devices
+            .iter()
+            .find(|device| device.device_id == *device_id)
+            .map_or(0, |device| {
+                now_ms.saturating_sub(device.last_heartbeat_at_ms)
+            });
+        ota.log_line(&format!(
+            "OTA heartbeat stale device={device_id} age_ms={age_ms}"
+        ));
+    }
+}
+
+fn log_sweep_paused(ota: &OtaState, outcome: &SweepOutcome) {
+    for rollout in &outcome.before.rollouts {
+        if rollout.state != RolloutState::InProgress {
+            continue;
+        }
+        let Some(after) = outcome
+            .after
+            .rollouts
+            .iter()
+            .find(|candidate| candidate.id == rollout.id)
+        else {
+            continue;
+        };
+        if after.state != RolloutState::Paused {
+            continue;
+        }
+        let device_id = after
+            .devices
+            .iter()
+            .find(|device| device.detail == "heartbeat_stale")
+            .map_or_else(
+                || rollout.canary_device.clone(),
+                |device| device.device_id.clone(),
+            );
+        ota.log_line(&format!(
+            "OTA rollout paused id={} device={device_id} reason=heartbeat_stale",
+            rollout.id
+        ));
+    }
+}
+
+/// Runs the heartbeat sweep task every `--heartbeat-sweep-ms`.
+async fn sweep_heartbeats(ota: SharedOta) {
+    if !ota.enabled() {
+        std::future::pending::<()>().await;
+    }
+    let interval = Duration::from_millis(ota.heartbeat_sweep_ms.max(1));
+    let mut ticks = tokio::time::interval(interval);
+    loop {
+        ticks.tick().await;
+        sweep_once(&ota, now_unix_ms()).await;
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     addr: SocketAddr,
@@ -1448,6 +2523,74 @@ struct Config {
     drop_first_ack: bool,
     /// Descriptions of the nodes to watch for faults.
     devices: Vec<PathBuf>,
+    ota_trusted_keys: Option<PathBuf>,
+    ota_max_package_bytes: usize,
+    chunk_size: usize,
+    heartbeat_timeout_ms: u64,
+    heartbeat_sweep_ms: u64,
+}
+
+impl Config {
+    /// OTA requires both `--db` and `--ota-trusted-keys`.
+    fn ota_enabled(&self) -> bool {
+        self.db_path.is_some() && self.ota_trusted_keys.is_some()
+    }
+}
+
+/// Expands `--flag=value` forms for value-taking flags into two arguments.
+fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for arg in args {
+        let mut expanded = false;
+        for (prefix, flag) in INLINE_FLAGS {
+            if let Some(value) = arg.strip_prefix(prefix) {
+                normalized.push(flag.to_string());
+                normalized.push(value.to_string());
+                expanded = true;
+                break;
+            }
+        }
+        if !expanded {
+            normalized.push(arg);
+        }
+    }
+    normalized
+}
+
+fn flag_value(flag: &str, value: Option<String>) -> Result<String, String> {
+    value.ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn positive_usize(flag: &str, value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|error| format!("invalid {flag} value {value:?}: {error}"))?;
+    if parsed == 0 {
+        return Err(format!("{flag} must be greater than zero"));
+    }
+    Ok(parsed)
+}
+
+fn positive_u64(flag: &str, value: &str) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|error| format!("invalid {flag} value {value:?}: {error}"))?;
+    if parsed == 0 {
+        return Err(format!("{flag} must be greater than zero"));
+    }
+    Ok(parsed)
+}
+
+fn chunk_size_value(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|error| format!("invalid {CHUNK_SIZE_FLAG} value {value:?}: {error}"))?;
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&parsed) {
+        return Err(format!(
+            "{CHUNK_SIZE_FLAG} must be between {MIN_CHUNK_SIZE} and {MAX_CHUNK_SIZE}, got {parsed}"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_config(
@@ -1458,38 +2601,68 @@ fn parse_config(
     let mut db_path = None;
     let mut drop_first_ack = false;
     let mut devices = Vec::new();
-    let mut args = args.into_iter();
+    let mut ota_trusted_keys = None;
+    let mut ota_max_package_bytes = DEFAULT_OTA_MAX_PACKAGE_BYTES;
+    let mut chunk_size = DEFAULT_CHUNK_SIZE;
+    let mut heartbeat_timeout_ms = DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    let mut heartbeat_sweep_ms = DEFAULT_HEARTBEAT_SWEEP_MS;
+    let mut args = normalize_args(args).into_iter();
     while let Some(arg) = args.next() {
-        if arg == DB_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{DB_FLAG} requires a database path"))?;
-            if value.is_empty() {
-                return Err(format!("{DB_FLAG} requires a non-empty database path"));
+        match arg.as_str() {
+            DB_FLAG => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{DB_FLAG} requires a database path"))?;
+                if value.is_empty() {
+                    return Err(format!("{DB_FLAG} requires a non-empty database path"));
+                }
+                db_path = Some(PathBuf::from(value));
             }
-            db_path = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix(DB_INLINE_FLAG) {
-            if value.is_empty() {
-                return Err(format!("{DB_FLAG} requires a non-empty database path"));
+            DEVICE_FLAG => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("{DEVICE_FLAG} requires a device description path"))?;
+                devices.push(PathBuf::from(value));
             }
-            db_path = Some(PathBuf::from(value));
-        } else if arg == DEVICE_FLAG {
-            let value = args
-                .next()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("{DEVICE_FLAG} requires a device description path"))?;
-            devices.push(PathBuf::from(value));
-        } else if arg == DROP_FIRST_ACK_FLAG {
-            drop_first_ack = true;
-        } else if arg.starts_with('-') {
-            return Err(format!("unknown fleet-server option: {arg}"));
-        } else if addr.is_some() {
-            return Err(format!("unexpected fleet-server argument: {arg}"));
-        } else {
-            addr = Some(
-                arg.parse::<SocketAddr>()
-                    .map_err(|error| format!("invalid bind address {arg:?}: {error}"))?,
-            );
+            DROP_FIRST_ACK_FLAG => drop_first_ack = true,
+            OTA_TRUSTED_KEYS_FLAG => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{OTA_TRUSTED_KEYS_FLAG} requires a path"))?;
+                if value.is_empty() {
+                    return Err(format!("{OTA_TRUSTED_KEYS_FLAG} requires a non-empty path"));
+                }
+                ota_trusted_keys = Some(PathBuf::from(value));
+            }
+            OTA_MAX_PACKAGE_BYTES_FLAG => {
+                let value = flag_value(OTA_MAX_PACKAGE_BYTES_FLAG, args.next())?;
+                ota_max_package_bytes = positive_usize(OTA_MAX_PACKAGE_BYTES_FLAG, &value)?;
+            }
+            CHUNK_SIZE_FLAG => {
+                let value = flag_value(CHUNK_SIZE_FLAG, args.next())?;
+                chunk_size = chunk_size_value(&value)?;
+            }
+            HEARTBEAT_TIMEOUT_MS_FLAG => {
+                let value = flag_value(HEARTBEAT_TIMEOUT_MS_FLAG, args.next())?;
+                heartbeat_timeout_ms = positive_u64(HEARTBEAT_TIMEOUT_MS_FLAG, &value)?;
+            }
+            HEARTBEAT_SWEEP_MS_FLAG => {
+                let value = flag_value(HEARTBEAT_SWEEP_MS_FLAG, args.next())?;
+                heartbeat_sweep_ms = positive_u64(HEARTBEAT_SWEEP_MS_FLAG, &value)?;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown fleet-server option: {arg}"));
+            }
+            _ if addr.is_some() => {
+                return Err(format!("unexpected fleet-server argument: {arg}"));
+            }
+            _ => {
+                addr = Some(
+                    arg.parse::<SocketAddr>()
+                        .map_err(|error| format!("invalid bind address {arg:?}: {error}"))?,
+                );
+            }
         }
     }
     let db_path = db_path.or_else(|| {
@@ -1502,6 +2675,11 @@ fn parse_config(
         db_path,
         drop_first_ack,
         devices,
+        ota_trusted_keys,
+        ota_max_package_bytes,
+        chunk_size,
+        heartbeat_timeout_ms,
+        heartbeat_sweep_ms,
     })
 }
 
@@ -1534,12 +2712,28 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // missing directory fails startup immediately with the resolved path.
     let dashboard_dir = resolve_dashboard_dir()?;
     let watches = read_watches(&config.devices)?;
+    let trust_store = match config.ota_trusted_keys.as_deref() {
+        Some(path) => Some(read_trust_store(path)?),
+        None => None,
+    };
+    let ota_enabled = config.ota_enabled();
     let state = match config.db_path {
         Some(path) => FleetState::sqlite(Storage::open(&path)?, config.drop_first_ack),
         None => FleetState::memory(config.drop_first_ack),
     };
     let state = Arc::new(state.watch(watches, now_unix_ms())?);
     let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
+    let ota = Arc::new(OtaState {
+        trust_store: if ota_enabled { trust_store } else { None },
+        storage: if ota_enabled { state.storage() } else { None },
+        max_package_bytes: config.ota_max_package_bytes,
+        chunk_size: config.chunk_size,
+        heartbeat_timeout_ms: i64::try_from(config.heartbeat_timeout_ms).unwrap_or(i64::MAX),
+        heartbeat_sweep_ms: config.heartbeat_sweep_ms,
+        log: Arc::clone(&log),
+        #[cfg(test)]
+        storage_fault: StdMutex::new(None),
+    });
     let listener = TcpListener::bind(addr).await?;
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
     let config_publisher = session.declare_publisher(CONFIG_KEY).await?;
@@ -1560,6 +2754,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let app = Router::new()
         .merge(readings_app)
         .merge(config_app)
+        .merge(ota_router(Arc::clone(&ota)))
         .fallback_service(ServeDir::new(dashboard_dir));
     eprintln!("Fleet HTTP API listening on {}", listener.local_addr()?);
 
@@ -1567,7 +2762,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         result = serve_queries(&session, Arc::clone(&state), &log) => result,
         result = ingest_applied(&session, Arc::clone(&config), Arc::clone(&state), &log) => result,
         result = serve_config_queries(&session, Arc::clone(&config), &log) => result,
+        result = serve_ota_queries(&session, Arc::clone(&ota)) => result,
         () = watch_silence(Arc::clone(&state), &log) => Ok(()),
+        () = sweep_heartbeats(Arc::clone(&ota)) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
 }
@@ -3469,5 +4666,1349 @@ mod tests {
             "resolved root was: {}",
             root.display()
         );
+    }
+
+    const OTA_FIXTURES: &str = "../../bench/fixtures/ota";
+
+    fn ota_fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(OTA_FIXTURES)
+            .join(name)
+    }
+
+    fn ota_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(ota_fixture_path(name)).expect("OTA fixture is readable")
+    }
+
+    fn ota_fixture_sha(name: &str) -> String {
+        sha256_hex(&ota_fixture(name))
+    }
+
+    fn ota_trust_store() -> TrustStore {
+        read_trust_store(&ota_fixture_path("test-trusted-keys.json")).expect("test keys load")
+    }
+
+    fn ota_state_with(
+        dir: &tempfile::TempDir,
+        trust_store: Option<TrustStore>,
+        max_package_bytes: usize,
+        chunk_size: usize,
+        heartbeat_timeout_ms: i64,
+    ) -> (SharedOta, Arc<StdMutex<Vec<String>>>) {
+        let (log, lines) = recording_logger();
+        let storage = Arc::new(StdMutex::new(
+            Storage::open(dir.path().join("fleet.db")).expect("storage opens"),
+        ));
+        let ota = Arc::new(OtaState {
+            trust_store,
+            storage: Some(storage),
+            max_package_bytes,
+            chunk_size,
+            heartbeat_timeout_ms,
+            heartbeat_sweep_ms: 1_000,
+            log,
+            storage_fault: StdMutex::new(None),
+        });
+        (ota, lines)
+    }
+
+    fn enabled_ota_state(dir: &tempfile::TempDir) -> (SharedOta, Arc<StdMutex<Vec<String>>>) {
+        ota_state_with(
+            dir,
+            Some(ota_trust_store()),
+            DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            DEFAULT_CHUNK_SIZE,
+            15_000,
+        )
+    }
+
+    fn ota_state_without_storage(
+        trust_store: Option<TrustStore>,
+    ) -> (SharedOta, Arc<StdMutex<Vec<String>>>) {
+        let (log, lines) = recording_logger();
+        let ota = Arc::new(OtaState {
+            trust_store,
+            storage: None,
+            max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            heartbeat_timeout_ms: 15_000,
+            heartbeat_sweep_ms: 1_000,
+            log,
+            storage_fault: StdMutex::new(None),
+        });
+        (ota, lines)
+    }
+
+    async fn ota_response_json(
+        response: Response,
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let cache_control = response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body is readable");
+        let value = serde_json::from_slice(&body).expect("response body is json");
+        (status, cache_control, value)
+    }
+
+    async fn upload_fixture(ota: &SharedOta, name: &str) -> Response {
+        post_ota_package(State(Arc::clone(ota)), Ok(Bytes::from(ota_fixture(name)))).await
+    }
+
+    fn rollout_request(
+        kind: &str,
+        target: &str,
+        version: u32,
+        sha256: &str,
+        devices: &[&str],
+    ) -> OtaRolloutRequest {
+        OtaRolloutRequest {
+            schema: OTA_SCHEMA,
+            kind: kind.to_string(),
+            target: target.to_string(),
+            version,
+            sha256: sha256.to_string(),
+            devices: devices.iter().map(|device| (*device).to_string()).collect(),
+        }
+    }
+
+    async fn create_rollout(ota: &SharedOta, request: OtaRolloutRequest) -> Response {
+        post_ota_rollout(State(Arc::clone(ota)), Ok(Json(request))).await
+    }
+
+    async fn ota_query(ota: &SharedOta, payload: serde_json::Value) -> serde_json::Value {
+        let bytes = process_ota_query(
+            ota,
+            &serde_json::to_vec(&payload).expect("query serializes"),
+        )
+        .await;
+        serde_json::from_slice(&bytes).expect("query reply is json")
+    }
+
+    async fn heartbeat_query(
+        ota: &SharedOta,
+        device_id: &str,
+        version: u32,
+        sha256: Option<&str>,
+        state: &str,
+        detail: &str,
+    ) -> serde_json::Value {
+        ota_query(
+            ota,
+            serde_json::json!({
+                "schema": 1,
+                "op": "heartbeat",
+                "device_id": device_id,
+                "kind": "pi-os",
+                "target": "pi-gateway",
+                "installed_version": version,
+                "installed_sha256": sha256,
+                "state": state,
+                "detail": detail,
+            }),
+        )
+        .await
+    }
+
+    fn ota_log_lines(lines: &Arc<StdMutex<Vec<String>>>) -> Vec<String> {
+        lines.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn ota_config_defaults_and_flags_parse() {
+        let default = parse_config(Vec::new(), None).unwrap();
+        assert_eq!(default.ota_trusted_keys, None);
+        assert_eq!(default.ota_max_package_bytes, 67_108_864);
+        assert_eq!(default.chunk_size, 16_384);
+        assert_eq!(default.heartbeat_timeout_ms, 15_000);
+        assert_eq!(default.heartbeat_sweep_ms, 1_000);
+        assert!(!default.ota_enabled());
+
+        let flags = [
+            "--ota-trusted-keys",
+            "keys.json",
+            "--ota-max-package-bytes",
+            "1024",
+            "--chunk-size",
+            "65536",
+            "--heartbeat-timeout-ms",
+            "2000",
+            "--heartbeat-sweep-ms",
+            "200",
+        ]
+        .map(str::to_string);
+        let parsed = parse_config(flags, None).unwrap();
+        assert_eq!(parsed.ota_trusted_keys, Some(PathBuf::from("keys.json")));
+        assert_eq!(parsed.ota_max_package_bytes, 1024);
+        assert_eq!(parsed.chunk_size, 65_536);
+        assert_eq!(parsed.heartbeat_timeout_ms, 2_000);
+        assert_eq!(parsed.heartbeat_sweep_ms, 200);
+
+        let inline = [
+            "--db=/tmp/fleet.db",
+            "--ota-trusted-keys=/tmp/keys.json",
+            "--ota-max-package-bytes=4096",
+            "--chunk-size=1",
+            "--heartbeat-timeout-ms=100",
+            "--heartbeat-sweep-ms=10",
+        ]
+        .map(str::to_string);
+        let parsed = parse_config(inline, None).unwrap();
+        assert_eq!(parsed.db_path, Some(PathBuf::from("/tmp/fleet.db")));
+        assert_eq!(
+            parsed.ota_trusted_keys,
+            Some(PathBuf::from("/tmp/keys.json"))
+        );
+        assert_eq!(parsed.ota_max_package_bytes, 4096);
+        assert_eq!(parsed.chunk_size, 1);
+        assert_eq!(parsed.heartbeat_timeout_ms, 100);
+        assert_eq!(parsed.heartbeat_sweep_ms, 10);
+        assert!(parsed.ota_enabled());
+
+        let with_db =
+            parse_config(["--db".to_string(), "/tmp/fleet.db".to_string()], None).unwrap();
+        assert!(!with_db.ota_enabled());
+        let with_keys = parse_config(
+            [
+                "--ota-trusted-keys".to_string(),
+                "/tmp/keys.json".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(!with_keys.ota_enabled());
+    }
+
+    #[test]
+    fn ota_config_rejects_invalid_flag_values() {
+        let bad = [
+            vec!["--chunk-size".to_string(), "0".to_string()],
+            vec!["--chunk-size".to_string(), "65537".to_string()],
+            vec!["--chunk-size".to_string(), "abc".to_string()],
+            vec!["--ota-max-package-bytes".to_string(), "0".to_string()],
+            vec!["--ota-max-package-bytes".to_string(), "abc".to_string()],
+            vec!["--heartbeat-timeout-ms".to_string(), "0".to_string()],
+            vec!["--heartbeat-sweep-ms".to_string(), "0".to_string()],
+            vec!["--ota-trusted-keys".to_string()],
+            vec!["--ota-trusted-keys".to_string(), String::new()],
+            vec!["--ota-trusted-keys=".to_string()],
+            vec!["--chunk-size".to_string()],
+        ];
+        for args in bad {
+            assert!(
+                parse_config(args.clone(), None).is_err(),
+                "args should fail: {args:?}"
+            );
+        }
+        assert!(parse_config(["--chunk-size".to_string(), "65536".to_string()], None).is_ok());
+    }
+
+    #[test]
+    fn read_trust_store_loads_keys_and_rejects_invalid_files() {
+        let store = read_trust_store(&ota_fixture_path("test-trusted-keys.json")).unwrap();
+        assert_eq!(store.len(), 3);
+        assert!(store.contains(1));
+        assert!(store.contains(2));
+        assert!(store.contains(3));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = [
+            ("empty.json", "[]"),
+            ("bad.json", "not json"),
+            (
+                "five.json",
+                concat!(
+                    r#"[{"key_id":1,"public_key":""#,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    r#""},{"key_id":2,"public_key":""#,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    r#""},{"key_id":3,"public_key":""#,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    r#""},{"key_id":4,"public_key":""#,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    r#""},{"key_id":1,"public_key":""#,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    r#""}]"#,
+                ),
+            ),
+        ];
+        for (name, content) in bad {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert!(
+                read_trust_store(&path).is_err(),
+                "{name} should be rejected"
+            );
+        }
+        assert!(read_trust_store(&dir.path().join("missing.json")).is_err());
+    }
+
+    #[tokio::test]
+    async fn ota_package_upload_accepts_valid_and_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let bytes = ota_fixture("pi-os-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+
+        let (status, cache, body) =
+            ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "schema": 1,
+                "sha256": sha,
+                "kind": "pi-os",
+                "target": "pi-gateway",
+                "version": 1,
+                "label": "0.1.0",
+                "size": bytes.len(),
+            })
+        );
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            &format!(
+                "OTA package stored sha256={sha} kind=pi-os target=pi-gateway version=1 label=0.1.0 size={}",
+                bytes.len()
+            )
+        );
+
+        let (status, cache, body) =
+            ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["sha256"], sha);
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            &format!("OTA package duplicate sha256={sha}")
+        );
+
+        let stored = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_package(&sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.bytes, bytes);
+        assert_eq!(stored.meta.version, 1);
+        assert_eq!(stored.meta.size, bytes.len() as u64);
+        assert_eq!(
+            stored.meta.manifest_json,
+            String::from_utf8(Package::parse(&bytes).unwrap().manifest_bytes().to_vec()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ota_package_upload_accepts_stm32_node_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let bytes = ota_fixture("mcu-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+        let (status, _, body) =
+            ota_response_json(upload_fixture(&ota, "mcu-v1.nixyota").await).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["sha256"], sha);
+        assert_eq!(body["kind"], "stm32-node");
+        assert_eq!(body["target"], "stm32f103rb");
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["label"], "0.3.0");
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            &format!(
+                "OTA package stored sha256={sha} kind=stm32-node target=stm32f103rb version=1 label=0.3.0 size={}",
+                bytes.len()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ota_package_upload_rejects_invalid_and_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+
+        let (status, cache, body) =
+            ota_response_json(upload_fixture(&ota, "pi-os-v2-tampered.nixyota").await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["error"], "invalid");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+
+        let garbage = post_ota_package(
+            State(Arc::clone(&ota)),
+            Ok(Bytes::from_static(b"not a package")),
+        )
+        .await;
+        let (status, _, body) = ota_response_json(garbage).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid");
+
+        let small_dir = tempfile::tempdir().unwrap();
+        let (small_ota, _) = ota_state_with(
+            &small_dir,
+            Some(ota_trust_store()),
+            8,
+            DEFAULT_CHUNK_SIZE,
+            15_000,
+        );
+        let bytes = ota_fixture("pi-os-v1.nixyota");
+        assert!(bytes.len() > 8);
+        let (status, _, body) =
+            ota_response_json(post_ota_package(State(small_ota), Ok(Bytes::from(bytes))).await)
+                .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["error"], "too_large");
+
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(0, 1_000)
+            .unwrap();
+        assert!(status.packages.is_empty());
+        assert!(
+            ota_log_lines(&lines)
+                .iter()
+                .all(|line| !line.starts_with("OTA package stored"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ota_package_router_enforces_default_body_limit_with_json_413() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = ota_state_with(
+            &dir,
+            Some(ota_trust_store()),
+            32,
+            DEFAULT_CHUNK_SIZE,
+            15_000,
+        );
+        let app = ota_router(ota);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/ota/packages")
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(vec![0u8; 64]))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let (status, cache, body) = ota_response_json(response).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["error"], "too_large");
+    }
+
+    #[tokio::test]
+    async fn ota_disabled_returns_503_and_empty_status_without_keys_or_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let (no_keys, _) = ota_state_with(
+            &dir,
+            None,
+            DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            DEFAULT_CHUNK_SIZE,
+            15_000,
+        );
+        let (no_db, _) = ota_state_without_storage(Some(ota_trust_store()));
+        for ota in [no_keys, no_db] {
+            assert!(!ota.enabled());
+            let bytes = ota_fixture("pi-os-v1.nixyota");
+            let (status, cache, body) = ota_response_json(
+                post_ota_package(State(Arc::clone(&ota)), Ok(Bytes::from(bytes))).await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(cache.as_deref(), Some("no-store"));
+            assert_eq!(body["schema"], 1);
+            assert_eq!(body["error"], "ota_disabled");
+
+            let request = rollout_request(
+                "pi-os",
+                "pi-gateway",
+                1,
+                &ota_fixture_sha("pi-os-v1.nixyota"),
+                &["pi-gateway-01"],
+            );
+            let (status, _, body) = ota_response_json(
+                post_ota_rollout(State(Arc::clone(&ota)), Ok(Json(request))).await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"], "ota_disabled");
+
+            let (status, cache, body) =
+                ota_response_json(get_ota_status(State(Arc::clone(&ota))).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache.as_deref(), Some("no-store"));
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "schema": 1,
+                    "enabled": false,
+                    "packages": [],
+                    "devices": [],
+                    "rollouts": [],
+                })
+            );
+
+            let reply = ota_query(
+                &ota,
+                serde_json::json!({
+                    "schema": 1,
+                    "op": "chunk",
+                    "sha256": ota_fixture_sha("pi-os-v1.nixyota"),
+                    "offset": 0,
+                }),
+            )
+            .await;
+            assert_eq!(reply["outcome"], "error");
+        }
+    }
+
+    #[tokio::test]
+    async fn ota_rollout_create_existing_busy_unknown_and_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+
+        let request = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            1,
+            &sha1,
+            &["pi-gateway-01", "pi-gateway-02"],
+        );
+        let (status, cache, created) =
+            ota_response_json(create_rollout(&ota, request.clone()).await).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(created["id"], 1);
+        assert_eq!(created["kind"], "pi-os");
+        assert_eq!(created["target"], "pi-gateway");
+        assert_eq!(created["version"], 1);
+        assert_eq!(created["sha256"], sha1);
+        assert_eq!(created["state"], "in_progress");
+        assert_eq!(created["canary"], "pi-gateway-01");
+        assert_eq!(created["devices"][0]["device_id"], "pi-gateway-01");
+        assert_eq!(created["devices"][0]["position"], 0);
+        assert_eq!(created["devices"][0]["state"], "pending");
+        assert_eq!(created["devices"][0]["detail"], "");
+        assert_eq!(created["devices"][1]["device_id"], "pi-gateway-02");
+        assert_eq!(created["devices"][1]["position"], 1);
+        assert!(created["created_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(created["updated_at_ms"], created["created_at_ms"]);
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            &format!(
+                "OTA rollout created id=1 version=1 sha256={sha1} devices=2 canary=pi-gateway-01"
+            )
+        );
+
+        let (status, _, existing) = ota_response_json(create_rollout(&ota, request).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(existing, created);
+        assert_eq!(
+            ota_log_lines(&lines)
+                .iter()
+                .filter(|line| line.starts_with("OTA rollout created"))
+                .count(),
+            1
+        );
+
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v2.nixyota").await).await;
+        let sha2 = ota_fixture_sha("pi-os-v2.nixyota");
+        let busy = rollout_request("pi-os", "pi-gateway", 2, &sha2, &["pi-gateway-01"]);
+        let (status, _, body) = ota_response_json(create_rollout(&ota, busy).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "device_busy");
+
+        let unknown = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            1,
+            &"0".repeat(64),
+            &["pi-gateway-03"],
+        );
+        let (status, _, body) = ota_response_json(create_rollout(&ota, unknown).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "unknown_package");
+
+        let mismatch = rollout_request("pi-os", "pi-gateway", 2, &sha1, &["pi-gateway-03"]);
+        let (status, _, body) = ota_response_json(create_rollout(&ota, mismatch).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid");
+
+        let mut bad_schema = rollout_request("pi-os", "pi-gateway", 1, &sha1, &["pi-gateway-03"]);
+        bad_schema.schema = 2;
+        let (status, _, body) = ota_response_json(create_rollout(&ota, bad_schema).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid");
+
+        for devices in [vec![], vec![""], vec!["a", "a"], vec!["x"; 33]] {
+            let request = OtaRolloutRequest {
+                schema: 1,
+                kind: "pi-os".into(),
+                target: "pi-gateway".into(),
+                version: 1,
+                sha256: sha1.clone(),
+                devices: devices.iter().map(|device| device.to_string()).collect(),
+            };
+            let (status, _, body) = ota_response_json(create_rollout(&ota, request).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "devices {devices:?}");
+            assert_eq!(body["error"], "invalid");
+        }
+        for (kind, target, version, sha256) in [
+            ("bogus", "pi-gateway", 1, sha1.clone()),
+            ("pi-os", "", 1, sha1.clone()),
+            ("pi-os", "pi-gateway", 0, sha1.clone()),
+            ("pi-os", "pi-gateway", 1, "abc".to_string()),
+        ] {
+            let request = rollout_request(kind, target, version, &sha256, &["pi-gateway-03"]);
+            let (status, _, body) = ota_response_json(create_rollout(&ota, request).await).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "request {kind}/{target}/{version}"
+            );
+            assert_eq!(body["error"], "invalid");
+        }
+
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ota_rollout_http_route_rejects_malformed_json_with_400_shape() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = enabled_ota_state(&dir);
+        let app = ota_router(ota);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/ota/rollouts")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{not json"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let (status, cache, body) = ota_response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["error"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn ota_status_shape_and_heartbeat_online_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+        let request = rollout_request("pi-os", "pi-gateway", 1, &sha1, &["pi-gateway-01"]);
+        let (_, _, rollout) = ota_response_json(create_rollout(&ota, request).await).await;
+        let rollout_id = rollout["id"].as_i64().unwrap();
+
+        let reply = heartbeat_query(&ota, "pi-gateway-01", 0, None, "idle", "").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(reply["update"].is_object());
+
+        let state = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        let last = state.devices[0].last_heartbeat_at_ms;
+
+        let (status, cache, body) =
+            ota_response_json(get_ota_status(State(Arc::clone(&ota))).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(
+            body["packages"],
+            serde_json::json!([{
+                "sha256": sha1,
+                "kind": "pi-os",
+                "target": "pi-gateway",
+                "version": 1,
+                "label": "0.1.0",
+                "size": ota_fixture("pi-os-v1.nixyota").len(),
+            }])
+        );
+        assert_eq!(body["devices"][0]["device_id"], "pi-gateway-01");
+        assert_eq!(body["devices"][0]["kind"], "pi-os");
+        assert_eq!(body["devices"][0]["target"], "pi-gateway");
+        assert_eq!(body["devices"][0]["installed_version"], 0);
+        assert!(body["devices"][0]["installed_sha256"].is_null());
+        assert_eq!(body["devices"][0]["state"], "idle");
+        assert_eq!(body["devices"][0]["detail"], "");
+        assert_eq!(body["devices"][0]["last_heartbeat_at_ms"], last);
+        assert_eq!(body["devices"][0]["heartbeat"], "online");
+        assert_eq!(body["rollouts"][0]["id"], rollout_id);
+        assert_eq!(body["rollouts"][0]["state"], "in_progress");
+        assert_eq!(body["rollouts"][0]["canary"], "pi-gateway-01");
+        assert_eq!(body["rollouts"][0]["devices"][0]["state"], "in_progress");
+        assert_eq!(body["rollouts"][0]["devices"][0]["detail"], "");
+
+        let online = build_ota_status(&ota, last + 15_000).await.unwrap();
+        assert_eq!(online.devices[0].heartbeat, "online");
+        let stale = build_ota_status(&ota, last + 15_001).await.unwrap();
+        assert_eq!(stale.devices[0].heartbeat, "stale");
+    }
+
+    #[tokio::test]
+    async fn ota_query_heartbeat_commits_before_reply_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+        let reply =
+            heartbeat_query(&ota, "pi-gateway-01", 1, Some(&sha1), "active", "healthy").await;
+        assert_eq!(
+            reply,
+            serde_json::json!({
+                "schema": 1,
+                "outcome": "accepted",
+                "heartbeat": "online",
+                "update": null,
+            })
+        );
+        // The heartbeat is already committed when the reply bytes exist.
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].device_id, "pi-gateway-01");
+        assert_eq!(status.devices[0].installed_version, 1);
+        assert_eq!(
+            status.devices[0].installed_sha256.as_deref(),
+            Some(sha1.as_str())
+        );
+        assert_eq!(status.devices[0].state, DeviceState::Active);
+        assert_eq!(status.devices[0].detail, "healthy");
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            "OTA heartbeat device=pi-gateway-01 version=1 state=active"
+        );
+    }
+
+    #[tokio::test]
+    async fn ota_query_heartbeat_invalid_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = enabled_ota_state(&dir);
+
+        for payload in [
+            serde_json::json!({"schema": 2, "op": "heartbeat"}),
+            serde_json::json!({"schema": 1, "op": "heartbeat"}),
+            serde_json::json!({"schema": 1, "op": "heartbeat", "device_id": "", "kind": "pi-os", "target": "pi-gateway", "installed_version": 0, "installed_sha256": null, "state": "idle", "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "heartbeat", "device_id": "d", "kind": "bogus", "target": "pi-gateway", "installed_version": 0, "installed_sha256": null, "state": "idle", "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "heartbeat", "device_id": "d", "kind": "pi-os", "target": "", "installed_version": 0, "installed_sha256": null, "state": "idle", "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "heartbeat", "device_id": "d", "kind": "pi-os", "target": "pi-gateway", "installed_version": 0, "installed_sha256": "abc", "state": "idle", "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "heartbeat", "device_id": "d", "kind": "pi-os", "target": "pi-gateway", "installed_version": 0, "installed_sha256": null, "state": "bogus", "detail": ""}),
+        ] {
+            let reply = ota_query(&ota, payload.clone()).await;
+            assert_eq!(reply["schema"], 1);
+            assert_eq!(reply["outcome"], "invalid", "payload {payload}");
+            assert!(
+                reply["detail"]
+                    .as_str()
+                    .is_some_and(|detail| !detail.is_empty())
+            );
+        }
+        let raw = process_ota_query(&ota, b"not json").await;
+        let reply: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(reply["outcome"], "invalid");
+        let reply = ota_query(&ota, serde_json::json!({"schema": 1, "op": "bogus"})).await;
+        assert_eq!(reply["outcome"], "invalid");
+        let reply = ota_query(&ota, serde_json::json!({"op": "heartbeat"})).await;
+        assert_eq!(reply["outcome"], "invalid");
+
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert!(status.devices.is_empty());
+
+        *ota.storage_fault.lock().unwrap() = Some("injected failure".to_string());
+        let reply = heartbeat_query(&ota, "pi-gateway-01", 0, None, "idle", "").await;
+        assert_eq!(reply["schema"], 1);
+        assert_eq!(reply["outcome"], "error");
+        assert_eq!(reply["detail"], "injected failure");
+    }
+
+    #[tokio::test]
+    async fn ota_query_chunk_serves_base64_slices_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = ota_state_with(
+            &dir,
+            Some(ota_trust_store()),
+            DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            16,
+            15_000,
+        );
+        let bytes = ota_fixture("pi-os-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+
+        let reply = ota_query(
+            &ota,
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha.clone(), "offset": 0}),
+        )
+        .await;
+        assert_eq!(reply["schema"], 1);
+        assert_eq!(reply["outcome"], "chunk");
+        assert_eq!(reply["sha256"], sha);
+        assert_eq!(reply["offset"], 0);
+        assert_eq!(reply["total_size"].as_u64(), Some(bytes.len() as u64));
+        let data = BASE64_STANDARD
+            .decode(reply["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, bytes[..16]);
+
+        let last_offset = (bytes.len() - 1) / 16 * 16;
+        let reply = ota_query(
+            &ota,
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha.clone(), "offset": last_offset}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "chunk");
+        let data = BASE64_STANDARD
+            .decode(reply["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, bytes[last_offset..]);
+        assert!(data.len() <= 16);
+
+        let past_end = bytes.len();
+        for payload in [
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha.clone(), "offset": past_end}),
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": "abc", "offset": 0}),
+            serde_json::json!({"schema": 2, "op": "chunk", "sha256": sha.clone(), "offset": 0}),
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha.clone()}),
+        ] {
+            let reply = ota_query(&ota, payload.clone()).await;
+            assert_eq!(reply["outcome"], "invalid", "payload {payload}");
+        }
+        let missing = ota_query(
+            &ota,
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": "0".repeat(64), "offset": 0}),
+        )
+        .await;
+        assert_eq!(missing["outcome"], "not_found");
+
+        *ota.storage_fault.lock().unwrap() = Some("injected failure".to_string());
+        let reply = ota_query(
+            &ota,
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha, "offset": 0}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "error");
+    }
+
+    #[tokio::test]
+    async fn ota_query_delivery_ack_commits_and_applies_rollout_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+        let request = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            1,
+            &sha1,
+            &["pi-gateway-01", "pi-gateway-02"],
+        );
+        let (_, _, rollout) = ota_response_json(create_rollout(&ota, request).await).await;
+        let rollout_id = rollout["id"].as_i64().unwrap();
+
+        let ack = serde_json::json!({
+            "schema": 1,
+            "op": "delivery_ack",
+            "device_id": "pi-gateway-01",
+            "kind": "pi-os",
+            "target": "pi-gateway",
+            "version": 1,
+            "sha256": sha1.clone(),
+            "outcome": "installed",
+            "active_version": 1,
+            "active_sha256": sha1.clone(),
+            "detail": "health check passed",
+        });
+        let reply = ota_query(&ota, ack).await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"schema": 1, "outcome": "accepted"})
+        );
+        // The device and rollout state are committed before the reply exists.
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.devices[0].installed_version, 1);
+        assert_eq!(
+            status.devices[0].installed_sha256.as_deref(),
+            Some(sha1.as_str())
+        );
+        assert_eq!(status.devices[0].state, DeviceState::Active);
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            storage::RolloutDeviceState::Active
+        );
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            "OTA delivery ack device=pi-gateway-01 version=1 outcome=installed"
+        );
+
+        let ack2 = serde_json::json!({
+            "schema": 1,
+            "op": "delivery_ack",
+            "device_id": "pi-gateway-02",
+            "kind": "pi-os",
+            "target": "pi-gateway",
+            "version": 1,
+            "sha256": sha1.clone(),
+            "outcome": "installed",
+            "active_version": 1,
+            "active_sha256": sha1.clone(),
+            "detail": "health check passed",
+        });
+        let reply = ota_query(&ota, ack2).await;
+        assert_eq!(reply["outcome"], "accepted");
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts[0].state, RolloutState::Completed);
+        assert!(
+            ota_log_lines(&lines)
+                .iter()
+                .any(|line| line == &format!("OTA rollout completed id={rollout_id} version=1"))
+        );
+
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v2.nixyota").await).await;
+        let sha2 = ota_fixture_sha("pi-os-v2.nixyota");
+        let request2 = rollout_request("pi-os", "pi-gateway", 2, &sha2, &["pi-gateway-01"]);
+        let (_, _, rollout2) = ota_response_json(create_rollout(&ota, request2).await).await;
+        let rollout2_id = rollout2["id"].as_i64().unwrap();
+        let ack3 = serde_json::json!({
+            "schema": 1,
+            "op": "delivery_ack",
+            "device_id": "pi-gateway-01",
+            "kind": "pi-os",
+            "target": "pi-gateway",
+            "version": 2,
+            "sha256": sha2.clone(),
+            "outcome": "rolled_back",
+            "active_version": 1,
+            "active_sha256": sha1.clone(),
+            "detail": "health check failed",
+        });
+        let reply = ota_query(&ota, ack3).await;
+        assert_eq!(reply["outcome"], "accepted");
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts[1].state, RolloutState::Paused);
+        assert_eq!(status.devices[0].installed_version, 1);
+        assert_eq!(status.devices[0].state, DeviceState::RolledBack);
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!(
+                "OTA rollout paused id={rollout2_id} device=pi-gateway-01 reason=rolled_back"
+            )));
+
+        let bad = ota_query(
+            &ota,
+            serde_json::json!({
+                "schema": 1, "op": "delivery_ack", "device_id": "pi-gateway-01",
+                "kind": "pi-os", "target": "pi-gateway", "version": 1, "sha256": sha1.clone(),
+                "outcome": "bogus", "active_version": 1, "active_sha256": sha1.clone(), "detail": "",
+            }),
+        )
+        .await;
+        assert_eq!(bad["outcome"], "invalid");
+        for payload in [
+            serde_json::json!({"schema": 1, "op": "delivery_ack", "device_id": "", "kind": "pi-os", "target": "pi-gateway", "version": 1, "sha256": sha1.clone(), "outcome": "installed", "active_version": 1, "active_sha256": sha1.clone(), "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "delivery_ack", "device_id": "d", "kind": "pi-os", "target": "pi-gateway", "version": 0, "sha256": sha1.clone(), "outcome": "installed", "active_version": 1, "active_sha256": sha1.clone(), "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "delivery_ack", "device_id": "d", "kind": "pi-os", "target": "pi-gateway", "version": 1, "sha256": "abc", "outcome": "installed", "active_version": 1, "active_sha256": sha1.clone(), "detail": ""}),
+            serde_json::json!({"schema": 1, "op": "delivery_ack", "device_id": "d", "kind": "pi-os", "target": "pi-gateway", "version": 1, "sha256": sha1.clone(), "outcome": "installed", "active_version": 1, "active_sha256": "abc", "detail": ""}),
+        ] {
+            let reply = ota_query(&ota, payload.clone()).await;
+            assert_eq!(reply["outcome"], "invalid", "payload {payload}");
+        }
+        *ota.storage_fault.lock().unwrap() = Some("injected failure".to_string());
+        let reply = ota_query(
+            &ota,
+            serde_json::json!({
+                "schema": 1, "op": "delivery_ack", "device_id": "pi-gateway-01",
+                "kind": "pi-os", "target": "pi-gateway", "version": 2, "sha256": sha2,
+                "outcome": "failed", "active_version": 1, "active_sha256": sha1,
+                "detail": "failed",
+            }),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "error");
+    }
+
+    #[tokio::test]
+    async fn ota_canary_gating_pause_and_completion_through_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let v1_bytes = ota_fixture("pi-os-v1.nixyota");
+        let sha1 = sha256_hex(&v1_bytes);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let request = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            1,
+            &sha1,
+            &["pi-gateway-01", "pi-gateway-02"],
+        );
+        let (_, _, rollout) = ota_response_json(create_rollout(&ota, request).await).await;
+        let rollout_id = rollout["id"].as_i64().unwrap();
+
+        // A non-canary device is not offered the package before the canary is active.
+        let reply = heartbeat_query(&ota, "pi-gateway-02", 0, None, "idle", "").await;
+        assert!(reply["update"].is_null());
+
+        let reply = heartbeat_query(&ota, "pi-gateway-01", 0, None, "idle", "").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert_eq!(
+            reply["update"],
+            serde_json::json!({
+                "sha256": sha1,
+                "kind": "pi-os",
+                "target": "pi-gateway",
+                "version": 1,
+                "label": "0.1.0",
+                "size": v1_bytes.len(),
+                "chunk_size": DEFAULT_CHUNK_SIZE,
+            })
+        );
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!("OTA update offered device=pi-gateway-01 version=1 sha256={sha1}")));
+
+        // The canary is in progress, not yet active: still no offer for the peer.
+        let reply = heartbeat_query(&ota, "pi-gateway-02", 0, None, "idle", "").await;
+        assert!(reply["update"].is_null());
+
+        let reply =
+            heartbeat_query(&ota, "pi-gateway-01", 1, Some(&sha1), "active", "healthy").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(reply["update"].is_null());
+
+        let reply = heartbeat_query(&ota, "pi-gateway-02", 0, None, "idle", "").await;
+        assert_eq!(
+            reply["update"]["sha256"], sha1,
+            "the peer is offered once the canary is active"
+        );
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!("OTA update offered device=pi-gateway-02 version=1 sha256={sha1}")));
+
+        let reply =
+            heartbeat_query(&ota, "pi-gateway-02", 1, Some(&sha1), "active", "healthy").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(reply["update"].is_null());
+        assert!(
+            ota_log_lines(&lines)
+                .iter()
+                .any(|line| line == &format!("OTA rollout completed id={rollout_id} version=1"))
+        );
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts[0].state, RolloutState::Completed);
+        assert!(
+            status.rollouts[0]
+                .devices
+                .iter()
+                .all(|device| device.state == storage::RolloutDeviceState::Active)
+        );
+
+        // A rolled_back report pauses the rollout and stops further offers.
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v2.nixyota").await).await;
+        let sha2 = ota_fixture_sha("pi-os-v2.nixyota");
+        let request2 = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            2,
+            &sha2,
+            &["pi-gateway-01", "pi-gateway-02"],
+        );
+        let (_, _, rollout2) = ota_response_json(create_rollout(&ota, request2).await).await;
+        let rollout2_id = rollout2["id"].as_i64().unwrap();
+        let reply = heartbeat_query(&ota, "pi-gateway-01", 1, Some(&sha1), "idle", "").await;
+        assert_eq!(reply["update"]["sha256"], sha2);
+        let reply = heartbeat_query(
+            &ota,
+            "pi-gateway-01",
+            1,
+            Some(&sha1),
+            "rolled_back",
+            "health_check_failed",
+        )
+        .await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(reply["update"].is_null());
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!(
+                "OTA rollout paused id={rollout2_id} device=pi-gateway-01 reason=rolled_back"
+            )));
+        let reply = heartbeat_query(&ota, "pi-gateway-02", 1, Some(&sha1), "idle", "").await;
+        assert!(reply["update"].is_null());
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts[1].state, RolloutState::Paused);
+
+        // A failed report pauses another rollout with reason=failed.
+        let request3 = rollout_request("pi-os", "pi-gateway", 2, &sha2, &["pi-gateway-02"]);
+        let (_, _, rollout3) = ota_response_json(create_rollout(&ota, request3).await).await;
+        let rollout3_id = rollout3["id"].as_i64().unwrap();
+        let reply = heartbeat_query(&ota, "pi-gateway-02", 1, Some(&sha1), "idle", "").await;
+        assert_eq!(reply["update"]["sha256"], sha2);
+        let reply =
+            heartbeat_query(&ota, "pi-gateway-02", 1, Some(&sha1), "failed", "rejected").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!("OTA rollout paused id={rollout3_id} device=pi-gateway-02 reason=failed")));
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 15_000)
+            .unwrap();
+        assert_eq!(status.rollouts[2].state, RolloutState::Paused);
+    }
+
+    #[tokio::test]
+    async fn ota_sweep_logs_stale_paused_and_recovered_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = ota_state_with(
+            &dir,
+            Some(ota_trust_store()),
+            DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            16,
+            1_000,
+        );
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let request = rollout_request(
+            "pi-os",
+            "pi-gateway",
+            1,
+            &sha1,
+            &["pi-gateway-01", "pi-gateway-02"],
+        );
+        let (_, _, rollout) = ota_response_json(create_rollout(&ota, request).await).await;
+        let rollout_id = rollout["id"].as_i64().unwrap();
+        let _ = heartbeat_query(&ota, "pi-gateway-01", 0, None, "idle", "").await;
+        let _ = heartbeat_query(&ota, "pi-gateway-02", 0, None, "idle", "").await;
+
+        let now = now_unix_ms() + 5_000;
+        sweep_once(&ota, now).await;
+        let logged = ota_log_lines(&lines);
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.starts_with("OTA heartbeat stale device=pi-gateway-01 age_ms=")),
+            "logged: {logged:?}"
+        );
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.starts_with("OTA heartbeat stale device=pi-gateway-02 age_ms=")),
+            "logged: {logged:?}"
+        );
+        assert!(logged.iter().any(|line| line
+            == &format!(
+                "OTA rollout paused id={rollout_id} device=pi-gateway-01 reason=heartbeat_stale"
+            )));
+        let stale_status = build_ota_status(&ota, now).await.unwrap();
+        assert_eq!(stale_status.rollouts[0].state, "paused");
+        assert!(
+            stale_status
+                .devices
+                .iter()
+                .all(|device| device.heartbeat == "stale")
+        );
+
+        // A second sweep does not repeat transitions.
+        let count = logged.len();
+        sweep_once(&ota, now + 1_000).await;
+        assert_eq!(ota_log_lines(&lines).len(), count);
+
+        // A fresh heartbeat clears the stale flag and logs recovery.
+        let reply =
+            heartbeat_query(&ota, "pi-gateway-01", 1, Some(&sha1), "active", "healthy").await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert_eq!(
+            ota_log_lines(&lines).last().unwrap(),
+            "OTA heartbeat recovered device=pi-gateway-01"
+        );
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(now_unix_ms(), 1_000)
+            .unwrap();
+        assert_eq!(
+            status.devices[0].heartbeat,
+            storage::HeartbeatHealth::Online
+        );
+
+        // A rollout created for an already-stale device is paused on the next sweep.
+        let _ = heartbeat_query(&ota, "pi-gateway-03", 0, None, "idle", "").await;
+        let stale_at = now_unix_ms() + 5_000;
+        sweep_once(&ota, stale_at).await;
+        assert!(
+            ota_log_lines(&lines)
+                .iter()
+                .any(|line| line.starts_with("OTA heartbeat stale device=pi-gateway-03 age_ms="))
+        );
+        let request3 = rollout_request("pi-os", "pi-gateway", 1, &sha1, &["pi-gateway-03"]);
+        let (_, _, rollout3) = ota_response_json(create_rollout(&ota, request3).await).await;
+        let rollout3_id = rollout3["id"].as_i64().unwrap();
+        sweep_once(&ota, stale_at + 1_000).await;
+        assert!(ota_log_lines(&lines).iter().any(|line| line
+            == &format!(
+                "OTA rollout paused id={rollout3_id} device=pi-gateway-03 reason=heartbeat_stale"
+            )));
+        let status = ota
+            .storage
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ota_status(stale_at + 1_000, 1_000)
+            .unwrap();
+        let paused = status
+            .rollouts
+            .iter()
+            .find(|rollout| rollout.id == rollout3_id)
+            .expect("rollout 3 exists");
+        assert_eq!(paused.state, RolloutState::Paused);
+    }
+
+    #[tokio::test]
+    async fn ota_state_persists_packages_rollouts_and_devices_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let sha1 = ota_fixture_sha("pi-os-v1.nixyota");
+        let bytes = ota_fixture("pi-os-v1.nixyota");
+        let rollout_id;
+        {
+            let (log, _lines) = recording_logger();
+            let storage = Arc::new(StdMutex::new(Storage::open(&path).unwrap()));
+            let ota = Arc::new(OtaState {
+                trust_store: Some(ota_trust_store()),
+                storage: Some(storage),
+                max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                heartbeat_timeout_ms: 15_000,
+                heartbeat_sweep_ms: 1_000,
+                log,
+                storage_fault: StdMutex::new(None),
+            });
+            let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+            let request = rollout_request("pi-os", "pi-gateway", 1, &sha1, &["pi-gateway-01"]);
+            let (_, _, rollout) = ota_response_json(create_rollout(&ota, request).await).await;
+            rollout_id = rollout["id"].as_i64().unwrap();
+            let _ = heartbeat_query(&ota, "pi-gateway-01", 0, None, "idle", "").await;
+        }
+
+        let (log, _lines) = recording_logger();
+        let storage = Arc::new(StdMutex::new(Storage::open(&path).unwrap()));
+        let ota = Arc::new(OtaState {
+            trust_store: Some(ota_trust_store()),
+            storage: Some(storage),
+            max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            heartbeat_timeout_ms: 15_000,
+            heartbeat_sweep_ms: 1_000,
+            log,
+            storage_fault: StdMutex::new(None),
+        });
+        let (status, _, body) =
+            ota_response_json(get_ota_status(State(Arc::clone(&ota))).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["packages"][0]["sha256"], sha1);
+        assert_eq!(body["rollouts"][0]["id"], rollout_id);
+        assert_eq!(body["rollouts"][0]["devices"][0]["state"], "in_progress");
+        assert_eq!(body["devices"][0]["device_id"], "pi-gateway-01");
+
+        let reply = ota_query(
+            &ota,
+            serde_json::json!({"schema": 1, "op": "chunk", "sha256": sha1, "offset": 0}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "chunk");
+        let data = BASE64_STANDARD
+            .decode(reply["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, bytes);
     }
 }
