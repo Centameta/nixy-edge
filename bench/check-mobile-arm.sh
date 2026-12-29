@@ -14,6 +14,12 @@ compiler=aarch64-linux-gnu-gcc
 emulator=qemu-aarch64
 sysroot=/usr/aarch64-linux-gnu
 
+for dist in apps/dashboard/dist apps/mobile-ui/dist; do
+    if [[ ! -f "$dist/index.html" ]]; then
+        echo "Build $dist first: (cd ${dist%/dist} && trunk build --locked)" >&2
+        exit 1
+    fi
+done
 for tool in "$compiler" "$emulator"; do
     if ! command -v "$tool" >/dev/null; then
         echo "Missing $tool: apt-get install qemu-user gcc-aarch64-linux-gnu" >&2
