@@ -65,7 +65,9 @@ gateway does not configure termios.
 - **Input:** bytes are split on `\n` and each complete line (which must end in
   `\r\n`) is decoded with `wire_protocol::decode_uart_line`. `TELEMETRY` lines
   go through the same spool commit path as Zenoh samples and log the identical
-  `Spooled`, `Duplicate`, `Evicted`, and `Spool rejected` lines. `APPLIED`
+  `Spooled`, `Duplicate`, `Evicted`, and `Spool rejected` lines. Each telemetry
+  line keeps the UTC time the reader got it from the field link, so a slow
+  spool or uplink step does not make it look late to fault detection. `APPLIED`
   lines are published on `bench/nodes/config-applied` and logged
   `Applied config from field link node=<32 hex> revision=<n>`. Invalid,
   overlong, or unexpected lines are logged

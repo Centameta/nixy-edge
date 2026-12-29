@@ -21,7 +21,7 @@ use wire_protocol::{
     encode_uart_line,
 };
 
-use crate::Logger;
+use crate::{Logger, now_unix_ms};
 
 /// Delay between field-link open or read attempts after a failure or EOF.
 pub const RECONNECT_DELAY: Duration = Duration::from_millis(500);
@@ -38,8 +38,9 @@ pub struct FieldLinkPaths {
 /// A message decoded from a field-link input line that the gateway forwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inbound {
-    /// A version-1 telemetry wire frame to commit through the gateway spool.
-    Telemetry(Vec<u8>),
+    /// A version-1 telemetry wire frame to commit through the gateway spool,
+    /// with the Unix milliseconds at which the field link received it.
+    Telemetry { frame: Vec<u8>, received_at_ms: i64 },
     /// Configuration applied by a node on the field link.
     AppliedConfig(ReportingConfig),
 }
@@ -118,17 +119,21 @@ impl LineFramer {
     }
 }
 
-/// Decodes one complete input line (including its trailing `\r\n`).
+/// Decodes one complete input line (including its trailing `\r\n`), received
+/// at `received_at_ms` Unix milliseconds.
 ///
-/// `Telemetry` is re-encoded into its version-1 wire frame for the spool;
-/// `AppliedConfig` is forwarded as-is. Other message variants and decoder
-/// errors become [`LineOutcome::Invalid`].
-pub fn decode_input_line(line: &[u8]) -> LineOutcome {
+/// `Telemetry` is re-encoded into its version-1 wire frame for the spool and
+/// keeps the receipt time; `AppliedConfig` is forwarded as-is. Other message
+/// variants and decoder errors become [`LineOutcome::Invalid`].
+pub fn decode_input_line(line: &[u8], received_at_ms: i64) -> LineOutcome {
     match decode_uart_line(line) {
         Ok(Message::Telemetry(reading)) => {
             let mut buffer = [0u8; 64];
             match encode(&Message::Telemetry(reading), &mut buffer) {
-                Ok(frame) => LineOutcome::Inbound(Inbound::Telemetry(frame.to_vec())),
+                Ok(frame) => LineOutcome::Inbound(Inbound::Telemetry {
+                    frame: frame.to_vec(),
+                    received_at_ms,
+                }),
                 Err(error) => LineOutcome::Invalid(error.to_string()),
             }
         }
@@ -234,9 +239,12 @@ pub fn reader_loop<R, F>(
                     break;
                 }
             };
+            // Stamp when the bytes were read, not when the single gateway
+            // loop gets to the event after a slow spool or uplink step.
+            let received_at_ms = now_unix_ms();
             for framed in framer.push(&buffer[..read]) {
                 let outcome = match framed {
-                    FramedLine::Line(line) => decode_input_line(&line),
+                    FramedLine::Line(line) => decode_input_line(&line, received_at_ms),
                     FramedLine::TooLong(len) => {
                         LineOutcome::Invalid(UartLineError::LineTooLong(len).to_string())
                     }
@@ -398,8 +406,10 @@ mod tests {
 
     #[test]
     fn decodes_golden_telemetry_line_into_its_wire_frame() {
-        let LineOutcome::Inbound(Inbound::Telemetry(frame)) =
-            decode_input_line(GOLDEN_TELEMETRY_LINE)
+        let LineOutcome::Inbound(Inbound::Telemetry {
+            frame,
+            received_at_ms,
+        }) = decode_input_line(GOLDEN_TELEMETRY_LINE, 1_700_000_000_123)
         else {
             panic!("golden telemetry line should decode to telemetry");
         };
@@ -413,12 +423,13 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(frame, expected);
+        assert_eq!(received_at_ms, 1_700_000_000_123);
     }
 
     #[test]
     fn decodes_golden_applied_line_into_applied_config() {
         assert_eq!(
-            decode_input_line(GOLDEN_APPLIED_LINE),
+            decode_input_line(GOLDEN_APPLIED_LINE, 1),
             LineOutcome::Inbound(Inbound::AppliedConfig(golden_config()))
         );
     }
@@ -426,15 +437,15 @@ mod tests {
     #[test]
     fn rejects_invalid_and_unexpected_lines_with_reasons() {
         assert_eq!(
-            decode_input_line(b"bogus\r\n"),
+            decode_input_line(b"bogus\r\n", 1),
             LineOutcome::Invalid("unknown UART line kind".to_string())
         );
         assert_eq!(
-            decode_input_line(b"TELEMETRY 0100\n"),
+            decode_input_line(b"TELEMETRY 0100\n", 1),
             LineOutcome::Invalid("UART line does not end with \\r\\n".to_string())
         );
         assert_eq!(
-            decode_input_line(GOLDEN_CONFIG_LINE),
+            decode_input_line(GOLDEN_CONFIG_LINE, 1),
             LineOutcome::Invalid("unexpected CONFIG line on field link input".to_string())
         );
 
@@ -445,7 +456,7 @@ mod tests {
         });
         let line = encode_uart_line(&ack, &mut ack_buffer).unwrap();
         assert_eq!(
-            decode_input_line(line),
+            decode_input_line(line, 1),
             LineOutcome::Invalid("unexpected ACK line on field link input".to_string())
         );
     }
@@ -479,7 +490,11 @@ mod tests {
             },
         );
         assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], Inbound::Telemetry(_)));
+        assert!(matches!(&events[0], Inbound::Telemetry { .. }));
+        let Inbound::Telemetry { received_at_ms, .. } = &events[0] else {
+            unreachable!("checked above");
+        };
+        assert!(*received_at_ms > 0);
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 3, "lines were: {lines:?}");
         assert_eq!(lines[0], "Field link open /dev/field-link");
@@ -520,7 +535,7 @@ mod tests {
             },
         );
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], Inbound::Telemetry(_)));
+        assert!(matches!(&events[0], Inbound::Telemetry { .. }));
         assert_eq!(events[1], Inbound::AppliedConfig(golden_config()));
         assert_eq!(
             *lines.lock().unwrap(),

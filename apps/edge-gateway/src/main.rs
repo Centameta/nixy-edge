@@ -385,7 +385,16 @@ impl Gateway {
 
     /// Decodes a node frame, commits it to the spool, and logs the outcome.
     async fn spool_frame(&mut self, frame: &[u8]) -> Result<(), SpoolError> {
-        let received_at_ms = now_unix_ms();
+        self.spool_frame_at(frame, now_unix_ms()).await
+    }
+
+    /// Decodes a node frame received at `received_at_ms`, commits it to the
+    /// spool, and logs the outcome.
+    async fn spool_frame_at(
+        &mut self,
+        frame: &[u8],
+        received_at_ms: i64,
+    ) -> Result<(), SpoolError> {
         match decode(frame) {
             Ok(Message::Telemetry(reading)) => {
                 let committed_at_ms = now_unix_ms();
@@ -707,7 +716,10 @@ async fn handle_inbound(
     inbound: Inbound,
 ) -> Result<(), SpoolError> {
     match inbound {
-        Inbound::Telemetry(frame) => gateway.spool_frame(&frame).await?,
+        Inbound::Telemetry {
+            frame,
+            received_at_ms,
+        } => gateway.spool_frame_at(&frame, received_at_ms).await?,
         Inbound::AppliedConfig(config) => {
             let mut buffer = [0u8; 64];
             let message = Message::AppliedConfig(config);
@@ -1630,7 +1642,10 @@ mod tests {
         let (mut gateway, lines) = gateway(&dir, 10).await;
         let applied = RecordingAppliedConfig::default();
         let line = b"TELEMETRY 010002020202020202020202020202020202000000000000000000000000000000019c31\r\n";
-        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+        let received_at_ms = 1_700_000_000_123;
+        let field_link::LineOutcome::Inbound(inbound) =
+            field_link::decode_input_line(line, received_at_ms)
+        else {
             panic!("golden telemetry line should decode");
         };
 
@@ -1642,6 +1657,7 @@ mod tests {
         let row = gateway.spool.next_pending().await.unwrap().unwrap();
         assert_eq!(row.node_id, [2; 16]);
         assert_eq!(row.record_id, 1_u128.to_be_bytes());
+        assert_eq!(row.received_at_ms, received_at_ms);
         assert_eq!(
             row.payload,
             hex_decode("010002020202020202020202020202020202000000000000000000000000000000019c31")
@@ -1657,7 +1673,8 @@ mod tests {
         assert!(applied.published().is_empty());
 
         // A repeated line keeps the original row and logs a duplicate.
-        let field_link::LineOutcome::Inbound(duplicate) = field_link::decode_input_line(line)
+        let field_link::LineOutcome::Inbound(duplicate) =
+            field_link::decode_input_line(line, received_at_ms + 50)
         else {
             panic!("golden telemetry line should decode");
         };
@@ -1681,7 +1698,8 @@ mod tests {
         let (mut gateway, lines) = gateway(&dir, 10).await;
         let applied = RecordingAppliedConfig::default();
         let line = b"APPLIED 010202020202020202020202020202020202010a\r\n";
-        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line, 1)
+        else {
             panic!("golden applied line should decode");
         };
 
@@ -1712,7 +1730,8 @@ mod tests {
             ..RecordingAppliedConfig::default()
         };
         let line = b"APPLIED 010202020202020202020202020202020202010a\r\n";
-        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line) else {
+        let field_link::LineOutcome::Inbound(inbound) = field_link::decode_input_line(line, 1)
+        else {
             panic!("golden applied line should decode");
         };
 
