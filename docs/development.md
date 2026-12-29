@@ -191,7 +191,7 @@ first of `google-chrome` and `chromium` on the `PATH`.
 
 `bash bench/check-mobile-arm.sh` repeats the gateway, dedupe and config checks
 below with `mobile-gateway` built for 64-bit ARM and run under QEMU. It emulates
-the processor, not Android. It needs `qemu-user-static`,
+the processor, not Android. It needs `qemu-user`,
 `gcc-aarch64-linux-gnu`, `rustup`, and the built `apps/mobile-ui/dist`. To run
 one of those checks with another build of the gateway, set `MOBILE_GATEWAY_BIN`
 to a program that starts it.
