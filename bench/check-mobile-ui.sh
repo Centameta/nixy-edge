@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Renders the built mobile PWA in a headless browser from fixture API responses
-# and checks the local plot, queue counts, config view, manifest, and service
-# worker marker.
+# and checks the local plot, queue counts, config view, OTA updates view,
+# manifest, and service worker marker.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -72,6 +72,9 @@ require_element config-requested div 'revision 2 ·' rejected_stale
 require_element config-desired div 'revision 3 ·'
 require_element config-applied div 'revision 1 ·'
 
+require_element ota-packages div '4f6b3095f5f3' pi-os pi-gateway 'version 2' 'version 3'
+require_element ota-deliveries div pi-gateway-01 'version 2' installed reported 'version 3' rolled_back unreported
+
 manifest_re='<link[^>]*rel="manifest"[^>]*href="/manifest.webmanifest"|<link[^>]*href="/manifest.webmanifest"[^>]*rel="manifest"'
 if [[ ! "$page" =~ $manifest_re ]]; then
     printf 'The mobile UI does not link /manifest.webmanifest:\n%s\n' "$page" >&2
@@ -83,4 +86,4 @@ if [[ "$page" != *'data-sw="registered"'* ]]; then
     exit 1
 fi
 
-echo "Mobile UI check passed: latest reading 24.15 °C, chart, pending count, config revisions, manifest, and service worker rendered"
+echo "Mobile UI check passed: latest reading 24.15 °C, chart, pending count, config revisions, OTA packages and deliveries, manifest, and service worker rendered"

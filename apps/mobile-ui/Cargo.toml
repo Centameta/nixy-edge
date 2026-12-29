@@ -28,7 +28,7 @@ gloo-timers = { version = "0.3", features = ["futures"], optional = true }
 hex = { version = "0.4", optional = true }
 leptos = { version = "0.8", default-features = false, features = ["csr"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-web-sys = { version = "0.3", features = ["Event", "SubmitEvent"], optional = true }
+web-sys = { version = "0.3", features = ["Event", "File", "FileList", "HtmlInputElement", "SubmitEvent"], optional = true }
 wire-protocol = { workspace = true, optional = true }
 
 [lints]

@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "enabled": true,
+  "packages": [
+    {
+      "sha256": "4f6b3095f5f33d9aad0d1511a51d0d6fc134ac137128c1956357c7df93a82829",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 2,
+      "label": "Pi OS 2",
+      "size": 926,
+      "stored_at_ms": 1798427990000
+    },
+    {
+      "sha256": "211eb4bad6699d11af123027c3375cdaca35df1be35a838ded6f42773c888687",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 3,
+      "label": "Pi OS 3 bad health",
+      "size": 931,
+      "stored_at_ms": 1798428090000
+    }
+  ],
+  "deliveries": [
+    {
+      "id": 1,
+      "device_id": "pi-gateway-01",
+      "sha256": "4f6b3095f5f33d9aad0d1511a51d0d6fc134ac137128c1956357c7df93a82829",
+      "version": 2,
+      "state": "installed",
+      "detail": "health check passed",
+      "active_version": 2,
+      "created_at_ms": 1798428000000,
+      "updated_at_ms": 1798428012000,
+      "reported": true
+    },
+    {
+      "id": 2,
+      "device_id": "pi-gateway-01",
+      "sha256": "211eb4bad6699d11af123027c3375cdaca35df1be35a838ded6f42773c888687",
+      "version": 3,
+      "state": "rolled_back",
+      "detail": "health check failed",
+      "active_version": 2,
+      "created_at_ms": 1798428100000,
+      "updated_at_ms": 1798428120000,
+      "reported": false
+    }
+  ]
+}
