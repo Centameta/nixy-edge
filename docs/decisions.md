@@ -202,11 +202,10 @@ outside the six in §7.3.3.
 
 ## 10. 2×3 browser Live Preview: LabWired-first, Leptos + Rust + WASM
 
-This section mirrors `decisions.jsonl` line 14 (`t_20261223_2x3_showcase`,
-superseding `t_75b05d60`, `t_ee4a1157`, and `t_2992d12f` as the default path);
-the JSONL log is append-only and already contains that decision. The design
-doc lives in
-`Hermes/reference/2026-12-23-centameta-2x3-browser-showcase-design.md`;
+This section mirrors decision `t_20261223_2x3_showcase` (superseding
+`t_75b05d60`, `t_ee4a1157`, and `t_2992d12f` as the default path) in
+Centameta's append-only decision log. The design note of Dec 23, 2026 is kept
+outside this repository;
 [`docs/playground.md`](playground.md) §2, §4, and §6 carry the full plan and
 the verified LabWired facts.
 

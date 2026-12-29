@@ -47,7 +47,7 @@ It does not expand the platform (see [Out of scope](#7-out-of-scope)).
 
 Container: Linux, `cargo`/`rustc` 1.98.1, `CARGO_HOME=/usr/local/cargo`, C
 compiler at `/usr/bin/cc`, `https://index.crates.io` reachable. Probes ran in
-scratch crates outside the repository (`/opt/data/cache/scratch/dep-probe*`)
+scratch crates outside the repository (`/tmp/scratch/dep-probe*`)
 and are not part of any commit.
 
 | Crate | Release / license | Build result | Functional probe |
@@ -489,10 +489,10 @@ after the previous card is done. Every card keeps `main` green and updates
 - Commands: `bash bench/check-replay.sh`,
   `bash bench/check.sh --dashboard`, `bash bench/check-controller.sh`.
 
-Companion card (agent_tracker, parent M1-5): add
+Companion card (task tracker, parent M1-5): add
 `"bench-replay|bash bench/check-replay.sh"` to `helpers/scripts/ci_local.sh`
 so local CI parity mirrors the new `ci.yml` step; verify with `bash -n` and
-`/opt/dev-venv/bin/python -m pytest helpers/scripts/tests -q`.
+`python3 -m pytest helpers/scripts/tests -q`.
 
 ## 6. Out of scope
 

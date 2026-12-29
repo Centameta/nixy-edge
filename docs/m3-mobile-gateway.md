@@ -644,7 +644,7 @@ finds.
     and `bash bench/check-mobile-config.sh` after the existing bench checks.
   - `ci-changes.sh` needs no edit: `apps/mobile-gateway/*` and
     `apps/mobile-ui/*` fall through to `code=true` (only `*.md` is skipped).
-- Companion `agent_tracker` card adds the four new bench steps to
+- Companion task-tracker card adds the four new bench steps to
   `helpers/scripts/ci_local.sh` so local CI parity mirrors `ci.yml`.
 - Time budget: each new bench check is ~10–20 s at 100–200 ms intervals;
   keep record totals under the 128-reading `/readings` window and use
@@ -974,14 +974,14 @@ phone hardware.
 - Commands: `bash bench/check-mobile-config.sh`,
   `bash bench/check-config.sh`, `bash bench/check-replay.sh`.
 
-Companion card (`agent_tracker`, parent M3-12): add
+Companion card (task tracker, parent M3-12): add
 `"bench-mobile-ui|bash bench/check-mobile-ui.sh"`,
 `"bench-mobile-gateway|bash bench/check-mobile-gateway.sh"`,
 `"bench-mobile-dedupe|bash bench/check-mobile-dedupe.sh"`, and
 `"bench-mobile-config|bash bench/check-mobile-config.sh"` to `STEPS` in
 `helpers/scripts/ci_local.sh` in the same order as `ci.yml`, and verify with
 `bash -n`, shellcheck, `--list`, and
-`/opt/dev-venv/bin/python -m pytest helpers/scripts/tests -q`.
+`python3 -m pytest helpers/scripts/tests -q`.
 
 ### M3-13 — docs close-out for the M3 container slices (container-verifiable)
 
@@ -1120,4 +1120,4 @@ M3-H1 is split in two, so that the phone work does not wait for the Pi.
 | `hosts/mobile/README.md` | New placeholder; needs the M3-H1/M3-H2 physical procedures and evidence sections | M3-13 (placeholder), M3-H1, M3-H2 (physical) |
 | `apps/mobile-gateway/README.md`, `apps/mobile-ui/README.md` | New component READMEs (flags, store, API, PWA) | M3-4..M3-8, M3-13 |
 | `apps/edge-gateway/README.md` | No drift (Pi spool unchanged) | — |
-| `.github/workflows/ci.yml` + `agent_tracker/helpers/scripts/ci_local.sh` | Four new bench checks and the `mobile-ui` Trunk build/clippy need CI and local-parity entries | M3-9..M3-12; companion agent_tracker card |
+| `.github/workflows/ci.yml` + the task tracker's `ci_local.sh` | Four new bench checks and the `mobile-ui` Trunk build/clippy need CI and local-parity entries | M3-9..M3-12; companion task-tracker card |

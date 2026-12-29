@@ -1247,7 +1247,7 @@ finds.
   - `ci-changes.sh` needs no edit: `crates/ota/*`, `apps/ota-agent/*`,
     `firmware/stm32-bootloader/*` fall through to `code=true`; only `*.md`
     is skipped.
-- Companion `agent_tracker` card adds the four new bench steps to
+- Companion task-tracker card adds the four new bench steps to
   `helpers/scripts/ci_local.sh` in `ci.yml` order so local CI parity mirrors
   the workflow.
 - Time budget: the new bench checks are ~10–25 s each (tiny packages, 100 ms
@@ -1674,14 +1674,14 @@ M4-H2, and M4-H3 are **hardware-gated** and are created blocked
   `(cd apps/dashboard && trunk build --locked)`,
   `bash bench/check-ota-agent.sh`, `bash bench/check-ota-mcu.sh`.
 
-Companion card (`agent_tracker`, parent M4-13): add
+Companion card (task tracker, parent M4-13): add
 `"bench-ota-agent|bash bench/check-ota-agent.sh"`,
 `"bench-ota-rollout|bash bench/check-ota-rollout.sh"`,
 `"bench-mobile-ota|bash bench/check-mobile-ota.sh"`, and
 `"bench-ota-mcu|bash bench/check-ota-mcu.sh"` to `STEPS` in
 `helpers/scripts/ci_local.sh` in the same order as `ci.yml`, and verify with
 `bash -n`, shellcheck, `--list`, and
-`/opt/dev-venv/bin/python -m pytest helpers/scripts/tests -q`.
+`python3 -m pytest helpers/scripts/tests -q`.
 
 ### M4-H1 — Pi OS/host bundle install, rollback, and power loss on a real Pi (hardware-gated)
 
@@ -1843,4 +1843,4 @@ Companion card (`agent_tracker`, parent M4-13): add
 | `hosts/rpi/README.md` | Placeholder; needs OTA root/systemd deployment notes and the M4-H1 physical evidence section | M4-14 (placeholder/pointers), M4-H1 (physical) |
 | `firmware/stm32-bootloader/README.md` | New component README (Embassy Boot evaluation, layout, build, hardware gate) | M4-13, M4-H2, M4-H3 |
 | `firmware/stm32-node/README.md` | Lacks the MCU OTA package/signature path, bootloader layout, and M4-H2/M4-H3 physical evidence sections | M4-13, M4-H2, M4-H3 |
-| `.github/workflows/ci.yml` + `agent_tracker/helpers/scripts/ci_local.sh` | Four new bench checks and the `stm32-bootloader` build/clippy need CI and local-parity entries | M4-7, M4-8, M4-11, M4-13; companion agent_tracker card |
+| `.github/workflows/ci.yml` + the task tracker's `ci_local.sh` | Four new bench checks and the `stm32-bootloader` build/clippy need CI and local-parity entries | M4-7, M4-8, M4-11, M4-13; companion task-tracker card |
