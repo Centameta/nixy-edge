@@ -1,5 +1,6 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
+mod debug;
 mod firmware;
 mod mcp;
 mod ota;
@@ -27,8 +28,9 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
     slice-report [run ID] | mcp | ota-package <args> | ota-image <args> | \
-    swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>]>, \
-    where output is a new directory";
+    swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>] | \
+    debug [--break <file:line>] [--print <expression>] [--stops <n>] [--seconds <n>] \
+    [--device <device.yaml>]>, where output is a new directory";
 
 fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let target_dir = root.join("target/labwired-build");
@@ -168,7 +170,7 @@ fn check(
         )
     } else {
         let device = firmware::load(root, &device)?;
-        let firmware = firmware::build(root, &device)?;
+        let firmware = firmware::build(root, &device, firmware::Profile::Release)?;
         let script = if generated {
             sim_config::write(root, &device, &output.join("sim-config"))?
         } else {
@@ -394,11 +396,19 @@ fn validate_session(root: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Write everything `labwired-node` needs to run a device into `out`.
-fn build_device(root: &Path, description: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+fn build_device(
+    root: &Path,
+    description: &Path,
+    out: &Path,
+    profile: firmware::Profile,
+) -> Result<(), Box<dyn Error>> {
     let firmware = firmware::load(root, description)?;
     fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
-    fs::copy(firmware::build(root, &firmware)?, out.join("firmware.elf"))?;
+    fs::copy(
+        firmware::build(root, &firmware, profile)?,
+        out.join("firmware.elf"),
+    )?;
     let system = sim_config::system_manifest(root, &firmware.device, &out)?;
     fs::write(out.join("system.yaml"), system)?;
     fs::copy(description, out.join("device.yaml"))?;
@@ -439,9 +449,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("LabWired test script: {}", script.display());
             Ok(())
         }
-        ["device-build", path, "--out", out] => {
-            build_device(&root, Path::new(path), Path::new(out))
-        }
+        ["device-build", path, "--out", out] => build_device(
+            &root,
+            Path::new(path),
+            Path::new(out),
+            firmware::Profile::Release,
+        ),
         ["run-log-check", path] => {
             let steps = run_log::check(Path::new(path))?;
             println!("run-log-check passed: {} steps", steps.len());
@@ -458,6 +471,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| format!("{error}; {USAGE}"))?;
             if !swap::run(&root, &options)? {
                 return Err("the firmware does not work the same with the new sensor".into());
+            }
+            Ok(())
+        }
+        ["debug", args @ ..] => {
+            let reference = root.join(REFERENCE_DEVICE);
+            let options = debug::Options::parse(args, &reference.to_string_lossy())
+                .map_err(|error| format!("{error}; {USAGE}"))?;
+            let Some(report) = debug::run(&root, &options)? else {
+                return Ok(());
+            };
+            println!("{report:#}");
+            if report["status"] != "stopped" {
+                return Err("the firmware did not stop where asked".into());
             }
             Ok(())
         }

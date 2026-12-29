@@ -32,6 +32,7 @@ bash bench/check-replay.sh
 bash bench/check-field-link.sh
 python3 bench/check-mcp.py
 bash bench/check-swap.sh
+python3 bench/check-debug.py
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -39,6 +40,7 @@ bash bench/check-mobile-ui.sh
 bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
+bash bench/check-mobile-arm.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -188,6 +190,13 @@ Chromium, and requires the latest temperature and every fault ID in the
 rendered page. It needs `python3` and a browser: it uses `$CHROME`, or the
 first of `google-chrome` and `chromium` on the `PATH`.
 
+`bash bench/check-mobile-arm.sh` repeats the gateway, dedupe and config checks
+below with `mobile-gateway` built for 64-bit ARM and run under QEMU. It emulates
+the processor, not Android. It needs `qemu-user`,
+`gcc-aarch64-linux-gnu`, `rustup`, and both web apps built. To run
+one of those checks with another build of the gateway, set `MOBILE_GATEWAY_BIN`
+to a program that starts it.
+
 `bash bench/check-mobile-ui.sh` serves the built mobile PWA with the API
 responses in `bench/fixtures/mobile`, renders it in headless Chrome or
 Chromium, and requires the latest temperature `24.15 °C`, a non-empty local
@@ -265,6 +274,11 @@ The time limits suit reporting intervals from 200 ms to 3 s.
 `bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
 twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
 wrong address must be reported as unreadable.
+
+`python3 bench/check-debug.py` [debugs the node firmware](sim-slice.md#debug-the-firmware)
+through the MCP server: it reads two readings at the line that sends them, asks
+for a line that is never reached, and names places that do not exist. It needs a
+GDB for ARM: `gdb-multiarch` on Ubuntu, or the Nix shell's `gdb` on Linux.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte

@@ -1,0 +1,11 @@
+{
+  "wire-protocol": {
+    "crate": "wire-protocol",
+    "path": "crates/wire-protocol",
+    "records": "docs/evidence/wire-protocol.rst",
+    "id_prefix": "WP-",
+    "builds": {
+      "no_std_thumbv7em": ["cargo", "build", "--locked", "-p", "wire-protocol", "--target", "thumbv7em-none-eabihf"]
+    }
+  }
+}

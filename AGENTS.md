@@ -43,6 +43,8 @@ The full check list is in `docs/development.md`. CI
 - `rust`: format, clippy, tests, cross-target checks, firmware build.
 - `simulation`: `cargo xtask circuit-check` and `firmware-check`.
 - `bench`: dashboard build, every `bench/check*.sh` listed in the guide.
+- `phone`: the mobile gateway checks with its 64-bit ARM build, in emulation.
+- `android`: the mobile gateway inside Termux on an Android emulator.
 - `slice`: the slice through `python3 bench/check-mcp.py`. Its eight checks and
   run log appear as a comment on the pull request.
 - `circuit-web`: only when an input of the browser build changes, and on `main`.
@@ -78,6 +80,16 @@ cargo test --locked -p <crate>
   PR and say why.
 - Never write that nixy-edge is certified, compliant or safe for real
   vehicles; these checks do not show that.
+
+## Evidence packs
+
+`python3 scripts/evidence_pack.py <component> --check` builds an evidence pack
+(requirements linked to tests, hazards, limits, coverage, SBOM) from real runs;
+records live in `docs/evidence/`, and the `Evidence` workflow runs it. When you
+change a component that has records, keep its requirement-to-test links true:
+if you rename, remove or add a test, update the `:tests:` lists in the same PR.
+Never set `:reviewed_by:` to a person's name yourself. See
+`docs/evidence/README.md`.
 
 ## Code style and conventions
 

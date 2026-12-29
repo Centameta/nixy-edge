@@ -51,3 +51,12 @@ opt-level = 3
 
 [profile.dev.package.labwired-node]
 opt-level = 3
+
+# What `cargo xtask debug` runs. The node's own code is not optimised, because
+# GDB would otherwise show variables before their new value is stored.
+[profile.firmware-debug]
+inherits = "release"
+debug = 2
+
+[profile.firmware-debug.package.stm32-node]
+opt-level = 0

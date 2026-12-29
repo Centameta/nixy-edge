@@ -661,6 +661,12 @@ into the container results above.
 
 ### 6.1 Phone install, PWA, LAN sync, background limits, battery (M3-H1)
 
+Card M3-H1 is split: [M3-H1a](#m3-h1a--phone-and-ubuntu-computer-hardware-gated)
+runs these steps with an Ubuntu computer in the Pi's place, and
+[M3-H1b](#m3-h1b--the-same-phone-with-the-raspberry-pi-gateway-hardware-gated)
+repeats step 3 with the Pi. The build, install, and most steps are scripted; see
+the [runbook](../hosts/mobile/README.md#arrival-day).
+
 **Exact hardware needed:** an Android phone (Android 12 or newer
 recommended, aarch64) with Termux (F-Droid) and Chrome, a USB cable and/or
 Wi-Fi LAN, a charger, the Raspberry Pi gateway + Ubuntu fleet server from
@@ -745,7 +751,7 @@ only after the previous card is done (M3-1's parent is the plan card). Every
 card keeps `main` green and updates `Cargo.lock` in the same commit when a
 workspace member or dependency changes; no new external crate is expected
 (all needed crates are already in `Cargo.lock`). Cards M3-1..M3-13 are
-**container-verifiable**. M3-H1 and M3-H2 are **hardware-gated** and are
+**container-verifiable**. M3-H1a, M3-H1b, and M3-H2 are **hardware-gated** and are
 created blocked `needs_input`; they stay held until the owner confirms the
 phone hardware.
 
@@ -999,32 +1005,37 @@ Companion card (`agent_tracker`, parent M3-12): add
   `(cd apps/mobile-ui && trunk build --locked)`,
   `bash bench/check-config.sh`, `bash bench/check-mobile-gateway.sh`.
 
-### M3-H1 — Phone install, PWA, LAN sync, background limits, battery (hardware-gated)
+### M3-H1a — Phone and Ubuntu computer (hardware-gated)
 
-- Hardware: Android phone (Android 12+, aarch64) with Termux and Chrome,
-  USB cable/charger, Wi-Fi LAN, Pi gateway + Ubuntu fleet server from M2-13,
-  a running node.
-- Outcome: §6.1 procedure executed and recorded in `hosts/mobile/README.md`
-  (device/OS/Termux/rustc/commit/binary hash, PWA install, LAN sync and
-  dedupe, offline/online, config conflict on the phone, background/Doze and
-  battery measurements, log excerpts).
+M3-H1 is split in two, so that the phone work does not wait for the Pi.
+
+- Hardware: Android phone (64-bit ARM, Android 11 or newer) with Termux and
+  Chrome, USB cable, and an Ubuntu computer on the same private Wi-Fi. The
+  computer runs the gateway, fleet server, and `node-sim`. No Pi.
+- Outcome: the [arrival-day runbook](../hosts/mobile/README.md#arrival-day)
+  executed and its reports recorded in `hosts/mobile/README.md`. It covers §6.1
+  except for the Pi, and opening the web app from its home-screen icon, which is
+  done by hand.
 - Files: `hosts/mobile/README.md`.
-- Acceptance: local plot renders on the phone and the PWA opens from the
-  home-screen icon; phone and Pi both receive the node stream with one
-  `outcome=new` and one `outcome=duplicate` per record and one `/readings`
-  row; offline/online and kill/restart preserve pending/history; config
-  conflict shows `rejected_stale` and applied only after confirmation;
-  background/battery behaviour recorded honestly; physical evidence clearly
-  separated from container results.
-- Commands (on the phone): `cargo build --locked --release --bin
-  mobile-gateway` (Termux), `./target/release/mobile-gateway --store <path>
-  --ui-dir <dist> --batch-max 16 127.0.0.1:8083`; on the Ubuntu host
-  `curl --fail http://127.0.0.1:8080/readings` and `POST /config` as in
-  M2-13.
+- Acceptance: `phone-check.py` passes on the phone; the web app opens from the
+  home-screen icon; background and battery behaviour recorded honestly, with and
+  without a wake lock; physical evidence clearly separated from container and
+  emulator results.
+- Commands: as in the runbook.
+
+### M3-H1b — The same phone with the Raspberry Pi gateway (hardware-gated)
+
+- Hardware: M3-H1a's, plus the Pi gateway from M2-13.
+- Outcome: §6.1 step 3 repeated with the gateway on the Pi and recorded in
+  `hosts/mobile/README.md`.
+- Files: `hosts/mobile/README.md`.
+- Acceptance: phone and Pi both receive the node stream, with one `outcome=new`
+  and one `outcome=duplicate` per record and one `/readings` row.
+- Commands: `phone-check.py` with `--pi <address>`, as in the runbook.
 
 ### M3-H2 — Real radio, BLE/GPS/battery measurements (hardware-gated)
 
-- Hardware: phone from M3-H1, Pi/fleet bench on the LAN, a BLE peripheral
+- Hardware: phone and computer from M3-H1a, a BLE peripheral
   and a location-capable phone for availability checks.
 - Outcome: §6.2 procedure executed and recorded in `hosts/mobile/README.md`:
   Wi-Fi/radio up/down and reconnect timings, BLE scan availability and

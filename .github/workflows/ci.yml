@@ -131,6 +131,84 @@ jobs:
       - run: bash bench/check-mobile-dedupe.sh
       - run: bash bench/check-mobile-config.sh
 
+  # The phone gateway on the phone's processor type. Uses the runner's own
+  # packages, because the Nix shell has no ARM compiler or emulator.
+  phone:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
+          rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
+      # The fleet server does not start without the dashboard.
+      - run: cd apps/dashboard && trunk build --locked
+      - run: cd apps/mobile-ui && trunk build --locked
+      - run: bash bench/check-mobile-arm.sh
+      # The runner has the Android NDK installed.
+      - run: bash hosts/mobile/build.sh arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nixy-phone-arm64-v8a
+          path: target/phone/nixy-phone-arm64-v8a.tar.gz
+          if-no-files-found: error
+
+  # The phone gateway inside Termux on an Android emulator, with the script that
+  # also checks a real phone.
+  android:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TERMUX_VERSION: v0.118.3
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
+      - run: bash hosts/mobile/build.sh x86_64
+      # The fleet server does not start without the dashboard.
+      - run: cd apps/dashboard && trunk build --locked
+      - run: cargo build --locked --bins
+      - name: Download Termux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TERMUX_VERSION" --repo termux/termux-app \
+            --pattern "termux-app_*_x86_64.apk" --output termux.apk
+          sha256sum termux.apk
+      # Lets the emulator use hardware virtualization.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          target: google_apis
+          arch: x86_64
+          script: python3 hosts/mobile/phone-check.py --package target/phone/x86_64 --termux termux.apk
+      - if: ${{ !cancelled() }}
+        run: cat target/phone-runs/*/report.md >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-run
+          path: target/phone-runs
+
   # The eight S1 checks, on their own so that their result does not depend on
   # the other benches.
   slice:
@@ -155,6 +233,7 @@ jobs:
           NIXY_AGENT: github-actions
           NIXY_TASK: ci-${{ github.run_id }}
       - run: bash bench/check-swap.sh
+      - run: python3 bench/check-debug.py
       - if: ${{ !cancelled() }}
         run: |
           cargo xtask slice-report > target/slice-runs/report.md
@@ -215,7 +294,7 @@ jobs:
   # One result to look at before merging. Skipped jobs are fine; failed or
   # cancelled ones are not, and `changes` must have succeeded.
   check:
-    needs: [changes, rust, simulation, circuit-web, bench, slice]
+    needs: [changes, rust, simulation, circuit-web, bench, phone, android, slice]
     if: always()
     runs-on: ubuntu-latest
     steps:
