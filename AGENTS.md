@@ -133,8 +133,34 @@ Never set `:reviewed_by:` to a person's name yourself. See
   `8080`/`8081`/`8082`).
 - Do not treat bench or simulator results as hardware qualification.
 
-## Engineering standards
+## Working with other agents
 
-Follow the Centameta engineering standards and agent best practices in the
-Hermes reference folder (Google Drive `Hermes/reference/`):
-`engineering-standards.md` and `agent-best-practices.md`.
+Several agents work on this repository through one GitHub account, so the branch
+name is what shows whose work it is.
+
+- Branches: `task/<card-id>-<slug>` for Hermes, `claude/<topic>` for Claude, and
+  `<agent>/<topic>` for any other agent. Use a new name for every PR, cut from
+  the newest `main`. Deleting a branch closes the open PR on it, so a reused
+  name can close the wrong one.
+- Push to, merge, close or delete only your own agent's branches and PRs, unless
+  the user asks. This includes cleaning up old branches.
+- Before you start, look at the open PRs and the files they change. Do not start
+  work that one already does, and wait if one changes the same files. Push your
+  branch early, so that others see it.
+- Use your own worktree or clone for each task. Never share a checkout.
+- Keep edits small and late in files that many PRs change: this file,
+  `Cargo.toml`, `Cargo.lock`, `.github/workflows/`, `docs/development.md`,
+  `docs/architecture.md` and `quality/baseline.json`.
+- One task, one branch, one PR. The PR title becomes the commit on `main`:
+  `type(area): what changed (card)`, for example
+  `fix(ota-agent): keep the old package after a failed check (M4-5)`. Types:
+  `feat`, `fix`, `docs`, `test`, `refactor`, `ci`, `chore`.
+- To take in a newer `main`, merge it into your branch. Never force-push.
+- Merge with squash, and only when `check` and `quality` have finished and are
+  green on the last commit. A PR that changes only Markdown skips `quality`.
+  Local checks do not replace them while GitHub Actions works.
+- Put what the next agent needs in the PR: why, how it was checked, what was not
+  tested, and what is left.
+
+Agents with access to Centameta's internal repository find the full rules and
+the engineering standards in its `docs/standards/` folder.
