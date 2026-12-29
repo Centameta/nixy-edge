@@ -26,3 +26,6 @@ Cargo.lock.bak
 *~
 __pycache__/
 mutants.out*/
+
+# SBOM files written by cargo-cyclonedx (scripts/evidence_pack.py keeps its copy in target/)
+*.cdx.json
