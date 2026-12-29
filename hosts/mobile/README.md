@@ -43,6 +43,62 @@ CI does this on an Android 12 emulator for every code change (job `android`,
 artifact `phone-run`). An emulator has Android's app limits but no real radio or
 battery, and not the phone maker's own battery manager.
 
+## Arrival day
+
+The bench phone is a OnePlus Nord N20 5G (GN2200). It shipped with Android 11,
+and OnePlus promised one update, to Android 12.
+
+**Safety:** the Zenoh link has no login or encryption yet. Use a private Wi-Fi,
+open no router ports, and use a phone without personal accounts on it.
+
+By hand, once:
+
+1. Install all system updates and charge the phone.
+2. Join the same private Wi-Fi as the Ubuntu computer. Guest networks often
+   keep devices from reaching each other.
+3. Install Termux from [F-Droid](https://f-droid.org/packages/com.termux/), not
+   from the Play Store, and check that Chrome is there. Open each once and
+   finish its welcome screens.
+4. Tap the build number seven times to get Developer options, turn on USB
+   debugging, connect the phone to the Ubuntu computer by USB, and accept its
+   key. Remove the screen lock for the test, or keep the phone unlocked.
+
+On the Ubuntu computer, with `adb` (package `adb`), this repository, and the
+`nixy-phone-arm64-v8a` archive from the CI run of the same commit. In a
+container, `adb` must reach the phone and TCP port 17447 must be reachable from
+the Wi-Fi.
+
+```sh
+adb devices                          # one device, "device"
+adb shell getprop ro.product.cpu.abi # arm64-v8a
+mkdir -p target/phone/arm64-v8a
+tar -C target/phone/arm64-v8a -xzf nixy-phone-arm64-v8a.tar.gz
+
+# M3-H1a: $LAN is this computer's Wi-Fi address, such as 192.168.1.20
+phone_check() {
+  python3 hosts/mobile/phone-check.py --package target/phone/arm64-v8a --computer "$LAN" "$@"
+}
+phone_check                                       # smoke run, a few minutes
+phone_check --background-s 900                    # 15 minutes in Doze
+phone_check --background-s 900 --wake-lock        # the same with a wake lock
+
+# Then the same with Termux exempt from battery limits
+adb shell dumpsys deviceidle whitelist +com.termux
+phone_check --background-s 900 --wake-lock
+
+# Battery: turn on Wireless debugging, `adb pair` and `adb connect`, unplug
+phone_check --wake-lock --battery-min 30
+```
+
+Keep the cable in for every run but the battery one: airplane mode also cuts
+`adb` over Wi-Fi, so the battery run skips it.
+
+If Android refuses to start the gateway, build it in Termux instead
+([plan §6.1](../../docs/m3-mobile-gateway.md#61-phone-install-pwa-lan-sync-background-limits-battery-m3-h1))
+and record that. Copy each `report.md` into the section below. For M3-H1b, start
+the gateway on the Raspberry Pi as a router on port 17447 and add
+`--pi <its address>`.
+
 ## Physical validation (M3-H1)
 
 Not yet recorded — hardware-gated. Append the M3-H1 run here with the date,
