@@ -9,6 +9,7 @@ Results and logs go to target/phone-runs/<run ID>/.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -243,6 +244,13 @@ class Check:
     def web_app(self):
         """The web app opens in Chrome"""
         device = self.device
+        if self.options.emulator:
+            # A new emulator shows Chrome's welcome screens instead of the page.
+            # Chrome reads this file only when it is the app being debugged.
+            flags = "chrome --disable-fre --no-first-run --no-default-browser-check"
+            device.shell(f"echo '{flags}' > /data/local/tmp/chrome-command-line")
+            device.shell("am set-debug-app --persistent com.android.chrome")
+            device.shell("am force-stop com.android.chrome")
         device.shell(
             "am start -a android.intent.action.VIEW -d http://127.0.0.1:8083/ com.android.chrome"
         )
@@ -255,9 +263,19 @@ class Check:
         try:
             wait_for("page titled 'Nixy Mobile Gateway' in Chrome", 60, title)
             time.sleep(3)
+        except Failed as error:
+            raise Failed(f"{error}; on the screen: {self.screen()}") from None
         finally:
             self.screenshot("web-app")
         return "see web-app.png"
+
+    def screen(self):
+        """The app in front and the texts it shows, for a log without pictures."""
+        focus = self.device.shell("dumpsys window | grep mCurrentFocus", check=False)
+        self.device.shell("uiautomator dump /sdcard/nixy-screen.xml", check=False)
+        layout = self.device.shell("cat /sdcard/nixy-screen.xml", check=False)
+        texts = re.findall(r' (?:text|content-desc)="([^"]+)"', layout)
+        return f"{focus.strip()} {texts[:30]}"
 
     def screenshot(self, name):
         with (self.bench.dir / f"{name}.png").open("wb") as image:
@@ -447,7 +465,8 @@ def options():
 def main():
     given = options()
     device = Device()
-    emulator = "1" in (device.shell("getprop ro.kernel.qemu"), device.shell("getprop ro.boot.qemu"))
+    emulator = given.emulator = "1" in (
+        device.shell("getprop ro.kernel.qemu"), device.shell("getprop ro.boot.qemu"))
     run_dir = ROOT / "target/phone-runs" / time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     run_dir.mkdir(parents=True)
     subprocess.run(["cargo", "build", "--locked", "--bins"], cwd=ROOT, check=True)
@@ -480,7 +499,8 @@ def main():
                 check.screenshot("failure")
             results.append((name, result, details))
             print(f"[{result}] {name}: {details}", flush=True)
-            if result == "FAIL":
+            # Nothing else can work without these. The others are independent.
+            if result == "FAIL" and step in (check.install, check.readings):
                 break
     finally:
         bench.stop_all()
@@ -489,7 +509,7 @@ def main():
         device.quit_agent()
         report(run_dir, facts, results, emulator)
     print(f"Report: {run_dir / 'report.md'}")
-    if len(results) < len(steps) or results[-1][1] == "FAIL":
+    if len(results) < len(steps) or any(result == "FAIL" for _, result, _ in results):
         sys.exit("Phone check failed")
     print(f"Phone check passed: {len(results)} checks")
 

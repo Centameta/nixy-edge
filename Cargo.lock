@@ -1672,13 +1672,17 @@ name = "fleet-server"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "device-description",
  "node-faults",
+ "ota",
  "serde",
  "serde_json",
+ "sha2",
  "storage",
  "tempfile",
  "tokio",
+ "tower",
  "tower-http",
  "wire-protocol",
  "zenoh",
