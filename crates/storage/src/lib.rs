@@ -1,14 +1,18 @@
-//! Durable fleet reading and fault store backed by bundled SQLite.
+//! Durable fleet reading, fault, config, and OTA state store backed by bundled SQLite.
 //!
-//! The crate owns the fleet server's `readings` and `faults` tables and their versioned SQL
-//! migrations under `migrations/`. [`Storage::open`] applies pending migrations
-//! with `PRAGMA user_version`, and [`Storage::ingest`] inserts idempotently on
-//! the source-assigned `(node_id, record_id)` key so gateway replays never
-//! create duplicate rows.
+//! The crate owns the fleet server's `readings`, `faults`, config, and signed-OTA
+//! tables and their versioned SQL migrations under `migrations/`. [`Storage::open`]
+//! applies pending migrations with `PRAGMA user_version`, and [`Storage::ingest`]
+//! inserts idempotently on the source-assigned `(node_id, record_id)` key so
+//! gateway replays never create duplicate rows. The OTA methods implement the
+//! canary rollout, heartbeat, delivery-ack, and stale-sweep rules of
+//! `docs/m4-signed-ota.md` §4.5.1.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use node_faults::{Fault, FaultKind};
@@ -29,6 +33,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0003_configs",
         include_str!("../migrations/0003_configs.sql"),
     ),
+    ("0004_ota", include_str!("../migrations/0004_ota.sql")),
 ];
 
 /// Busy timeout for SQLite lock contention, in milliseconds.
@@ -107,6 +112,491 @@ pub enum DesiredResult {
     },
 }
 
+/// Kind of OTA package or device: a `pi-os` host bundle or an `stm32-node`
+/// MCU firmware image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OtaKind {
+    /// `pi-os` host/Pi release bundle.
+    PiOs,
+    /// `stm32-node` MCU firmware image.
+    Stm32Node,
+}
+
+impl OtaKind {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PiOs => "pi-os",
+            Self::Stm32Node => "stm32-node",
+        }
+    }
+}
+
+impl fmt::Display for OtaKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OtaKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pi-os" => Ok(Self::PiOs),
+            "stm32-node" => Ok(Self::Stm32Node),
+            other => Err(format!("unknown OTA kind {other:?}")),
+        }
+    }
+}
+
+/// State of an OTA device as reported in its heartbeat (`ota_devices.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceState {
+    /// No active release and no update in progress.
+    Idle,
+    /// An update is activating and its health check is pending.
+    Activating,
+    /// The active release is confirmed healthy.
+    Active,
+    /// An update failed its health check and the previous release was restored.
+    RolledBack,
+    /// An update was rejected or failed without activation.
+    Failed,
+}
+
+impl DeviceState {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Activating => "activating",
+            Self::Active => "active",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for DeviceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DeviceState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "idle" => Ok(Self::Idle),
+            "activating" => Ok(Self::Activating),
+            "active" => Ok(Self::Active),
+            "rolled_back" => Ok(Self::RolledBack),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown device state {other:?}")),
+        }
+    }
+}
+
+/// State of an OTA rollout (`ota_rollouts.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RolloutState {
+    /// Devices may still be offered the package.
+    InProgress,
+    /// A device reported `rolled_back`/`failed`, or its heartbeat went stale.
+    Paused,
+    /// Every listed device is active at the rollout version.
+    Completed,
+}
+
+impl RolloutState {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+impl fmt::Display for RolloutState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RolloutState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "in_progress" => Ok(Self::InProgress),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            other => Err(format!("unknown rollout state {other:?}")),
+        }
+    }
+}
+
+/// Per-device state within a rollout (`ota_rollout_devices.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RolloutDeviceState {
+    /// Listed in the rollout but not yet offered the package.
+    Pending,
+    /// Offered the package; the device is downloading or activating it.
+    InProgress,
+    /// The device reported `active` at the rollout version.
+    Active,
+    /// The device reported `rolled_back`.
+    RolledBack,
+    /// The device reported `failed`.
+    Failed,
+}
+
+impl RolloutDeviceState {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Active => "active",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for RolloutDeviceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RolloutDeviceState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "in_progress" => Ok(Self::InProgress),
+            "active" => Ok(Self::Active),
+            "rolled_back" => Ok(Self::RolledBack),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown rollout device state {other:?}")),
+        }
+    }
+}
+
+/// Whether a device's last heartbeat is within the timeout window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeartbeatHealth {
+    /// Last heartbeat is at most `timeout_ms` old.
+    Online,
+    /// Last heartbeat is older than `timeout_ms`.
+    Stale,
+}
+
+impl HeartbeatHealth {
+    /// String used in `GET /ota/status`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+impl fmt::Display for HeartbeatHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a rollout was paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseReason {
+    /// A device reported `rolled_back`.
+    RolledBack,
+    /// A device reported `failed`.
+    Failed,
+    /// A stale heartbeat sweep found a silent device in an in-progress rollout.
+    HeartbeatStale,
+}
+
+impl PauseReason {
+    /// String used in `OTA rollout paused` log lines.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+            Self::HeartbeatStale => "heartbeat_stale",
+        }
+    }
+}
+
+impl fmt::Display for PauseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of a phone `delivery_ack` report (`installed`, `rolled_back`, or
+/// `failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeliveryOutcome {
+    /// The new release is active.
+    Installed,
+    /// The health check failed and the previous release was restored.
+    RolledBack,
+    /// The package was rejected without changing the active release.
+    Failed,
+}
+
+impl DeliveryOutcome {
+    /// String used on the wire and in log lines.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for DeliveryOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DeliveryOutcome {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "installed" => Ok(Self::Installed),
+            "rolled_back" => Ok(Self::RolledBack),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown delivery outcome {other:?}")),
+        }
+    }
+}
+
+/// Metadata of a stored OTA package: every `ota_packages` column except the
+/// raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaPackageMeta {
+    /// Lowercase hex SHA-256 of the package bytes (64 characters).
+    pub sha256: String,
+    /// Package kind.
+    pub kind: OtaKind,
+    /// Target device family, e.g. `pi-gateway`.
+    pub target: String,
+    /// Positive package version from the manifest.
+    pub version: u32,
+    /// Human-readable label from the manifest.
+    pub label: String,
+    /// Package size in bytes; must equal the stored byte length.
+    pub size: u64,
+    /// Manifest JSON exactly as stored with the package.
+    pub manifest_json: String,
+}
+
+/// A stored OTA package: metadata plus the raw `NIXYOTA1` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaPackage {
+    /// Package metadata.
+    pub meta: OtaPackageMeta,
+    /// Raw package bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Update offer returned in a heartbeat reply (§4.3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaUpdateOffer {
+    /// Package SHA-256 hex.
+    pub sha256: String,
+    /// Package kind.
+    pub kind: OtaKind,
+    /// Package target.
+    pub target: String,
+    /// Package version.
+    pub version: u32,
+    /// Package label.
+    pub label: String,
+    /// Package size in bytes.
+    pub size: u64,
+}
+
+impl From<&OtaPackageMeta> for OtaUpdateOffer {
+    fn from(meta: &OtaPackageMeta) -> Self {
+        Self {
+            sha256: meta.sha256.clone(),
+            kind: meta.kind,
+            target: meta.target.clone(),
+            version: meta.version,
+            label: meta.label.clone(),
+            size: meta.size,
+        }
+    }
+}
+
+/// A device heartbeat report (`op: "heartbeat"`, §4.3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatReport {
+    /// Device id.
+    pub device_id: String,
+    /// Device kind.
+    pub kind: OtaKind,
+    /// Device target.
+    pub target: String,
+    /// Installed version; `0` when no release is active.
+    pub installed_version: u32,
+    /// Installed package SHA-256; `None` when no release is active.
+    pub installed_sha256: Option<String>,
+    /// Reported device state.
+    pub state: DeviceState,
+    /// Reported detail, stored on the device and rollout device rows.
+    pub detail: String,
+}
+
+/// Result of [`Storage::record_ota_heartbeat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatResult {
+    /// Update offer when a rollout is eligible for this device; `None`
+    /// otherwise.
+    pub update: Option<OtaUpdateOffer>,
+    /// `true` when the device was previously marked `heartbeat_stale` and the
+    /// heartbeat cleared the flag.
+    pub recovered: bool,
+    /// Rollout state transition caused by this heartbeat, if any.
+    pub rollout_event: Option<RolloutEvent>,
+}
+
+/// A phone `delivery_ack` report for a package committed by the Pi (§4.3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryAck {
+    /// Device id.
+    pub device_id: String,
+    /// Device kind.
+    pub kind: OtaKind,
+    /// Device target.
+    pub target: String,
+    /// Version of the delivered package.
+    pub version: u32,
+    /// SHA-256 of the delivered package.
+    pub sha256: String,
+    /// Outcome reported by the phone from the Pi's commit reply.
+    pub outcome: DeliveryOutcome,
+    /// Version active on the device after the delivery.
+    pub active_version: u32,
+    /// SHA-256 active on the device after the delivery, if any.
+    pub active_sha256: Option<String>,
+    /// Reported detail, stored on the device and rollout device rows.
+    pub detail: String,
+}
+
+/// An OTA rollout (`ota_rollouts` row) with its per-device states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollout {
+    /// Row id.
+    pub id: i64,
+    /// Package kind.
+    pub kind: OtaKind,
+    /// Package target.
+    pub target: String,
+    /// Package version.
+    pub version: u32,
+    /// Package SHA-256 hex.
+    pub sha256: String,
+    /// Rollout state.
+    pub state: RolloutState,
+    /// First listed device; its `active` row gates the rest of the rollout.
+    pub canary_device: String,
+    /// When the rollout was created.
+    pub created_at_ms: i64,
+    /// When the rollout last changed state.
+    pub updated_at_ms: i64,
+    /// Listed devices in position order.
+    pub devices: Vec<RolloutDevice>,
+}
+
+/// Per-device state of a rollout (`ota_rollout_devices` row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutDevice {
+    /// Device id.
+    pub device_id: String,
+    /// Zero-based position in the rollout's ordered device list.
+    pub position: u32,
+    /// Rollout device state.
+    pub state: RolloutDeviceState,
+    /// Last reported detail, or `heartbeat_stale` when the sweep paused the
+    /// rollout for this device.
+    pub detail: String,
+    /// When this row last changed.
+    pub updated_at_ms: i64,
+}
+
+/// Rollout state transition caused by a heartbeat or delivery ack, for
+/// server logging (§4.5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolloutEvent {
+    /// The rollout was paused by a device report.
+    Paused {
+        /// Rollout id.
+        rollout_id: i64,
+        /// Rollout package version.
+        version: u32,
+        /// Device whose report paused the rollout.
+        device_id: String,
+        /// Why the rollout paused.
+        reason: PauseReason,
+    },
+    /// Every listed device is active at the rollout version.
+    Completed {
+        /// Rollout id.
+        rollout_id: i64,
+        /// Rollout package version.
+        version: u32,
+    },
+}
+
+/// Device status in [`OtaStatus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaDeviceStatus {
+    /// Device id.
+    pub device_id: String,
+    /// Device kind.
+    pub kind: OtaKind,
+    /// Device target.
+    pub target: String,
+    /// Last reported installed version; `0` when no release is active.
+    pub installed_version: u32,
+    /// Last reported installed package SHA-256, if any.
+    pub installed_sha256: Option<String>,
+    /// Last reported device state.
+    pub state: DeviceState,
+    /// Last reported detail.
+    pub detail: String,
+    /// Timestamp of the last heartbeat, in milliseconds.
+    pub last_heartbeat_at_ms: i64,
+    /// `online` when the last heartbeat is within the timeout, else `stale`.
+    pub heartbeat: HeartbeatHealth,
+}
+
+/// Consistent snapshot returned by [`Storage::ota_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaStatus {
+    /// Stored package metadata, oldest upload first.
+    pub packages: Vec<OtaPackageMeta>,
+    /// Known devices, ordered by device id.
+    pub devices: Vec<OtaDeviceStatus>,
+    /// Rollouts with their per-device states, ordered by id.
+    pub rollouts: Vec<Rollout>,
+}
+
 /// Error returned by [`Storage`] operations.
 ///
 /// Every variant's [`fmt::Display`] output names the database path.
@@ -151,6 +641,13 @@ pub enum StorageError {
         /// Underlying SQLite error.
         source: rusqlite::Error,
     },
+    /// An OTA argument failed validation before any write happened.
+    InvalidOta {
+        /// Database file the operation targeted.
+        path: PathBuf,
+        /// What was invalid.
+        detail: String,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -190,6 +687,11 @@ impl fmt::Display for StorageError {
                     path.display()
                 )
             }
+            Self::InvalidOta { path, detail } => write!(
+                f,
+                "invalid OTA request for storage at {}: {detail}",
+                path.display()
+            ),
         }
     }
 }
@@ -200,8 +702,94 @@ impl Error for StorageError {
             Self::Open { source, .. }
             | Self::Migration { source, .. }
             | Self::Sqlite { source, .. } => Some(source),
-            Self::MissingParent { .. } | Self::UnsupportedSchema { .. } => None,
+            Self::MissingParent { .. }
+            | Self::UnsupportedSchema { .. }
+            | Self::InvalidOta { .. } => None,
         }
+    }
+}
+
+/// Why [`Storage::create_ota_rollout`] did not create a new rollout.
+///
+/// [`RolloutError::Existing`] is not a failure: it reports an identical
+/// `in_progress` or `paused` rollout that already exists, so the HTTP layer can
+/// reply `200` with the existing rollout instead of `201`.
+#[derive(Debug)]
+pub enum RolloutError {
+    /// No stored package has the requested SHA-256.
+    UnknownPackage(String),
+    /// The stored package's kind, target, or version differs from the request.
+    PackageMismatch {
+        /// Requested kind.
+        kind: OtaKind,
+        /// Requested target.
+        target: String,
+        /// Requested version.
+        version: u32,
+        /// Stored package kind.
+        package_kind: OtaKind,
+        /// Stored package target.
+        package_target: String,
+        /// Stored package version.
+        package_version: u32,
+    },
+    /// The device list is empty, longer than 32, contains a duplicate, or has
+    /// an empty id.
+    InvalidDevices(String),
+    /// A listed device already has an `in_progress` rollout.
+    DeviceBusy(String),
+    /// An identical `in_progress` or `paused` rollout already exists.
+    Existing(Box<Rollout>),
+    /// A SQLite operation failed.
+    Storage(StorageError),
+}
+
+impl fmt::Display for RolloutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownPackage(sha256) => write!(f, "unknown OTA package {sha256}"),
+            Self::PackageMismatch {
+                kind,
+                target,
+                version,
+                package_kind,
+                package_target,
+                package_version,
+            } => write!(
+                f,
+                "package {package_kind}/{package_target} v{package_version} does not match requested {kind}/{target} v{version}"
+            ),
+            Self::InvalidDevices(detail) => write!(f, "invalid rollout devices: {detail}"),
+            Self::DeviceBusy(device_id) => {
+                write!(f, "device {device_id} already has an in-progress rollout")
+            }
+            Self::Existing(rollout) => write!(
+                f,
+                "identical OTA rollout {} already exists ({})",
+                rollout.id,
+                rollout.state.as_str()
+            ),
+            Self::Storage(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl Error for RolloutError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::UnknownPackage(_)
+            | Self::PackageMismatch { .. }
+            | Self::InvalidDevices(_)
+            | Self::DeviceBusy(_)
+            | Self::Existing(_) => None,
+        }
+    }
+}
+
+impl From<StorageError> for RolloutError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
     }
 }
 
@@ -731,6 +1319,672 @@ impl Storage {
             .map_err(|source| self.sqlite_error(source))
     }
 
+    /// Stores an OTA package, returning `true` when it was inserted.
+    ///
+    /// The insert is idempotent on `sha256`: a duplicate returns `false` and
+    /// leaves the original row (metadata and bytes) unchanged. `meta.sha256`
+    /// must be 64 characters, `meta.version` positive, and `meta.size` must
+    /// equal `bytes.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidOta`] when `meta` is inconsistent with
+    /// `bytes`, and [`StorageError::Sqlite`] when the transaction or insert
+    /// fails.
+    pub fn store_ota_package(
+        &mut self,
+        meta: &OtaPackageMeta,
+        bytes: &[u8],
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let path = self.path.clone();
+        let invalid = |detail: String| StorageError::InvalidOta {
+            path: path.clone(),
+            detail,
+        };
+        if meta.sha256.len() != 64 {
+            return Err(invalid(format!(
+                "sha256 must be 64 characters, got {}",
+                meta.sha256.len()
+            )));
+        }
+        if meta.version == 0 {
+            return Err(invalid("version must be positive".into()));
+        }
+        if meta.size == 0 || usize::try_from(meta.size).ok() != Some(bytes.len()) {
+            return Err(invalid(format!(
+                "size {} does not match {} package bytes",
+                meta.size,
+                bytes.len()
+            )));
+        }
+        let size = i64::try_from(meta.size)
+            .map_err(|_| invalid(format!("size {} is too large", meta.size)))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO ota_packages
+                     (sha256, kind, target, version, label, size, manifest_json, package, uploaded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (sha256) DO NOTHING",
+                params![
+                    meta.sha256,
+                    meta.kind.as_str(),
+                    meta.target,
+                    meta.version,
+                    meta.label,
+                    size,
+                    meta.manifest_json,
+                    bytes,
+                    now_ms,
+                ],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(inserted > 0)
+    }
+
+    /// Returns a stored OTA package (metadata and raw bytes), if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the query fails or a stored row
+    /// cannot be decoded.
+    pub fn ota_package(&self, sha256: &str) -> Result<Option<OtaPackage>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT sha256, kind, target, version, label, size, manifest_json, package
+                 FROM ota_packages
+                 WHERE sha256 = ?1",
+                [sha256],
+                |row| {
+                    Ok(OtaPackage {
+                        meta: package_meta_from_row(row)?,
+                        bytes: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Returns a stored OTA package's metadata (without the bytes), if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the query fails or a stored row
+    /// cannot be decoded.
+    pub fn ota_package_meta(&self, sha256: &str) -> Result<Option<OtaPackageMeta>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT sha256, kind, target, version, label, size, manifest_json
+                 FROM ota_packages
+                 WHERE sha256 = ?1",
+                [sha256],
+                package_meta_from_row,
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))
+    }
+
+    /// Creates an OTA rollout for `sha256` across `devices`.
+    ///
+    /// Validation order: `devices` must hold 1..=32 unique non-empty ids (the
+    /// first is the canary); the package must exist and match
+    /// `kind`/`target`/`version`; an identical `in_progress` or `paused`
+    /// rollout (same package and ordered device list) returns
+    /// [`RolloutError::Existing`] with that rollout; otherwise any listed
+    /// device already in an `in_progress` rollout rejects with
+    /// [`RolloutError::DeviceBusy`]. On success the rollout is inserted
+    /// `in_progress` with every device row `pending` at its list index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RolloutError`] for validation, busy, existing, and SQLite
+    /// failures.
+    pub fn create_ota_rollout(
+        &mut self,
+        kind: OtaKind,
+        target: &str,
+        version: u32,
+        sha256: &str,
+        devices: &[String],
+        now_ms: i64,
+    ) -> Result<Rollout, RolloutError> {
+        validate_rollout_devices(devices)?;
+        let path = self.path.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let meta = tx
+            .query_row(
+                "SELECT sha256, kind, target, version, label, size, manifest_json
+                 FROM ota_packages
+                 WHERE sha256 = ?1",
+                [sha256],
+                package_meta_from_row,
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let Some(meta) = meta else {
+            return Err(RolloutError::UnknownPackage(sha256.to_string()));
+        };
+        if meta.kind != kind || meta.target != target || meta.version != version {
+            return Err(RolloutError::PackageMismatch {
+                kind,
+                target: target.to_string(),
+                version,
+                package_kind: meta.kind,
+                package_target: meta.target,
+                package_version: meta.version,
+            });
+        }
+        if let Some(existing) =
+            find_identical_rollout(&tx, sha256, devices).map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?
+        {
+            return Err(RolloutError::Existing(Box::new(existing)));
+        }
+        for device in devices {
+            let busy: Option<i64> = tx
+                .query_row(
+                    "SELECT r.id
+                     FROM ota_rollouts r
+                     JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+                     WHERE rd.device_id = ?1 AND r.state = 'in_progress'
+                     LIMIT 1",
+                    [device],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?;
+            if busy.is_some() {
+                return Err(RolloutError::DeviceBusy(device.clone()));
+            }
+        }
+        let Some(canary) = devices.first() else {
+            return Err(RolloutError::InvalidDevices(
+                "at least one device is required".into(),
+            ));
+        };
+        tx.execute(
+            "INSERT INTO ota_rollouts
+                 (kind, target, version, sha256, state, canary_device, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'in_progress', ?5, ?6, ?6)",
+            params![kind.as_str(), target, version, sha256, canary, now_ms],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        let rollout_id = tx.last_insert_rowid();
+        let mut rows = Vec::with_capacity(devices.len());
+        for (index, device) in devices.iter().enumerate() {
+            let position = u32::try_from(index).map_err(|_| {
+                RolloutError::InvalidDevices("too many devices for a rollout".into())
+            })?;
+            tx.execute(
+                "INSERT INTO ota_rollout_devices
+                     (rollout_id, device_id, position, state, detail, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'pending', '', ?4)",
+                params![rollout_id, device, position, now_ms],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+            rows.push(RolloutDevice {
+                device_id: device.clone(),
+                position,
+                state: RolloutDeviceState::Pending,
+                detail: String::new(),
+                updated_at_ms: now_ms,
+            });
+        }
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(Rollout {
+            id: rollout_id,
+            kind,
+            target: target.to_string(),
+            version,
+            sha256: sha256.to_string(),
+            state: RolloutState::InProgress,
+            canary_device: canary.clone(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            devices: rows,
+        })
+    }
+
+    /// Records a device heartbeat atomically and returns any update offer.
+    ///
+    /// One `BEGIN IMMEDIATE` transaction upserts `ota_devices` with
+    /// `last_heartbeat_at_ms = now_ms` and `heartbeat_stale = 0`, updates the
+    /// device's newest `in_progress` rollout row (`active` at the rollout
+    /// version → `active`, `activating` → `in_progress`, `rolled_back` →
+    /// `rolled_back`, `failed` → `failed`), recomputes the rollout state (any
+    /// `rolled_back`/`failed` → `paused`, all `active` → `completed`, else
+    /// `in_progress`), and offers the rollout package only when the device's
+    /// row is `pending` in an `in_progress` rollout, `installed_version` is
+    /// below the rollout version, and the device is the canary or the canary
+    /// row is `active`; an offer marks the device row `in_progress`.
+    ///
+    /// `recovered` is `true` when the device was previously marked
+    /// `heartbeat_stale`; this heartbeat clears the flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidOta`] when `device_id` is empty and
+    /// [`StorageError::Sqlite`] when the transaction or a statement fails.
+    pub fn record_ota_heartbeat(
+        &mut self,
+        report: &HeartbeatReport,
+        now_ms: i64,
+    ) -> Result<HeartbeatResult, StorageError> {
+        let path = self.path.clone();
+        if report.device_id.is_empty() {
+            return Err(StorageError::InvalidOta {
+                path,
+                detail: "device id must not be empty".into(),
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let was_stale: Option<bool> = tx
+            .query_row(
+                "SELECT heartbeat_stale FROM ota_devices WHERE device_id = ?1",
+                [&report.device_id],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        tx.execute(
+            "INSERT INTO ota_devices
+                 (device_id, kind, target, installed_version, installed_sha256, state, detail,
+                  last_heartbeat_at_ms, heartbeat_stale, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?8)
+             ON CONFLICT (device_id) DO UPDATE SET
+                 kind = excluded.kind,
+                 target = excluded.target,
+                 installed_version = excluded.installed_version,
+                 installed_sha256 = excluded.installed_sha256,
+                 state = excluded.state,
+                 detail = excluded.detail,
+                 last_heartbeat_at_ms = excluded.last_heartbeat_at_ms,
+                 heartbeat_stale = 0,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                report.device_id,
+                report.kind.as_str(),
+                report.target,
+                report.installed_version,
+                report.installed_sha256,
+                report.state.as_str(),
+                report.detail,
+                now_ms,
+            ],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        let rollout_event = apply_device_report_to_rollout(
+            &tx,
+            &report.device_id,
+            report.installed_version,
+            report.state,
+            &report.detail,
+            now_ms,
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        let update = offer_update(&tx, &report.device_id, report.installed_version, now_ms)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(HeartbeatResult {
+            update,
+            recovered: was_stale.unwrap_or(false),
+            rollout_event,
+        })
+    }
+
+    /// Records a phone `delivery_ack` for a package committed by the Pi.
+    ///
+    /// Upserts `ota_devices` with `installed_version = active_version`,
+    /// `installed_sha256 = active_sha256`, and the state implied by `outcome`
+    /// (`installed` → `active`, `rolled_back` → `rolled_back`, `failed` →
+    /// `failed`), then applies the same rollout-device update and
+    /// pause/completion rules as [`Storage::record_ota_heartbeat`], with no
+    /// update offer. An existing device row's heartbeat timestamp and stale
+    /// flag are left unchanged; a new row starts at `now_ms` and not stale.
+    ///
+    /// Returns the rollout transition caused by the report, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidOta`] when `device_id` is empty and
+    /// [`StorageError::Sqlite`] when the transaction or a statement fails.
+    pub fn record_ota_delivery_ack(
+        &mut self,
+        ack: &DeliveryAck,
+        now_ms: i64,
+    ) -> Result<Option<RolloutEvent>, StorageError> {
+        let path = self.path.clone();
+        if ack.device_id.is_empty() {
+            return Err(StorageError::InvalidOta {
+                path,
+                detail: "device id must not be empty".into(),
+            });
+        }
+        let state = match ack.outcome {
+            DeliveryOutcome::Installed => DeviceState::Active,
+            DeliveryOutcome::RolledBack => DeviceState::RolledBack,
+            DeliveryOutcome::Failed => DeviceState::Failed,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        tx.execute(
+            "INSERT INTO ota_devices
+                 (device_id, kind, target, installed_version, installed_sha256, state, detail,
+                  last_heartbeat_at_ms, heartbeat_stale, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?8)
+             ON CONFLICT (device_id) DO UPDATE SET
+                 kind = excluded.kind,
+                 target = excluded.target,
+                 installed_version = excluded.installed_version,
+                 installed_sha256 = excluded.installed_sha256,
+                 state = excluded.state,
+                 detail = excluded.detail,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                ack.device_id,
+                ack.kind.as_str(),
+                ack.target,
+                ack.active_version,
+                ack.active_sha256,
+                state.as_str(),
+                ack.detail,
+                now_ms,
+            ],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        let event = apply_device_report_to_rollout(
+            &tx,
+            &ack.device_id,
+            ack.active_version,
+            state,
+            &ack.detail,
+            now_ms,
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(event)
+    }
+
+    /// Marks devices whose heartbeat is older than `timeout_ms` as stale and
+    /// pauses any `in_progress` rollout with a stale device.
+    ///
+    /// A device is newly stale when `heartbeat_stale = 0` and
+    /// `now_ms - last_heartbeat_at_ms > timeout_ms`; those ids are marked
+    /// stale and returned in device-id order for logging. Every stale device
+    /// (newly marked or already marked) with a `pending`/`in_progress` row in
+    /// an `in_progress` rollout pauses that rollout, setting the device's
+    /// rollout row detail to `heartbeat_stale`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the transaction or a statement
+    /// fails.
+    pub fn sweep_stale_heartbeats(
+        &mut self,
+        now_ms: i64,
+        timeout_ms: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let path = self.path.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        let newly_stale: Vec<String> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT device_id
+                     FROM ota_devices
+                     WHERE heartbeat_stale = 0 AND ?1 - last_heartbeat_at_ms > ?2
+                     ORDER BY device_id",
+                )
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?;
+            let rows = statement
+                .query_map(params![now_ms, timeout_ms], |row| row.get(0))
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?
+        };
+        for device_id in &newly_stale {
+            tx.execute(
+                "UPDATE ota_devices
+                 SET heartbeat_stale = 1, updated_at_ms = ?1
+                 WHERE device_id = ?2",
+                params![now_ms, device_id],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        let stale_rows: Vec<(i64, String)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT r.id, rd.device_id
+                     FROM ota_rollouts r
+                     JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+                     JOIN ota_devices d ON d.device_id = rd.device_id
+                     WHERE r.state = 'in_progress'
+                       AND d.heartbeat_stale = 1
+                       AND rd.state IN ('pending','in_progress')
+                     ORDER BY r.id, rd.position, rd.device_id",
+                )
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?;
+            rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()
+                .map_err(|source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                })?
+        };
+        let mut paused_rollouts = BTreeSet::new();
+        for (rollout_id, device_id) in &stale_rows {
+            tx.execute(
+                "UPDATE ota_rollout_devices
+                 SET detail = 'heartbeat_stale', updated_at_ms = ?1
+                 WHERE rollout_id = ?2 AND device_id = ?3",
+                params![now_ms, rollout_id, device_id],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+            paused_rollouts.insert(*rollout_id);
+        }
+        for rollout_id in paused_rollouts {
+            tx.execute(
+                "UPDATE ota_rollouts
+                 SET state = 'paused', updated_at_ms = ?1
+                 WHERE id = ?2 AND state = 'in_progress'",
+                params![now_ms, rollout_id],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        tx.commit().map_err(|source| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(newly_stale)
+    }
+
+    /// Returns a consistent snapshot of OTA packages, devices, and rollouts.
+    ///
+    /// Devices report `heartbeat = online` when
+    /// `now_ms - last_heartbeat_at_ms <= timeout_ms` and `stale` otherwise.
+    /// Packages are ordered by upload time then SHA-256, devices by device id,
+    /// rollouts by id, and each rollout's devices by position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when a query fails or a stored row
+    /// cannot be decoded.
+    pub fn ota_status(&self, now_ms: i64, timeout_ms: i64) -> Result<OtaStatus, StorageError> {
+        let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.conn.unchecked_transaction().map_err(&sqlite)?;
+        let status = (|| -> rusqlite::Result<OtaStatus> {
+            let packages = {
+                let mut statement = tx.prepare(
+                    "SELECT sha256, kind, target, version, label, size, manifest_json
+                     FROM ota_packages
+                     ORDER BY uploaded_at_ms, sha256",
+                )?;
+                let rows = statement.query_map([], package_meta_from_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let devices = {
+                let mut statement = tx.prepare(
+                    "SELECT device_id, kind, target, installed_version, installed_sha256,
+                            state, detail, last_heartbeat_at_ms
+                     FROM ota_devices
+                     ORDER BY device_id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let last_heartbeat_at_ms: i64 = row.get(7)?;
+                    let heartbeat = if now_ms.saturating_sub(last_heartbeat_at_ms) <= timeout_ms {
+                        HeartbeatHealth::Online
+                    } else {
+                        HeartbeatHealth::Stale
+                    };
+                    Ok(OtaDeviceStatus {
+                        device_id: row.get(0)?,
+                        kind: parse_column(row.get::<_, String>(1)?, 1)?,
+                        target: row.get(2)?,
+                        installed_version: row.get(3)?,
+                        installed_sha256: row.get(4)?,
+                        state: parse_column(row.get::<_, String>(5)?, 5)?,
+                        detail: row.get(6)?,
+                        last_heartbeat_at_ms,
+                        heartbeat,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let rollouts = {
+                let mut statement = tx.prepare(
+                    "SELECT id, kind, target, version, sha256, state, canary_device,
+                            created_at_ms, updated_at_ms
+                     FROM ota_rollouts
+                     ORDER BY id",
+                )?;
+                let mut rollouts = statement
+                    .query_map([], decode_rollout)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                for rollout in &mut rollouts {
+                    rollout.devices = load_rollout_devices(&tx, rollout.id)?;
+                }
+                rollouts
+            };
+            Ok(OtaStatus {
+                packages,
+                devices,
+                rollouts,
+            })
+        })()
+        .map_err(&sqlite)?;
+        tx.commit().map_err(&sqlite)?;
+        Ok(status)
+    }
+
     fn configure(&self) -> Result<(), StorageError> {
         self.conn
             .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
@@ -781,6 +2035,317 @@ fn migration_error(path: &Path, migration: &'static str, source: rusqlite::Error
     }
 }
 
+/// Maximum number of devices in one rollout.
+const MAX_ROLLOUT_DEVICES: usize = 32;
+
+/// Decodes a text column into an enum that parses from its SQLite string.
+fn parse_column<T>(value: String, column: usize) -> rusqlite::Result<T>
+where
+    T: FromStr<Err = String>,
+{
+    value.parse::<T>().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error.into())
+    })
+}
+
+/// Decodes the metadata columns shared by package queries (columns 0..=6).
+fn package_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OtaPackageMeta> {
+    let size: i64 = row.get(5)?;
+    let size = u64::try_from(size).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, Type::Integer, Box::new(error))
+    })?;
+    Ok(OtaPackageMeta {
+        sha256: row.get(0)?,
+        kind: parse_column(row.get::<_, String>(1)?, 1)?,
+        target: row.get(2)?,
+        version: row.get(3)?,
+        label: row.get(4)?,
+        size,
+        manifest_json: row.get(6)?,
+    })
+}
+
+/// Decodes rollout columns 0..=8; `devices` is left empty for the caller.
+fn decode_rollout(row: &rusqlite::Row<'_>) -> rusqlite::Result<Rollout> {
+    Ok(Rollout {
+        id: row.get(0)?,
+        kind: parse_column(row.get::<_, String>(1)?, 1)?,
+        target: row.get(2)?,
+        version: row.get(3)?,
+        sha256: row.get(4)?,
+        state: parse_column(row.get::<_, String>(5)?, 5)?,
+        canary_device: row.get(6)?,
+        created_at_ms: row.get(7)?,
+        updated_at_ms: row.get(8)?,
+        devices: Vec::new(),
+    })
+}
+
+fn load_rollout_devices(
+    conn: &Connection,
+    rollout_id: i64,
+) -> rusqlite::Result<Vec<RolloutDevice>> {
+    let mut statement = conn.prepare(
+        "SELECT device_id, position, state, detail, updated_at_ms
+         FROM ota_rollout_devices
+         WHERE rollout_id = ?1
+         ORDER BY position, device_id",
+    )?;
+    let rows = statement.query_map([rollout_id], |row| {
+        Ok(RolloutDevice {
+            device_id: row.get(0)?,
+            position: row.get(1)?,
+            state: parse_column(row.get::<_, String>(2)?, 2)?,
+            detail: row.get(3)?,
+            updated_at_ms: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn load_rollout_device_states(
+    conn: &Connection,
+    rollout_id: i64,
+) -> rusqlite::Result<Vec<RolloutDeviceState>> {
+    let mut statement = conn.prepare(
+        "SELECT state
+         FROM ota_rollout_devices
+         WHERE rollout_id = ?1
+         ORDER BY position, device_id",
+    )?;
+    let rows = statement.query_map([rollout_id], |row| {
+        parse_column(row.get::<_, String>(0)?, 0)
+    })?;
+    rows.collect()
+}
+
+fn validate_rollout_devices(devices: &[String]) -> Result<(), RolloutError> {
+    if devices.is_empty() {
+        return Err(RolloutError::InvalidDevices(
+            "at least one device is required".into(),
+        ));
+    }
+    if devices.len() > MAX_ROLLOUT_DEVICES {
+        return Err(RolloutError::InvalidDevices(format!(
+            "at most {MAX_ROLLOUT_DEVICES} devices are allowed, got {}",
+            devices.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for device in devices {
+        if device.is_empty() {
+            return Err(RolloutError::InvalidDevices(
+                "device id must not be empty".into(),
+            ));
+        }
+        if !seen.insert(device.as_str()) {
+            return Err(RolloutError::InvalidDevices(format!(
+                "duplicate device id {device:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the newest `in_progress` or `paused` rollout with the same package
+/// and ordered device list as a new request.
+fn find_identical_rollout(
+    conn: &Connection,
+    sha256: &str,
+    devices: &[String],
+) -> rusqlite::Result<Option<Rollout>> {
+    let mut statement = conn.prepare(
+        "SELECT id, kind, target, version, sha256, state, canary_device,
+                created_at_ms, updated_at_ms
+         FROM ota_rollouts
+         WHERE sha256 = ?1 AND state IN ('in_progress','paused')
+         ORDER BY id DESC",
+    )?;
+    let candidates = statement
+        .query_map([sha256], decode_rollout)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for mut rollout in candidates {
+        rollout.devices = load_rollout_devices(conn, rollout.id)?;
+        let matches = rollout.devices.len() == devices.len()
+            && rollout
+                .devices
+                .iter()
+                .zip(devices)
+                .all(|(row, device)| row.device_id.as_str() == device.as_str());
+        if matches {
+            return Ok(Some(rollout));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest `in_progress` rollout listing a device.
+struct ActiveRolloutRow {
+    rollout_id: i64,
+    version: u32,
+}
+
+fn newest_active_rollout_row(
+    conn: &Connection,
+    device_id: &str,
+) -> rusqlite::Result<Option<ActiveRolloutRow>> {
+    conn.query_row(
+        "SELECT r.id, r.version
+         FROM ota_rollouts r
+         JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+         WHERE rd.device_id = ?1 AND r.state = 'in_progress'
+         ORDER BY r.id DESC
+         LIMIT 1",
+        [device_id],
+        |row| {
+            Ok(ActiveRolloutRow {
+                rollout_id: row.get(0)?,
+                version: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Updates the device's row in its newest `in_progress` rollout, recomputes
+/// the rollout state, and returns the rollout transition, if any.
+fn apply_device_report_to_rollout(
+    tx: &rusqlite::Transaction<'_>,
+    device_id: &str,
+    installed_version: u32,
+    device_state: DeviceState,
+    detail: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<RolloutEvent>> {
+    let Some(active) = newest_active_rollout_row(tx, device_id)? else {
+        return Ok(None);
+    };
+    let mapped = match device_state {
+        DeviceState::Active if installed_version == active.version => {
+            Some(RolloutDeviceState::Active)
+        }
+        DeviceState::Activating => Some(RolloutDeviceState::InProgress),
+        DeviceState::RolledBack => Some(RolloutDeviceState::RolledBack),
+        DeviceState::Failed => Some(RolloutDeviceState::Failed),
+        DeviceState::Active | DeviceState::Idle => None,
+    };
+    let Some(row_state) = mapped else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE ota_rollout_devices
+         SET state = ?1, detail = ?2, updated_at_ms = ?3
+         WHERE rollout_id = ?4 AND device_id = ?5",
+        params![
+            row_state.as_str(),
+            detail,
+            now_ms,
+            active.rollout_id,
+            device_id
+        ],
+    )?;
+    let states = load_rollout_device_states(tx, active.rollout_id)?;
+    let new_state = if states.iter().any(|state| {
+        matches!(
+            state,
+            RolloutDeviceState::RolledBack | RolloutDeviceState::Failed
+        )
+    }) {
+        RolloutState::Paused
+    } else if states
+        .iter()
+        .all(|state| matches!(state, RolloutDeviceState::Active))
+    {
+        RolloutState::Completed
+    } else {
+        RolloutState::InProgress
+    };
+    if new_state == RolloutState::InProgress {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE ota_rollouts SET state = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![new_state.as_str(), now_ms, active.rollout_id],
+    )?;
+    Ok(Some(match new_state {
+        RolloutState::Paused => RolloutEvent::Paused {
+            rollout_id: active.rollout_id,
+            version: active.version,
+            device_id: device_id.to_string(),
+            reason: if row_state == RolloutDeviceState::RolledBack {
+                PauseReason::RolledBack
+            } else {
+                PauseReason::Failed
+            },
+        },
+        RolloutState::Completed => RolloutEvent::Completed {
+            rollout_id: active.rollout_id,
+            version: active.version,
+        },
+        RolloutState::InProgress => return Ok(None),
+    }))
+}
+
+/// Returns the update offer for `device_id` when the canary gate allows it,
+/// marking its rollout row `in_progress` on offer.
+fn offer_update(
+    tx: &rusqlite::Transaction<'_>,
+    device_id: &str,
+    installed_version: u32,
+    now_ms: i64,
+) -> rusqlite::Result<Option<OtaUpdateOffer>> {
+    let candidate: Option<(i64, u32, String, String)> = tx
+        .query_row(
+            "SELECT r.id, r.version, r.sha256, r.canary_device
+             FROM ota_rollouts r
+             JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+             WHERE rd.device_id = ?1 AND rd.state = 'pending' AND r.state = 'in_progress'
+             ORDER BY r.id DESC
+             LIMIT 1",
+            [device_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((rollout_id, version, sha256, canary_device)) = candidate else {
+        return Ok(None);
+    };
+    if installed_version >= version {
+        return Ok(None);
+    }
+    if canary_device != device_id {
+        let canary_state: Option<RolloutDeviceState> = tx
+            .query_row(
+                "SELECT state FROM ota_rollout_devices WHERE rollout_id = ?1 AND device_id = ?2",
+                params![rollout_id, canary_device],
+                |row| parse_column(row.get::<_, String>(0)?, 0),
+            )
+            .optional()?;
+        if canary_state != Some(RolloutDeviceState::Active) {
+            return Ok(None);
+        }
+    }
+    let meta = tx
+        .query_row(
+            "SELECT sha256, kind, target, version, label, size, manifest_json
+             FROM ota_packages
+             WHERE sha256 = ?1",
+            [&sha256],
+            package_meta_from_row,
+        )
+        .optional()?;
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE ota_rollout_devices
+         SET state = 'in_progress', updated_at_ms = ?1
+         WHERE rollout_id = ?2 AND device_id = ?3",
+        params![now_ms, rollout_id, device_id],
+    )?;
+    Ok(Some(OtaUpdateOffer::from(&meta)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,7 +2372,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open fresh store");
 
         assert!(path.exists());
-        assert_eq!(storage.schema_version().expect("schema version"), 3);
+        assert_eq!(storage.schema_version().expect("schema version"), 4);
         assert_eq!(storage.count().expect("count"), 0);
         assert!(storage.recent(10).expect("recent").is_empty());
         let index_count: i64 = storage
@@ -834,11 +2399,11 @@ mod tests {
                 storage.ingest(stored, 1_000).expect("first ingest"),
                 IngestOutcome::Inserted
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 3);
+            assert_eq!(storage.schema_version().expect("schema version"), 4);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 3);
+        assert_eq!(reopened.schema_version().expect("schema version"), 4);
         assert_eq!(reopened.count().expect("count"), 1);
         assert_eq!(reopened.recent(10).expect("recent"), vec![stored]);
         assert_eq!(
@@ -911,7 +2476,7 @@ mod tests {
         let path = store_path(&dir);
         {
             let conn = Connection::open(&path).expect("create raw database");
-            conn.pragma_update(None, "user_version", 4u32)
+            conn.pragma_update(None, "user_version", 5u32)
                 .expect("set newer schema version");
         }
 
@@ -924,8 +2489,8 @@ mod tests {
                 supported,
             } => {
                 assert_eq!(error_path, &path);
-                assert_eq!(*found, 4);
-                assert_eq!(*supported, 3);
+                assert_eq!(*found, 5);
+                assert_eq!(*supported, 4);
             }
             other => panic!("expected UnsupportedSchema, got {other:?}"),
         }
@@ -935,11 +2500,11 @@ mod tests {
             "message names path: {message}"
         );
         assert!(
-            message.contains("schema version 4"),
+            message.contains("schema version 5"),
             "message names found version: {message}"
         );
         assert!(
-            message.contains("supported version 3"),
+            message.contains("supported version 4"),
             "message names supported version: {message}"
         );
 
@@ -947,7 +2512,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read version");
-        assert_eq!(version, 4, "failed open must not change user_version");
+        assert_eq!(version, 5, "failed open must not change user_version");
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'readings'",
@@ -1142,7 +2707,7 @@ mod tests {
     fn request_desired_with_base_zero_matches_absent_desired() {
         let dir = TempDir::new().expect("create temp dir");
         let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 3);
+        assert_eq!(storage.schema_version().expect("schema version"), 4);
 
         match storage
             .request_desired(config_node(), Some(0), 1, 1000, 1_000)
@@ -1336,7 +2901,7 @@ mod tests {
         }
 
         let reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 3);
+        assert_eq!(reopened.schema_version().expect("schema version"), 4);
         assert_eq!(
             reopened
                 .desired_config(config_node())
@@ -1354,10 +2919,10 @@ mod tests {
     }
 
     #[test]
-    fn config_tables_exist_at_schema_version_3_with_checks() {
+    fn config_tables_exist_at_schema_version_4_with_checks() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 3);
+        assert_eq!(storage.schema_version().expect("schema version"), 4);
 
         let count: i64 = storage
             .conn
@@ -1392,5 +2957,1215 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    fn ota_sha(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    fn ota_meta(sha_byte: u8, version: u32, bytes_len: u64) -> OtaPackageMeta {
+        OtaPackageMeta {
+            sha256: ota_sha(sha_byte),
+            kind: OtaKind::PiOs,
+            target: "pi-gateway".to_string(),
+            version,
+            label: format!("0.{version}.0"),
+            size: bytes_len,
+            manifest_json: format!("{{\"schema\":1,\"version\":{version}}}"),
+        }
+    }
+
+    fn store_ota(storage: &mut Storage, version: u32, now_ms: i64) -> OtaPackageMeta {
+        let bytes = vec![version as u8; 12];
+        let meta = ota_meta(version as u8, version, bytes.len() as u64);
+        assert!(
+            storage
+                .store_ota_package(&meta, &bytes, now_ms)
+                .expect("store package")
+        );
+        meta
+    }
+
+    fn device_list(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    fn ota_report(device: &str, version: u32, state: DeviceState, detail: &str) -> HeartbeatReport {
+        HeartbeatReport {
+            device_id: device.to_string(),
+            kind: OtaKind::PiOs,
+            target: "pi-gateway".to_string(),
+            installed_version: version,
+            installed_sha256: (version > 0).then(|| ota_sha(version as u8)),
+            state,
+            detail: detail.to_string(),
+        }
+    }
+
+    fn delivery_ack(
+        device: &str,
+        meta: &OtaPackageMeta,
+        outcome: DeliveryOutcome,
+        active_version: u32,
+        detail: &str,
+    ) -> DeliveryAck {
+        DeliveryAck {
+            device_id: device.to_string(),
+            kind: OtaKind::PiOs,
+            target: "pi-gateway".to_string(),
+            version: meta.version,
+            sha256: meta.sha256.clone(),
+            outcome,
+            active_version,
+            active_sha256: (active_version > 0).then(|| ota_sha(active_version as u8)),
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn version_3_store_gains_ota_tables_and_keeps_configs() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        {
+            let conn = Connection::open(&path).expect("create raw database");
+            for &(_, sql) in MIGRATIONS.iter().take(3) {
+                conn.execute_batch(sql).expect("apply older migration");
+            }
+            conn.pragma_update(None, "user_version", 3u32)
+                .expect("set schema version 3");
+            conn.execute(
+                "INSERT INTO desired_configs (node_id, revision, interval_ms, requested_at_ms)
+                 VALUES (?1, 2, 1000, 500)",
+                params![config_node().0],
+            )
+            .expect("insert desired config");
+        }
+
+        let storage = Storage::open(&path).expect("migrate store");
+        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(
+            storage
+                .desired_config(config_node())
+                .expect("query")
+                .map(|config| config.revision),
+            Some(2)
+        );
+        let count: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN
+                     ('ota_packages', 'ota_devices', 'ota_rollouts', 'ota_rollout_devices')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table lookup");
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn ota_migration_creates_tables_and_checks_at_schema_version_4() {
+        let dir = TempDir::new().expect("create temp dir");
+        let storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_eq!(storage.schema_version().expect("schema version"), 4);
+
+        let count: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN
+                     ('ota_packages', 'ota_devices', 'ota_rollouts', 'ota_rollout_devices')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table lookup");
+        assert_eq!(count, 4);
+
+        // sha256 must be 64 characters.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO ota_packages
+                         (sha256, kind, target, version, label, size, manifest_json, package, uploaded_at_ms)
+                     VALUES ('short', 'pi-os', 'pi-gateway', 1, '0.1.0', 1, '{}', x'00', 1)",
+                    [],
+                )
+                .is_err()
+        );
+        // kind must be pi-os or stm32-node.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO ota_packages
+                         (sha256, kind, target, version, label, size, manifest_json, package, uploaded_at_ms)
+                     VALUES (?1, 'other', 'pi-gateway', 1, '0.1.0', 1, '{}', x'00', 1)",
+                    [ota_sha(1)],
+                )
+                .is_err()
+        );
+        // device state is constrained.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO ota_devices
+                         (device_id, kind, target, installed_version, installed_sha256, state, detail,
+                          last_heartbeat_at_ms, heartbeat_stale, updated_at_ms)
+                     VALUES ('d1', 'pi-os', 'pi-gateway', 0, NULL, 'unknown', '', 1, 0, 1)",
+                    [],
+                )
+                .is_err()
+        );
+        // A rollout must reference a stored package.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO ota_rollouts
+                         (kind, target, version, sha256, state, canary_device, created_at_ms, updated_at_ms)
+                     VALUES ('pi-os', 'pi-gateway', 1, ?1, 'in_progress', 'd1', 1, 1)",
+                    [ota_sha(9)],
+                )
+                .is_err()
+        );
+        // A rollout device must reference a stored rollout.
+        assert!(
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO ota_rollout_devices
+                         (rollout_id, device_id, position, state, detail, updated_at_ms)
+                     VALUES (99, 'd1', 0, 'pending', '', 1)",
+                    [],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ota_package_store_is_idempotent_and_readable() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 2, 1_000);
+        let bytes = vec![2u8; 12];
+
+        // A duplicate sha256 is a no-op keeping the original row.
+        let mut duplicate = meta.clone();
+        duplicate.label = "other".to_string();
+        assert!(
+            !storage
+                .store_ota_package(&duplicate, &bytes, 2_000)
+                .expect("duplicate")
+        );
+
+        let stored = storage
+            .ota_package(&meta.sha256)
+            .expect("read")
+            .expect("package");
+        assert_eq!(stored.meta, meta);
+        assert_eq!(stored.bytes, bytes);
+        assert_eq!(
+            storage.ota_package_meta(&meta.sha256).expect("meta"),
+            Some(meta.clone())
+        );
+        assert_eq!(storage.ota_package(&ota_sha(9)).expect("missing"), None);
+        assert_eq!(
+            storage.ota_package_meta(&ota_sha(9)).expect("missing"),
+            None
+        );
+    }
+
+    #[test]
+    fn ota_package_store_validates_metadata() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let bytes = vec![1u8; 4];
+
+        let mut short_sha = ota_meta(1, 1, 4);
+        short_sha.sha256 = "abc".to_string();
+        assert!(matches!(
+            storage.store_ota_package(&short_sha, &bytes, 1_000),
+            Err(StorageError::InvalidOta { .. })
+        ));
+
+        let mut zero_version = ota_meta(1, 1, 4);
+        zero_version.version = 0;
+        assert!(matches!(
+            storage.store_ota_package(&zero_version, &bytes, 1_000),
+            Err(StorageError::InvalidOta { .. })
+        ));
+
+        let wrong_size = ota_meta(1, 1, 5);
+        assert!(matches!(
+            storage.store_ota_package(&wrong_size, &bytes, 1_000),
+            Err(StorageError::InvalidOta { .. })
+        ));
+        assert_eq!(storage.ota_package(&ota_sha(1)).expect("read"), None);
+    }
+
+    #[test]
+    fn create_rollout_validates_package_and_devices() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+
+        // Unknown package.
+        match storage.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            2,
+            &ota_sha(9),
+            &devices,
+            2_000,
+        ) {
+            Err(RolloutError::UnknownPackage(sha)) => assert_eq!(sha, ota_sha(9)),
+            other => panic!("expected UnknownPackage, got {other:?}"),
+        }
+        // Kind, target, and version must match the stored package.
+        for (kind, target, version) in [
+            (OtaKind::Stm32Node, "pi-gateway", 2),
+            (OtaKind::PiOs, "other-target", 2),
+            (OtaKind::PiOs, "pi-gateway", 3),
+        ] {
+            match storage.create_ota_rollout(kind, target, version, &meta.sha256, &devices, 2_000) {
+                Err(RolloutError::PackageMismatch {
+                    package_kind,
+                    package_target,
+                    package_version,
+                    ..
+                }) => {
+                    assert_eq!(package_kind, OtaKind::PiOs);
+                    assert_eq!(package_target, "pi-gateway");
+                    assert_eq!(package_version, 2);
+                }
+                other => panic!("expected PackageMismatch, got {other:?}"),
+            }
+        }
+        // Device list rules: 1..=32 unique non-empty.
+        for bad in [
+            Vec::new(),
+            device_list(&["pi-gateway-01", "pi-gateway-01"]),
+            device_list(&["pi-gateway-01", ""]),
+            (0..33)
+                .map(|index| format!("device-{index}"))
+                .collect::<Vec<_>>(),
+        ] {
+            assert!(matches!(
+                storage.create_ota_rollout(
+                    OtaKind::PiOs,
+                    "pi-gateway",
+                    2,
+                    &meta.sha256,
+                    &bad,
+                    2_000
+                ),
+                Err(RolloutError::InvalidDevices(_))
+            ));
+        }
+        // Nothing was written by any rejected request.
+        let status = storage.ota_status(2_000, 15_000).expect("status");
+        assert!(status.rollouts.is_empty());
+        assert!(status.devices.is_empty());
+
+        // A valid create inserts the rollout and pending device rows in order.
+        let rollout = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+        assert_eq!(rollout.id, 1);
+        assert_eq!(rollout.kind, OtaKind::PiOs);
+        assert_eq!(rollout.target, "pi-gateway");
+        assert_eq!(rollout.version, 2);
+        assert_eq!(rollout.sha256, meta.sha256);
+        assert_eq!(rollout.state, RolloutState::InProgress);
+        assert_eq!(rollout.canary_device, "pi-gateway-01");
+        assert_eq!(rollout.created_at_ms, 2_000);
+        assert_eq!(rollout.updated_at_ms, 2_000);
+        assert_eq!(
+            rollout.devices,
+            vec![
+                RolloutDevice {
+                    device_id: "pi-gateway-01".into(),
+                    position: 0,
+                    state: RolloutDeviceState::Pending,
+                    detail: String::new(),
+                    updated_at_ms: 2_000,
+                },
+                RolloutDevice {
+                    device_id: "pi-gateway-02".into(),
+                    position: 1,
+                    state: RolloutDeviceState::Pending,
+                    detail: String::new(),
+                    updated_at_ms: 2_000,
+                },
+            ]
+        );
+        // The maximum of 32 devices is accepted.
+        let many: Vec<String> = (0..32).map(|index| format!("bulk-{index:02}")).collect();
+        let rollout = storage
+            .create_ota_rollout(OtaKind::PiOs, "pi-gateway", 2, &meta.sha256, &many, 3_000)
+            .expect("create 32-device rollout");
+        assert_eq!(rollout.devices.len(), 32);
+        assert_eq!(rollout.devices[31].position, 31);
+    }
+
+    #[test]
+    fn create_rollout_returns_existing_and_rejects_busy_devices() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+        let first = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+
+        // Repeating the identical request returns the existing rollout.
+        match storage.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            2,
+            &meta.sha256,
+            &devices,
+            3_000,
+        ) {
+            Err(RolloutError::Existing(existing)) => assert_eq!(*existing, first),
+            other => panic!("expected Existing, got {other:?}"),
+        }
+        // A different device order is not identical, and its first device is busy.
+        let reversed = device_list(&["pi-gateway-02", "pi-gateway-01"]);
+        match storage.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            2,
+            &meta.sha256,
+            &reversed,
+            3_000,
+        ) {
+            Err(RolloutError::DeviceBusy(device)) => assert_eq!(device, "pi-gateway-02"),
+            other => panic!("expected DeviceBusy, got {other:?}"),
+        }
+        // A new package version cannot start while a listed device is busy.
+        let meta3 = store_ota(&mut storage, 3, 3_000);
+        match storage.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            3,
+            &meta3.sha256,
+            &device_list(&["pi-gateway-02"]),
+            4_000,
+        ) {
+            Err(RolloutError::DeviceBusy(device)) => assert_eq!(device, "pi-gateway-02"),
+            other => panic!("expected DeviceBusy, got {other:?}"),
+        }
+
+        // Pausing the rollout stops it blocking a new rollout, and an
+        // identical request still returns the paused rollout as Existing.
+        let paused = storage
+            .record_ota_heartbeat(
+                &ota_report(
+                    "pi-gateway-01",
+                    1,
+                    DeviceState::RolledBack,
+                    "health_check_failed",
+                ),
+                5_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(
+            paused.rollout_event,
+            Some(RolloutEvent::Paused {
+                rollout_id: first.id,
+                version: 2,
+                device_id: "pi-gateway-01".into(),
+                reason: PauseReason::RolledBack,
+            })
+        );
+        match storage.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            2,
+            &meta.sha256,
+            &devices,
+            6_000,
+        ) {
+            Err(RolloutError::Existing(existing)) => {
+                assert_eq!(existing.id, first.id);
+                assert_eq!(existing.state, RolloutState::Paused);
+                assert_eq!(existing.updated_at_ms, 5_000);
+                assert_eq!(existing.devices[0].state, RolloutDeviceState::RolledBack);
+            }
+            other => panic!("expected Existing paused rollout, got {other:?}"),
+        }
+        let next = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                3,
+                &meta3.sha256,
+                &devices,
+                7_000,
+            )
+            .expect("new rollout after pause");
+        assert_eq!(next.id, first.id + 1);
+        assert_eq!(next.state, RolloutState::InProgress);
+        assert_eq!(next.version, 3);
+    }
+
+    #[test]
+    fn heartbeat_upserts_devices_and_gates_non_canary_until_canary_is_active() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+        let rollout = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+        let offer = OtaUpdateOffer::from(&meta);
+
+        // The canary heartbeat is offered the update and its row starts.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                3_000,
+            )
+            .expect("canary heartbeat");
+        assert_eq!(result.update, Some(offer.clone()));
+        assert!(!result.recovered);
+        assert_eq!(result.rollout_event, None);
+        let status = storage.ota_status(3_000, 15_000).expect("status");
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(
+            status.devices[0],
+            OtaDeviceStatus {
+                device_id: "pi-gateway-01".into(),
+                kind: OtaKind::PiOs,
+                target: "pi-gateway".into(),
+                installed_version: 1,
+                installed_sha256: Some(ota_sha(1)),
+                state: DeviceState::Active,
+                detail: "healthy".into(),
+                last_heartbeat_at_ms: 3_000,
+                heartbeat: HeartbeatHealth::Online,
+            }
+        );
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::InProgress
+        );
+
+        // A non-canary heartbeat is not offered while the canary is only
+        // in_progress.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 1, DeviceState::Active, "healthy"),
+                4_000,
+            )
+            .expect("non-canary heartbeat");
+        assert_eq!(result.update, None);
+        let status = storage.ota_status(4_000, 15_000).expect("status");
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Pending
+        );
+
+        // Canary activating keeps the row in_progress and offers nothing.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Activating, "activating"),
+                5_000,
+            )
+            .expect("canary activating");
+        assert_eq!(result.update, None);
+        let status = storage.ota_status(5_000, 15_000).expect("status");
+        assert_eq!(status.devices[0].state, DeviceState::Activating);
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::InProgress
+        );
+        assert_eq!(status.rollouts[0].devices[0].detail, "activating");
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+
+        // Canary active at the rollout version unlocks the non-canary.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 2, DeviceState::Active, "healthy"),
+                6_000,
+            )
+            .expect("canary active");
+        assert_eq!(result.update, None);
+        assert_eq!(result.rollout_event, None);
+        let status = storage.ota_status(6_000, 15_000).expect("status");
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::Active
+        );
+        assert_eq!(status.rollouts[0].devices[0].detail, "healthy");
+
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 1, DeviceState::Active, "healthy"),
+                7_000,
+            )
+            .expect("non-canary heartbeat");
+        assert_eq!(result.update, Some(offer));
+        assert_eq!(result.rollout_event, None);
+        let status = storage.ota_status(7_000, 15_000).expect("status");
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::InProgress
+        );
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+
+        // The last active report completes the rollout.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 2, DeviceState::Active, "healthy"),
+                8_000,
+            )
+            .expect("non-canary active");
+        assert_eq!(result.update, None);
+        assert_eq!(
+            result.rollout_event,
+            Some(RolloutEvent::Completed {
+                rollout_id: rollout.id,
+                version: 2,
+            })
+        );
+        let status = storage.ota_status(8_000, 15_000).expect("status");
+        assert_eq!(status.rollouts[0].state, RolloutState::Completed);
+        assert_eq!(status.rollouts[0].updated_at_ms, 8_000);
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Active
+        );
+    }
+
+    #[test]
+    fn heartbeat_pauses_rollout_on_rolled_back_and_failed() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta2 = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+        let rollout2 = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta2.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create v2 rollout");
+        // Offer, then roll back on the canary.
+        assert!(
+            storage
+                .record_ota_heartbeat(
+                    &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                    3_000
+                )
+                .expect("heartbeat")
+                .update
+                .is_some()
+        );
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report(
+                    "pi-gateway-01",
+                    1,
+                    DeviceState::RolledBack,
+                    "health_check_failed",
+                ),
+                4_000,
+            )
+            .expect("rolled back heartbeat");
+        assert_eq!(result.update, None);
+        assert_eq!(
+            result.rollout_event,
+            Some(RolloutEvent::Paused {
+                rollout_id: rollout2.id,
+                version: 2,
+                device_id: "pi-gateway-01".into(),
+                reason: PauseReason::RolledBack,
+            })
+        );
+        let status = storage.ota_status(4_000, 15_000).expect("status");
+        assert_eq!(status.rollouts[0].state, RolloutState::Paused);
+        assert_eq!(status.rollouts[0].updated_at_ms, 4_000);
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::RolledBack
+        );
+        assert_eq!(status.rollouts[0].devices[0].detail, "health_check_failed");
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Pending
+        );
+        assert_eq!(status.devices[0].state, DeviceState::RolledBack);
+
+        // A non-canary failure on a new rollout also pauses it.
+        let meta3 = store_ota(&mut storage, 3, 5_000);
+        let rollout3 = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                3,
+                &meta3.sha256,
+                &devices,
+                5_000,
+            )
+            .expect("create v3 rollout");
+        // Canary is active at v2, so it is offered v3.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 2, DeviceState::Active, "healthy"),
+                6_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(result.update, Some(OtaUpdateOffer::from(&meta3)));
+        // Canary becomes active at v3.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 3, DeviceState::Active, "healthy"),
+                7_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(result.rollout_event, None);
+        // Non-canary is offered v3 and fails.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 2, DeviceState::Active, "healthy"),
+                8_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(result.update, Some(OtaUpdateOffer::from(&meta3)));
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report(
+                    "pi-gateway-02",
+                    2,
+                    DeviceState::Failed,
+                    "rejected:downgrade",
+                ),
+                9_000,
+            )
+            .expect("failed heartbeat");
+        assert_eq!(result.update, None);
+        assert_eq!(
+            result.rollout_event,
+            Some(RolloutEvent::Paused {
+                rollout_id: rollout3.id,
+                version: 3,
+                device_id: "pi-gateway-02".into(),
+                reason: PauseReason::Failed,
+            })
+        );
+        let status = storage.ota_status(9_000, 15_000).expect("status");
+        let v3 = status
+            .rollouts
+            .iter()
+            .find(|rollout| rollout.id == rollout3.id)
+            .expect("v3 rollout");
+        assert_eq!(v3.state, RolloutState::Paused);
+        assert_eq!(v3.devices[1].state, RolloutDeviceState::Failed);
+        assert_eq!(v3.devices[1].detail, "rejected:downgrade");
+        // Paused rollouts offer nothing.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 3, DeviceState::Active, "healthy"),
+                10_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(result.update, None);
+    }
+
+    #[test]
+    fn delivery_ack_updates_device_and_rollout_without_an_offer() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta2 = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+        let rollout = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta2.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+
+        // Phone reports the canary installed the package (no direct heartbeat).
+        let event = storage
+            .record_ota_delivery_ack(
+                &delivery_ack(
+                    "pi-gateway-01",
+                    &meta2,
+                    DeliveryOutcome::Installed,
+                    2,
+                    "health check passed",
+                ),
+                3_000,
+            )
+            .expect("delivery ack");
+        assert_eq!(event, None);
+        let status = storage.ota_status(3_000, 15_000).expect("status");
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].device_id, "pi-gateway-01");
+        assert_eq!(status.devices[0].state, DeviceState::Active);
+        assert_eq!(status.devices[0].installed_version, 2);
+        assert_eq!(status.devices[0].installed_sha256, Some(ota_sha(2)));
+        assert_eq!(status.devices[0].detail, "health check passed");
+        assert_eq!(status.devices[0].last_heartbeat_at_ms, 3_000);
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::Active
+        );
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+
+        // Phone reports the non-canary installed: the rollout completes.
+        let event = storage
+            .record_ota_delivery_ack(
+                &delivery_ack(
+                    "pi-gateway-02",
+                    &meta2,
+                    DeliveryOutcome::Installed,
+                    2,
+                    "health check passed",
+                ),
+                4_000,
+            )
+            .expect("delivery ack");
+        assert_eq!(
+            event,
+            Some(RolloutEvent::Completed {
+                rollout_id: rollout.id,
+                version: 2,
+            })
+        );
+        let status = storage.ota_status(4_000, 15_000).expect("status");
+        assert_eq!(status.rollouts[0].state, RolloutState::Completed);
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Active
+        );
+        assert_eq!(status.devices[1].installed_version, 2);
+
+        // A rolled_back ack on a new rollout pauses it and records the
+        // restored active version from the report.
+        let meta3 = store_ota(&mut storage, 3, 5_000);
+        let rollout3 = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                3,
+                &meta3.sha256,
+                &devices,
+                5_000,
+            )
+            .expect("create v3 rollout");
+        let event = storage
+            .record_ota_delivery_ack(
+                &delivery_ack(
+                    "pi-gateway-01",
+                    &meta3,
+                    DeliveryOutcome::RolledBack,
+                    2,
+                    "health check failed",
+                ),
+                6_000,
+            )
+            .expect("delivery ack");
+        assert_eq!(
+            event,
+            Some(RolloutEvent::Paused {
+                rollout_id: rollout3.id,
+                version: 3,
+                device_id: "pi-gateway-01".into(),
+                reason: PauseReason::RolledBack,
+            })
+        );
+        let status = storage.ota_status(6_000, 15_000).expect("status");
+        let device = status
+            .devices
+            .iter()
+            .find(|device| device.device_id == "pi-gateway-01")
+            .expect("device");
+        assert_eq!(device.state, DeviceState::RolledBack);
+        assert_eq!(device.installed_version, 2);
+        assert_eq!(device.installed_sha256, Some(ota_sha(2)));
+        assert_eq!(device.detail, "health check failed");
+        // The delivery ack did not refresh the device's heartbeat timestamp.
+        assert_eq!(device.last_heartbeat_at_ms, 3_000);
+        let v3 = status
+            .rollouts
+            .iter()
+            .find(|rollout| rollout.id == rollout3.id)
+            .expect("v3 rollout");
+        assert_eq!(v3.state, RolloutState::Paused);
+        assert_eq!(v3.devices[0].state, RolloutDeviceState::RolledBack);
+
+        // A failed ack pauses a rollout too.
+        let meta4 = store_ota(&mut storage, 4, 7_000);
+        let rollout4 = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                4,
+                &meta4.sha256,
+                &device_list(&["pi-gateway-03"]),
+                7_000,
+            )
+            .expect("create v4 rollout");
+        let event = storage
+            .record_ota_delivery_ack(
+                &delivery_ack(
+                    "pi-gateway-03",
+                    &meta4,
+                    DeliveryOutcome::Failed,
+                    0,
+                    "rejected:wrong_target",
+                ),
+                8_000,
+            )
+            .expect("delivery ack");
+        assert_eq!(
+            event,
+            Some(RolloutEvent::Paused {
+                rollout_id: rollout4.id,
+                version: 4,
+                device_id: "pi-gateway-03".into(),
+                reason: PauseReason::Failed,
+            })
+        );
+        let status = storage.ota_status(8_000, 15_000).expect("status");
+        let v4 = status
+            .rollouts
+            .iter()
+            .find(|rollout| rollout.id == rollout4.id)
+            .expect("v4 rollout");
+        assert_eq!(v4.state, RolloutState::Paused);
+        assert_eq!(v4.devices[0].state, RolloutDeviceState::Failed);
+    }
+
+    #[test]
+    fn stale_sweep_marks_pauses_and_recovers_devices() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta2 = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+        let rollout = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta2.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+        // Canary is offered, non-canary stays pending; both heartbeat at 3_000.
+        storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                3_000,
+            )
+            .expect("canary heartbeat");
+        storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 1, DeviceState::Active, "healthy"),
+                3_000,
+            )
+            .expect("non-canary heartbeat");
+
+        // Exactly at the timeout boundary no device is stale yet.
+        assert_eq!(
+            storage
+                .sweep_stale_heartbeats(18_000, 15_000)
+                .expect("sweep"),
+            Vec::<String>::new()
+        );
+        let status = storage.ota_status(18_000, 15_000).expect("status");
+        assert!(
+            status
+                .devices
+                .iter()
+                .all(|device| device.heartbeat == HeartbeatHealth::Online)
+        );
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+
+        // One millisecond past the timeout both devices become stale and the
+        // rollout pauses with detail heartbeat_stale on both device rows.
+        assert_eq!(
+            storage
+                .sweep_stale_heartbeats(18_001, 15_000)
+                .expect("sweep"),
+            device_list(&["pi-gateway-01", "pi-gateway-02"])
+        );
+        let status = storage.ota_status(18_001, 15_000).expect("status");
+        assert!(
+            status
+                .devices
+                .iter()
+                .all(|device| device.heartbeat == HeartbeatHealth::Stale)
+        );
+        let paused = &status.rollouts[0];
+        assert_eq!(paused.id, rollout.id);
+        assert_eq!(paused.state, RolloutState::Paused);
+        assert_eq!(paused.updated_at_ms, 18_001);
+        assert_eq!(paused.devices[0].detail, "heartbeat_stale");
+        assert_eq!(paused.devices[1].detail, "heartbeat_stale");
+        assert_eq!(paused.devices[0].state, RolloutDeviceState::InProgress);
+        assert_eq!(paused.devices[1].state, RolloutDeviceState::Pending);
+
+        // Already-marked devices are not reported again.
+        assert_eq!(
+            storage
+                .sweep_stale_heartbeats(19_000, 15_000)
+                .expect("sweep"),
+            Vec::<String>::new()
+        );
+
+        // The next heartbeat clears the stale flag and reports recovery.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                20_000,
+            )
+            .expect("recovering heartbeat");
+        assert!(result.recovered);
+        assert_eq!(result.update, None);
+        let status = storage.ota_status(20_000, 15_000).expect("status");
+        let canary = status
+            .devices
+            .iter()
+            .find(|device| device.device_id == "pi-gateway-01")
+            .expect("canary");
+        let other = status
+            .devices
+            .iter()
+            .find(|device| device.device_id == "pi-gateway-02")
+            .expect("other");
+        assert_eq!(canary.heartbeat, HeartbeatHealth::Online);
+        assert_eq!(other.heartbeat, HeartbeatHealth::Stale);
+        // Paused rollouts stay paused after recovery.
+        assert_eq!(status.rollouts[0].state, RolloutState::Paused);
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                21_000,
+            )
+            .expect("healthy heartbeat");
+        assert!(!result.recovered);
+
+        // A stale device that later joins an in-progress rollout pauses it on
+        // the next sweep even though it is not newly stale.
+        let result = storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-03", 1, DeviceState::Active, "healthy"),
+                22_000,
+            )
+            .expect("heartbeat");
+        assert!(!result.recovered);
+        assert_eq!(
+            storage
+                .sweep_stale_heartbeats(40_000, 15_000)
+                .expect("sweep"),
+            device_list(&["pi-gateway-01", "pi-gateway-03"])
+        );
+        let meta3 = store_ota(&mut storage, 3, 40_000);
+        let late = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                3,
+                &meta3.sha256,
+                &device_list(&["pi-gateway-03"]),
+                41_000,
+            )
+            .expect("create rollout for stale device");
+        assert_eq!(late.state, RolloutState::InProgress);
+        assert_eq!(
+            storage
+                .sweep_stale_heartbeats(42_000, 15_000)
+                .expect("sweep"),
+            Vec::<String>::new()
+        );
+        let status = storage.ota_status(42_000, 15_000).expect("status");
+        let late_status = status
+            .rollouts
+            .iter()
+            .find(|rollout| rollout.id == late.id)
+            .expect("late rollout");
+        assert_eq!(late_status.state, RolloutState::Paused);
+        assert_eq!(late_status.devices[0].detail, "heartbeat_stale");
+        assert_eq!(late_status.updated_at_ms, 42_000);
+    }
+
+    #[test]
+    fn ota_status_reports_packages_devices_and_rollout_states() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 2, 1_000);
+        let devices = device_list(&["pi-gateway-02", "pi-gateway-01"]);
+        let rollout = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                2,
+                &meta.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+        // pi-gateway-02 is the canary (first in the list).
+        assert_eq!(rollout.canary_device, "pi-gateway-02");
+        storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-02", 1, DeviceState::Active, "healthy"),
+                3_000,
+            )
+            .expect("canary heartbeat");
+        storage
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 0, DeviceState::Idle, "idle"),
+                4_000,
+            )
+            .expect("other heartbeat");
+
+        let status = storage.ota_status(18_001, 15_000).expect("status");
+        assert_eq!(status.packages, vec![meta.clone()]);
+        // Devices are ordered by id; 01 is online, 02 is past the timeout.
+        assert_eq!(status.devices.len(), 2);
+        assert_eq!(status.devices[0].device_id, "pi-gateway-01");
+        assert_eq!(status.devices[0].heartbeat, HeartbeatHealth::Online);
+        assert_eq!(status.devices[0].last_heartbeat_at_ms, 4_000);
+        assert_eq!(status.devices[1].device_id, "pi-gateway-02");
+        assert_eq!(status.devices[1].heartbeat, HeartbeatHealth::Stale);
+        assert_eq!(status.devices[1].last_heartbeat_at_ms, 3_000);
+        // Rollout devices keep the requested order, not device-id order.
+        assert_eq!(status.rollouts.len(), 1);
+        assert_eq!(status.rollouts[0].id, rollout.id);
+        assert_eq!(
+            status.rollouts[0]
+                .devices
+                .iter()
+                .map(|device| device.device_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pi-gateway-02", "pi-gateway-01"]
+        );
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::InProgress
+        );
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Pending
+        );
+
+        let status = storage.ota_status(19_001, 15_000).expect("status");
+        assert_eq!(status.devices[0].heartbeat, HeartbeatHealth::Stale);
+    }
+
+    #[test]
+    fn ota_state_survives_reopen() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        let (meta, rollout) = {
+            let mut storage = Storage::open(&path).expect("open fresh store");
+            let meta = store_ota(&mut storage, 2, 1_000);
+            let devices = device_list(&["pi-gateway-01", "pi-gateway-02"]);
+            let rollout = storage
+                .create_ota_rollout(
+                    OtaKind::PiOs,
+                    "pi-gateway",
+                    2,
+                    &meta.sha256,
+                    &devices,
+                    2_000,
+                )
+                .expect("create rollout");
+            let result = storage
+                .record_ota_heartbeat(
+                    &ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy"),
+                    3_000,
+                )
+                .expect("heartbeat");
+            assert_eq!(result.update, Some(OtaUpdateOffer::from(&meta)));
+            (meta, rollout)
+        };
+
+        let mut reopened = Storage::open(&path).expect("reopen store");
+        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        let package = reopened
+            .ota_package(&meta.sha256)
+            .expect("read")
+            .expect("package");
+        assert_eq!(package.meta, meta);
+        assert_eq!(package.bytes, vec![2u8; 12]);
+        let status = reopened.ota_status(3_000, 15_000).expect("status");
+        assert_eq!(status.packages, vec![meta.clone()]);
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].device_id, "pi-gateway-01");
+        assert_eq!(status.rollouts.len(), 1);
+        assert_eq!(status.rollouts[0].id, rollout.id);
+        assert_eq!(status.rollouts[0].state, RolloutState::InProgress);
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::InProgress
+        );
+        assert_eq!(status.rollouts[0].devices[0].updated_at_ms, 3_000);
+        assert_eq!(
+            status.rollouts[0].devices[1].state,
+            RolloutDeviceState::Pending
+        );
+        // The identical rollout request still reports Existing after reopen.
+        match reopened.create_ota_rollout(
+            OtaKind::PiOs,
+            "pi-gateway",
+            2,
+            &meta.sha256,
+            &device_list(&["pi-gateway-01", "pi-gateway-02"]),
+            4_000,
+        ) {
+            Err(RolloutError::Existing(existing)) => assert_eq!(existing.id, rollout.id),
+            other => panic!("expected Existing, got {other:?}"),
+        }
+        let result = reopened
+            .record_ota_heartbeat(
+                &ota_report("pi-gateway-01", 1, DeviceState::Activating, "activating"),
+                4_000,
+            )
+            .expect("heartbeat");
+        assert_eq!(result.update, None);
+        let status = reopened.ota_status(4_000, 15_000).expect("status");
+        assert_eq!(
+            status.rollouts[0].devices[0].state,
+            RolloutDeviceState::InProgress
+        );
+        assert_eq!(status.rollouts[0].devices[0].detail, "activating");
     }
 }

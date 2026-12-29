@@ -1,8 +1,8 @@
 # Storage
 
 Durable fleet store on SQLite, owned by the fleet server. The crate owns the
-`readings`, `faults`, and config schemas and their versioned SQL migrations in
-`migrations/`, applied on open with `PRAGMA user_version`.
+`readings`, `faults`, config, and signed-OTA schemas and their versioned SQL
+migrations in `migrations/`, applied on open with `PRAGMA user_version`.
 
 ## What it owns
 
@@ -36,6 +36,55 @@ Durable fleet store on SQLite, owned by the fleet server. The crate owns the
   `Storage::desired_config(node)`, and `Storage::applied_config(node)` read
   the config tables, ordered by node id for startup loads.
 
+## OTA state
+
+Every OTA method runs in one transaction (`BEGIN IMMEDIATE` for writes) and
+implements the rollout, canary, heartbeat, delivery-ack, and stale-sweep rules
+of `docs/m4-signed-ota.md` §4.5.1:
+
+- `Storage::store_ota_package(meta, bytes, now_ms)` inserts a package by
+  `sha256`; a duplicate returns `false` and keeps the original row. `meta`
+  (`OtaPackageMeta`) carries the package metadata and `manifest_json`;
+  `meta.sha256` must be 64 characters, `meta.version` positive, and
+  `meta.size` equal to `bytes.len()`. `Storage::ota_package(sha256)` returns
+  metadata plus bytes and `Storage::ota_package_meta(sha256)` metadata only.
+- `Storage::create_ota_rollout(kind, target, version, sha256, devices, now_ms)`
+  requires 1..=32 unique non-empty device ids (the first is the canary) and a
+  stored package matching `kind`/`target`/`version`. An identical
+  `in_progress` or `paused` rollout (same package and ordered device list)
+  returns `Err(RolloutError::Existing(rollout))`; any listed device already in
+  an `in_progress` rollout returns `Err(RolloutError::DeviceBusy(device))`.
+  Otherwise it inserts the rollout `in_progress` with every device row
+  `pending` at its list index.
+- `Storage::record_ota_heartbeat(report, now_ms)` upserts `ota_devices` with
+  `last_heartbeat_at_ms = now_ms` and `heartbeat_stale = 0`, updates the
+  device's newest `in_progress` rollout row (`active` at the rollout version →
+  `active`, `activating` → `in_progress`, `rolled_back` → `rolled_back`,
+  `failed` → `failed`), and recomputes the rollout state (any
+  `rolled_back`/`failed` → `paused`; all `active` → `completed`; else
+  `in_progress`). It offers the package only when the device's row is
+  `pending` in an `in_progress` rollout, `installed_version` is below the
+  rollout version, and the device is the canary or the canary row is `active`;
+  an offer marks the device row `in_progress`. `HeartbeatResult` carries the
+  offer, `recovered` (the device was previously `heartbeat_stale` and the
+  heartbeat cleared the flag), and the rollout transition, if any.
+- `Storage::record_ota_delivery_ack(ack, now_ms)` applies a phone
+  `delivery_ack` report: `installed` sets the device `active` with
+  `installed_version = active_version`, `rolled_back`/`failed` set the device
+  state, and the rollout row update and pause/completion rules match a direct
+  heartbeat with no update offer. An existing device row's heartbeat timestamp
+  and stale flag are left unchanged. Returns the rollout transition, if any.
+- `Storage::sweep_stale_heartbeats(now_ms, timeout_ms)` marks devices with
+  `heartbeat_stale = 0` and `now_ms - last_heartbeat_at_ms > timeout_ms` stale
+  and returns those newly stale device ids (ordered by id) for logging. Every
+  stale device (newly marked or already marked) with a `pending`/`in_progress`
+  row in an `in_progress` rollout pauses that rollout and sets the device's
+  rollout row detail to `heartbeat_stale`.
+- `Storage::ota_status(now_ms, timeout_ms)` returns a consistent snapshot:
+  package metadata, devices with `heartbeat = online` when
+  `now_ms - last_heartbeat_at_ms <= timeout_ms` else `stale`, and rollouts
+  with their per-device states.
+
 `migrations/0001_readings.sql` creates the `readings` table (`id` insertion
 order, 16-byte `node_id` and `record_id` blobs, `temperature_centi_c`,
 `received_at_ms`, `UNIQUE (node_id, record_id)`) and the `readings_received_at`
@@ -47,8 +96,12 @@ index.
 
 `migrations/0003_configs.sql` creates `desired_configs` and `applied_configs`
 (node_id primary key, 16-byte blob check, positive `revision` and
-`interval_ms`, request/applied timestamps) and advances
-`PRAGMA user_version` to 3.
+`interval_ms`, request/applied timestamps).
+
+`migrations/0004_ota.sql` creates `ota_packages`, `ota_devices`, `ota_rollouts`,
+and `ota_rollout_devices` (64-character `sha256` primary key, kind/state check
+constraints, positive versions and sizes, package and rollout foreign keys) and
+advances `PRAGMA user_version` to 4.
 
 ## Checks
 
