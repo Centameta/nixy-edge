@@ -1,0 +1,9 @@
+target/
+**/target/
+apps/dashboard/dist/
+apps/mobile-ui/dist/
+result
+result-*
+.direnv
+nixy-gateway-spool.db*
+.git/

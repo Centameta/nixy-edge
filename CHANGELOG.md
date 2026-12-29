@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Dockerfile` and `scripts/try.sh`: try nixy-edge in one container (a sensor swap, a circuit part swap and the S1 slice with its eight checks), built from the flake's new `try` shell.
 - `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback.
 
 ### Removed

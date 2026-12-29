@@ -19,7 +19,56 @@ fleet config store with a compare-and-swap conflict policy. All of it is
 simulation; physical hardware (M2-13..M2-16) and physical phone validation
 (M3-H1, M3-H2) are still pending.
 
-Build the whole chain, inject faults and check the result with one command:
+## Try it in one container
+
+All you need is Docker and about 25 GB of free disk:
+
+```sh
+git clone https://github.com/Centameta/nixy-edge && cd nixy-edge
+docker build -t nixy-edge-try .   # once: 15 to 20 minutes on 4 cores
+docker run --rm nixy-edge-try     # about a minute, works offline
+```
+
+The run takes the STM32 node's firmware through three steps, all in
+simulation:
+
+1. It swaps the node's BME280 for a BMP280 and compares the readings at five
+   temperatures.
+2. It changes a resistor in an RC circuit from 10k to 10.5k and compares the
+   voltages that the firmware measures.
+3. It runs the S1 slice from a clean rebuild: firmware in LabWired, edge
+   gateway, fleet server and dashboard. It injects every fault type and prints
+   the eight checks (shortened here):
+
+```text
+check 1: Pass - A node is defined from a device description and its firmware builds
+check 2: Pass - The node runs in simulation and produces readings
+check 3: Pass - The gateway receives node data over the simulated link
+check 4: Pass - The server receives data from the gateway and stores it
+check 5: Pass - The dashboard shows live readings from the stored data
+check 6: Pass - Each injected fault type appears on the dashboard as a detected fault
+check 7: Pass - One command rebuilds the whole chain and the checks above pass
+check 8: Pass - No human step was needed, and the run log names the agent of each step
+```
+
+To keep the results, add `-v "$PWD/try-out:/out" -e NIXY_TRY_OUT=/out`. For a
+shell with the same tools, run `docker run --rm -it nixy-edge-try bash`, then
+try `cargo xtask debug --break main.rs:224 --print sequence` to stop the
+firmware at a source line. [`scripts/try.sh`](scripts/try.sh) is the whole
+tour, and it also runs in a checkout with the
+[development environment](docs/development.md). The image uses the
+repository's pinned Nix environment, so the same flake gives you the same
+toolchain outside Docker.
+
+The firmware runs in [LabWired](https://labwired.com), an MIT-licensed
+firmware and circuit simulator by Andrii Shylenko
+([upstream](https://github.com/w1ne/labwired-core)), vendored in
+`third_party/labwired`. These are modeled results, not hardware measurements.
+The container is tested on x86-64 Linux; on Apple silicon Docker builds an
+arm64 image, which has not been tried yet.
+
+With the development environment instead of Docker, build the whole chain,
+inject faults and check the result with one command:
 
 ```sh
 cargo xtask slice --clean
