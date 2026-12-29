@@ -8,8 +8,24 @@ stopped. Below the chart it lists the faults the fleet server detected, newest
 first, with their fault IDs. The Simulator shows local process states separately.
 Multiple nodes, replay status, and device configuration are planned.
 
+## OTA updates
+
+Below the faults, a read-only `id="ota-status"` section polls `GET /ota/status`
+once a second:
+
+- Packages show the `sha256` prefix, kind, target, version, label, and size.
+- Devices show `device_id`, kind, target, installed `version <n>`, device
+  state, `online` / `stale` heartbeat, and detail.
+- Rollouts show the rollout id, kind, target, version, state (`in_progress` /
+  `paused` / `completed`), canary device, and each device's state and detail.
+- When the fleet server reports `enabled: false` or the request fails, the
+  section shows `OTA updates unavailable`.
+
+There are no rollout controls: command authorization is still open.
+
 See the [local bench guide](../../docs/development.md#running-the-local-bench)
 for build and run commands.
 
 `bash bench/check-dashboard.sh` renders the built dashboard in headless Chrome
-or Chromium from a fixture and checks the temperature and every fault ID.
+or Chromium from the fixtures in `bench/fixtures/dashboard` and checks the
+latest temperature, every fault ID, and the OTA status panel.

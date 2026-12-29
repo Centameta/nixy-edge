@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "enabled": true,
+  "packages": [
+    {
+      "sha256": "4f6b3095f5f33d9aad0d1511a51d0d6fc134ac137128c1956357c7df93a82829",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 2,
+      "label": "Pi OS 2",
+      "size": 926
+    },
+    {
+      "sha256": "211eb4bad6699d11af123027c3375cdaca35df1be35a838ded6f42773c888687",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 3,
+      "label": "Pi OS 3 bad health",
+      "size": 931
+    }
+  ],
+  "devices": [
+    {
+      "device_id": "pi-gateway-01",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "installed_version": 2,
+      "installed_sha256": "4f6b3095f5f33d9aad0d1511a51d0d6fc134ac137128c1956357c7df93a82829",
+      "state": "active",
+      "detail": "health check passed",
+      "last_heartbeat_at_ms": 1798428120000,
+      "heartbeat": "online"
+    },
+    {
+      "device_id": "pi-gateway-02",
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "installed_version": 1,
+      "installed_sha256": "dd28d5d9f5c1969aea09836f928fdda9cbeb216874a95f88e58205deb5abe861",
+      "state": "active",
+      "detail": "health check passed",
+      "last_heartbeat_at_ms": 1798426000000,
+      "heartbeat": "stale"
+    }
+  ],
+  "rollouts": [
+    {
+      "id": 1,
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 2,
+      "sha256": "4f6b3095f5f33d9aad0d1511a51d0d6fc134ac137128c1956357c7df93a82829",
+      "state": "completed",
+      "canary": "pi-gateway-01",
+      "created_at_ms": 1798427990000,
+      "updated_at_ms": 1798428100000,
+      "devices": [
+        {
+          "device_id": "pi-gateway-01",
+          "position": 0,
+          "state": "active",
+          "detail": "health check passed",
+          "updated_at_ms": 1798428012000
+        },
+        {
+          "device_id": "pi-gateway-02",
+          "position": 1,
+          "state": "active",
+          "detail": "health check passed",
+          "updated_at_ms": 1798428100000
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "kind": "pi-os",
+      "target": "pi-gateway",
+      "version": 3,
+      "sha256": "211eb4bad6699d11af123027c3375cdaca35df1be35a838ded6f42773c888687",
+      "state": "paused",
+      "canary": "pi-gateway-01",
+      "created_at_ms": 1798428100000,
+      "updated_at_ms": 1798428120000,
+      "devices": [
+        {
+          "device_id": "pi-gateway-01",
+          "position": 0,
+          "state": "rolled_back",
+          "detail": "health check failed",
+          "updated_at_ms": 1798428120000
+        },
+        {
+          "device_id": "pi-gateway-02",
+          "position": 1,
+          "state": "pending",
+          "detail": "waiting for canary",
+          "updated_at_ms": 1798428100000
+        }
+      ]
+    }
+  ]
+}
