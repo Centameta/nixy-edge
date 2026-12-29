@@ -100,10 +100,10 @@ ship from the same repository.
 ### Exercise against the RC reference
 
 The nodejs build was run with Node 26.15.1 from
-`/opt/data/cache/scratch/exercise_wasm_sim.cjs` (appendix):
+`/tmp/scratch/exercise_wasm_sim.cjs` (appendix):
 
 ```sh
-node /opt/data/cache/scratch/exercise_wasm_sim.cjs \
+node /tmp/scratch/exercise_wasm_sim.cjs \
   target/simulation-runs/circuit-check-1798012915412336535-61822/waveform.csv
 ```
 

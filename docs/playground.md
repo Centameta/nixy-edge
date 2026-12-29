@@ -9,10 +9,9 @@ phases."* Do not call it a "Playground" (implies interactive code/circuit
 editing) or a "Prototype" (implies throwaway work). The file keeps its
 historical name `playground.md`; user-facing labels use Live Preview.
 
-**Source of truth:** the Centameta design doc
-`Hermes/reference/2026-12-23-centameta-2x3-browser-showcase-design.md` and
-decision `t_20261223_2x3_showcase` (`decisions.jsonl` line 14, superseding
-`t_75b05d60`, `t_ee4a1157`, and `t_2992d12f` as the default path).
+**Source of truth:** Centameta's design note of Dec 23, 2026 (kept
+outside this repository) and decision `t_20261223_2x3_showcase`, which
+supersedes `t_75b05d60`, `t_ee4a1157`, and `t_2992d12f` as the default path.
 
 This document defines the active v1 plan for Nixy Edge's browser showcase: a
 **pure-browser, strictly deterministic Live Preview** built in **Leptos + Rust

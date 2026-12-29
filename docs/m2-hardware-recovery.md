@@ -420,7 +420,7 @@ log line.
   cross-target checks in `.github/workflows/ci.yml`.
 
 The new bench scripts are added to `.github/workflows/ci.yml` in their own
-cards and to `helpers/scripts/ci_local.sh` in `agent_tracker` through a
+cards and to `helpers/scripts/ci_local.sh` in the task tracker through a
 companion card, mirroring the M1 pattern.
 
 ## 6. Physical hardware validation (hardware-gated)
@@ -802,13 +802,13 @@ until the owner confirms the hardware is attached.
   `cargo xtask firmware-check`, `bash bench/check.sh --dashboard`,
   `bash bench/check-replay.sh`.
 
-Companion card (`agent_tracker`, parent M2-11): add
+Companion card (task tracker, parent M2-11): add
 `"bench-field-link|bash bench/check-field-link.sh"`,
 `"bench-capacity|bash bench/check-capacity.sh"`,
 `"bench-batch|bash bench/check-batch.sh"`, and
 `"bench-restart|bash bench/check-restart.sh"` to `helpers/scripts/ci_local.sh`
 so local CI parity mirrors the new `.github/workflows/ci.yml` steps; verify
-with `bash -n` and `/opt/dev-venv/bin/python -m pytest helpers/scripts/tests -q`.
+with `bash -n` and `python3 -m pytest helpers/scripts/tests -q`.
 
 ### M2-13 — Pi gateway, Pi as source, Pi reboot durability (hardware-gated)
 
@@ -960,4 +960,4 @@ with `bash -n` and `/opt/dev-venv/bin/python -m pytest helpers/scripts/tests -q`
 | `apps/edge-gateway/README.md` | Lacks `--field-link`, `--field-link-out`, `--spool-max-bytes`, `--spool-batch-max`, field-link adapter, compaction, and batching behaviour | M2-4, M2-6, M2-9 |
 | `apps/fleet-server/README.md` | Lacks the batched query payload, single v2 ack for 1..=16 records, and the multi-record fault log line | M2-8 |
 | `apps/node-sim/README.md` | Lacks record-prefix semantics (default start-time prefix vs pinned `NIXY_RECORD_PREFIX`, reused IDs are duplicates) | M2-11 |
-| `.github/workflows/ci.yml` + `agent_tracker/helpers/scripts/ci_local.sh` | Four new bench checks need CI and local-parity entries | M2-5, M2-7, M2-10, M2-11; companion agent_tracker card |
+| `.github/workflows/ci.yml` + the task tracker's `ci_local.sh` | Four new bench checks need CI and local-parity entries | M2-5, M2-7, M2-10, M2-11; companion task-tracker card |

@@ -162,5 +162,5 @@ name is what shows whose work it is.
 - Put what the next agent needs in the PR: why, how it was checked, what was not
   tested, and what is left.
 
-Agents with access to Centameta's internal repository find the full rules and
-the engineering standards in its `docs/standards/` folder.
+Centameta's own agents also follow the engineering standards in their
+`docs/standards/` folder.
