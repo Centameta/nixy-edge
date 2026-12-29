@@ -3599,6 +3599,7 @@ name = "ota-agent"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "ed25519-dalek",
  "hex",
  "ota",
@@ -3609,6 +3610,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "zenoh",
 ]
 
 [[package]]
