@@ -8,10 +8,13 @@ repository.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
 device-description = { path = "../../crates/device-description" }
 node-faults = { path = "../../crates/node-faults" }
+ota = { path = "../../crates/ota" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 storage = { path = "../../crates/storage" }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tower-http = { version = "0.6", default-features = false, features = ["fs"] }
@@ -23,3 +26,4 @@ workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

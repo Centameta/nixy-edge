@@ -109,6 +109,82 @@ the same state is kept in memory with the same rules.
     `Config request invalid [node=... base=... revision=... interval_ms=...] detail=<detail>`;
     `Config request error node=<32 hex> base=<b> revision=<r> interval_ms=<m> detail=<detail>`.
 
+## Signed OTA
+
+OTA is enabled only when both `--db` and `--ota-trusted-keys <path>` are set.
+`--ota-trusted-keys` is a JSON array of 1..=4
+`{"key_id":n,"public_key":"<64 hex>"}` entries (the `crates/ota` trust store).
+Without either flag, `POST /ota/packages` and `POST /ota/rollouts` return
+`503 {"schema":1,"error":"ota_disabled","detail":"..."}`, `GET /ota/status`
+returns `enabled:false` with empty arrays, and the `bench/gateway/ota`
+queryable is not declared.
+
+All OTA HTTP responses send `Cache-Control: no-store`:
+
+- `POST /ota/packages` — raw `NIXYOTA1` bytes (`application/octet-stream`,
+  `DefaultBodyLimit::max(--ota-max-package-bytes)`). Parses and verifies the
+  package with the trusted keys, then stores it by the SHA-256 of the package
+  bytes. `201` with
+  `{"schema":1,"sha256","kind","target","version","label","size"}`, `200`
+  with the same body for a duplicate sha256,
+  `400 {"schema":1,"error":"invalid","detail":"..."}`, or
+  `413 {"schema":1,"error":"too_large","detail":"..."}`.
+- `POST /ota/rollouts` — body
+  `{"schema":1,"kind":"pi-os","target":"pi-gateway","version":2,"sha256":"<64 hex>","devices":["pi-gateway-01","pi-gateway-02"]}`.
+  `devices` is 1..=32 unique non-empty ids; the first is the canary.
+  `201` with the rollout JSON, `200` with the existing rollout for an
+  identical `in_progress`/`paused` rollout, `400` invalid or package
+  mismatch, `404` unknown package, `409` a listed device already has an
+  `in_progress` rollout.
+- `GET /ota/status` —
+  `{"schema":1,"enabled":true,"packages":[...],"devices":[...],"rollouts":[...]}`.
+  Packages carry `sha256`, `kind`, `target`, `version`, `label`, and `size`;
+  devices carry `installed_version`, `installed_sha256`, `state`, `detail`,
+  `last_heartbeat_at_ms`, and `heartbeat:"online"|"stale"` computed from
+  `--heartbeat-timeout-ms`; rollouts carry `state:"in_progress"|"paused"|"completed"`,
+  `canary`, timestamps, and per-device rows in list order.
+
+`bench/gateway/ota` is a Zenoh queryable (declared only when OTA is enabled)
+using JSON `schema: 1` envelopes and the same `Storage` mutex as the HTTP
+routes:
+
+- `op:"heartbeat"` — device id, kind, target, installed version/sha256, state,
+  detail. Commits the heartbeat before replying with
+  `{"schema":1,"outcome":"accepted","heartbeat":"online","update":null|{...}}`;
+  `update` is non-null only when a rollout is eligible (canary first, or the
+  canary row is `active`) and includes `sha256`, `kind`, `target`, `version`,
+  `label`, `size`, and `chunk_size`.
+- `op:"chunk"` — `{"schema":1,"op":"chunk","sha256":"<64 hex>","offset":n}`;
+  replies
+  `{"schema":1,"outcome":"chunk","sha256","offset","total_size","data":"<base64>"}`
+  with the raw bytes `[offset, min(offset + chunk_size, total_size))`, or
+  `invalid`/`not_found`/`error`.
+- `op:"delivery_ack"` — reports an `installed`/`rolled_back`/`failed`
+  delivery committed by the Pi; replies `{"schema":1,"outcome":"accepted"}`
+  after the device and rollout state are committed.
+
+The background sweep task runs every `--heartbeat-sweep-ms`, marks silent
+devices stale, pauses `in_progress` rollouts that include a stale device
+(`detail = heartbeat_stale`), and logs transitions only. Rollout rules: the
+first listed device is the canary and non-canary devices are offered the
+package only after the canary reports `active` at the rollout version; any
+`rolled_back`/`failed` report or stale heartbeat pauses the rollout; a
+rollout completes when every listed device reports `active` at the rollout
+version. Paused and completed rollouts do not block a new rollout.
+
+Logs:
+
+- `OTA package stored sha256=<hex> kind=<k> target=<t> version=<v> label=<l> size=<n>`
+- `OTA package duplicate sha256=<hex>`
+- `OTA rollout created id=<id> version=<v> sha256=<hex> devices=<n> canary=<id>`
+- `OTA rollout paused id=<id> device=<id> reason=<rolled_back|failed|heartbeat_stale>`
+- `OTA rollout completed id=<id> version=<v>`
+- `OTA heartbeat device=<id> version=<v> state=<state>`
+- `OTA heartbeat stale device=<id> age_ms=<n>`
+- `OTA heartbeat recovered device=<id>`
+- `OTA delivery ack device=<id> version=<v> outcome=<installed|rolled_back|failed>`
+- `OTA update offered device=<id> version=<v> sha256=<hex>`
+
 ## Configuration
 
 | Flag | Environment | Default |
@@ -116,6 +192,11 @@ the same state is kept in memory with the same rules.
 | `--db <path>` / `--db=<path>` | `NIXY_DB_PATH` | unset: latest 128 readings and config state in memory |
 | `--device <path>` (repeatable) | — | no node is watched |
 | `--drop-first-ack` | — | off |
+| `--ota-trusted-keys <path>` | — | unset: OTA disabled |
+| `--ota-max-package-bytes <n>` | — | `67108864` |
+| `--chunk-size <n>` | — | `16384` (`1..=65536`) |
+| `--heartbeat-timeout-ms <n>` | — | `15000` |
+| `--heartbeat-sweep-ms <n>` | — | `1000` |
 
 - `--db` stores readings, faults, desired configs and node-confirmed applied
   configs in SQLite through `crates/storage` so they survive restarts. When
