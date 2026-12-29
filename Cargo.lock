@@ -3551,6 +3551,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ota-agent"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "hex",
+ "ota",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "owo-colors"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
