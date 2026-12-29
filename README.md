@@ -63,7 +63,7 @@ firmware/
 hosts/
   rpi/                       Pi service and image definitions
   ubuntu/                    Server and database deployment
-  mobile/                    Physical phone validation placeholder (M3-H1, M3-H2)
+  mobile/                    Phone build, device check and runbook (M3-H1a, M3-H1b, M3-H2)
 docs/                        Architecture, roadmap, and contributor guides
 bench/                       Local Zenoh config and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
