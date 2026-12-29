@@ -59,7 +59,16 @@ fn a_client_connects_and_lists_devices() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(tools, ["list_devices", "run_slice", "get_run", "read_log"]);
+    assert_eq!(
+        tools,
+        [
+            "list_devices",
+            "run_slice",
+            "get_run",
+            "read_log",
+            "debug_firmware"
+        ]
+    );
     let devices: Value = serde_json::from_str(text(&responses[2]))?;
     let devices = devices["devices"].as_array().ok_or("no devices")?;
     assert!(

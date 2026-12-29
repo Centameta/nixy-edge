@@ -32,6 +32,7 @@ bash bench/check-replay.sh
 bash bench/check-field-link.sh
 python3 bench/check-mcp.py
 bash bench/check-swap.sh
+python3 bench/check-debug.py
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
 bash bench/check-restart.sh
@@ -273,6 +274,11 @@ The time limits suit reporting intervals from 200 ms to 3 s.
 `bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
 twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
 wrong address must be reported as unreadable.
+
+`python3 bench/check-debug.py` [debugs the node firmware](sim-slice.md#debug-the-firmware)
+through the MCP server: it reads two readings at the line that sends them, asks
+for a line that is never reached, and names places that do not exist. It needs a
+GDB for ARM: `gdb-multiarch` on Ubuntu, or the Nix shell's `gdb` on Linux.
 
 `bash bench/check-capacity.sh` exercises the spool capacity caps under an
 uplink outage in two variants. With `--spool-max-bytes 288` (eight 36-byte

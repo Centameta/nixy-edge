@@ -97,6 +97,34 @@ To take the new part through the whole slice, give it a device description.
 [`devices/stm32-bmp280`](../devices/stm32-bmp280/device.yaml) is the reference
 node with a BMP280.
 
+### Debug the firmware
+
+Stop the simulated firmware at a source line and read its variables, without a
+board:
+
+```sh
+cargo xtask debug --break main.rs:224 --print sequence --print reading.temperature
+```
+
+The command prints a JSON report and keeps it in `target/debug-runs/<run_id>/`.
+Each stop has the place, the asked expressions, all local variables, the
+backtrace, and the registers. `--break` and `--print` can be repeated.
+
+| `status` | Meaning |
+| --- | --- |
+| `stopped` | The firmware stopped as often as `--stops` asked (default 1). |
+| `not_reached` | It did not within `--seconds` (default 20). `stopped_at` says where it was. |
+| `crashed` | The processor faulted. `stopped_at` says where. |
+| `error` | A place does not exist, or GDB could not continue. |
+
+Without `--break`, the command prints how to connect a GDB of your own.
+
+The sensor reads the middle of its range. No gateway is connected, so the
+firmware receives no `CONFIG` line. The node's own code is compiled without
+optimisation, because GDB would otherwise show some variables before their new
+value is stored. So this finds mistakes in the program's logic, not those that
+only appear in the optimised build that the slice runs.
+
 ### On pull requests
 
 CI runs the slice for the reference device on every pull request that changes
@@ -133,6 +161,7 @@ the run log back. It runs on your machine and needs what the slice needs.
 | `run_slice` | Starts a slice and returns its `run_id` at once. `task` is required; `agent` defaults to the client's name. It is a `--clean` run unless `clean` is `false`. |
 | `get_run` | Returns the status, the eight checks and the run log. `wait_seconds` waits up to 50 s for the run to end. |
 | `read_log` | Returns the end of one step's output. |
+| `debug_firmware` | [Stops the node firmware](#debug-the-firmware) at source lines and returns the variables there. The first call builds the firmware, which can take a minute. |
 
 A run's status is `running`, `pass`, `fail`, or `stopped` when it ended without
 a result. One slice runs at a time on a checkout, whoever starts it. Closing the
@@ -345,3 +374,4 @@ A review of LabWired's features on 2026-12-28 added these cards.
 | S1-14 | [MCP server](#connect-a-coding-agent) so coding agents can run the slice and read its run log | S1-11 | `python3 bench/check-mcp.py` gets 8 of 8 checks and every run log step back; a coding agent does the same with only the server's tools. |
 | S1-15 | [Slice result and run log](#on-pull-requests) as a comment on every pull request | S1-14 | A pull request shows one comment with the eight checks and the run log, updated by each push; a failing slice shows which check failed. |
 | S1-16 | [Swap a part](#swap-a-sensor): the same firmware against a second sensor setup, and a comparison of the two runs | S1-14 | One command runs one firmware file against two sensor setups and reports what differs; a setup the firmware cannot read is reported as such. |
+| S1-17 | [Debug the firmware](#debug-the-firmware) without a board, from the command line and the MCP server | S1-14 | `python3 bench/check-debug.py`: an agent reads the value of two readings at the line that sends them, and is told where the firmware was when a line is not reached. |

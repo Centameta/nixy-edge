@@ -12,7 +12,7 @@ use wire_protocol::{
     MAX_UART_LINE_BYTES, Message, NodeId, Reading, RecordId, ReportingConfig, encode_uart_line,
 };
 
-use crate::firmware::DeviceFirmware;
+use crate::firmware::{DeviceFirmware, Profile};
 
 /// Directory of the chips LabWired bundles and resolves by bare name.
 const BUILTIN_CHIPS: &str = "third_party/labwired/configs/chips";
@@ -39,7 +39,12 @@ pub fn write(
 ) -> Result<PathBuf, Box<dyn Error>> {
     fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
-    let manifests = render(root, &firmware.device, &firmware.elf(root), &out)?;
+    let manifests = render(
+        root,
+        &firmware.device,
+        &firmware.elf(root, Profile::Release),
+        &out,
+    )?;
     fs::write(out.join(&manifests.system_name), manifests.system)?;
     let test = out.join(&manifests.test_name);
     fs::write(&test, manifests.test)?;
@@ -225,8 +230,13 @@ mod tests {
     fn reference_device_reproduces_the_committed_bench_manifests() {
         let bench = root().join("bench");
         let reference = reference();
-        let manifests = render(root(), &reference.device, &reference.elf(root()), &bench)
-            .expect("reference device renders");
+        let manifests = render(
+            root(),
+            &reference.device,
+            &reference.elf(root(), Profile::Release),
+            &bench,
+        )
+        .expect("reference device renders");
         for (name, generated) in [
             (manifests.system_name, manifests.system),
             (manifests.test_name, manifests.test),

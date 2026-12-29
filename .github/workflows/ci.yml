@@ -233,6 +233,7 @@ jobs:
           NIXY_AGENT: github-actions
           NIXY_TASK: ci-${{ github.run_id }}
       - run: bash bench/check-swap.sh
+      - run: python3 bench/check-debug.py
       - if: ${{ !cancelled() }}
         run: |
           cargo xtask slice-report > target/slice-runs/report.md
