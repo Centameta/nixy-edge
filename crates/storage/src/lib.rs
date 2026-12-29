@@ -1465,13 +1465,14 @@ impl Storage {
     ) -> Result<Rollout, RolloutError> {
         validate_rollout_devices(devices)?;
         let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+            .map_err(&sqlite)?;
         let meta = tx
             .query_row(
                 "SELECT sha256, kind, target, version, label, size, manifest_json
@@ -1481,10 +1482,7 @@ impl Storage {
                 package_meta_from_row,
             )
             .optional()
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+            .map_err(&sqlite)?;
         let Some(meta) = meta else {
             return Err(RolloutError::UnknownPackage(sha256.to_string()));
         };
@@ -1498,33 +1496,11 @@ impl Storage {
                 package_version: meta.version,
             });
         }
-        if let Some(existing) =
-            find_identical_rollout(&tx, sha256, devices).map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?
-        {
+        if let Some(existing) = find_identical_rollout(&tx, sha256, devices).map_err(&sqlite)? {
             return Err(RolloutError::Existing(Box::new(existing)));
         }
-        for device in devices {
-            let busy: Option<i64> = tx
-                .query_row(
-                    "SELECT r.id
-                     FROM ota_rollouts r
-                     JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
-                     WHERE rd.device_id = ?1 AND r.state = 'in_progress'
-                     LIMIT 1",
-                    [device],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?;
-            if busy.is_some() {
-                return Err(RolloutError::DeviceBusy(device.clone()));
-            }
+        if let Some(device) = busy_rollout_device(&tx, devices).map_err(&sqlite)? {
+            return Err(RolloutError::DeviceBusy(device));
         }
         let Some(canary) = devices.first() else {
             return Err(RolloutError::InvalidDevices(
@@ -1537,38 +1513,10 @@ impl Storage {
              VALUES (?1, ?2, ?3, ?4, 'in_progress', ?5, ?6, ?6)",
             params![kind.as_str(), target, version, sha256, canary, now_ms],
         )
-        .map_err(|source| StorageError::Sqlite {
-            path: path.clone(),
-            source,
-        })?;
+        .map_err(&sqlite)?;
         let rollout_id = tx.last_insert_rowid();
-        let mut rows = Vec::with_capacity(devices.len());
-        for (index, device) in devices.iter().enumerate() {
-            let position = u32::try_from(index).map_err(|_| {
-                RolloutError::InvalidDevices("too many devices for a rollout".into())
-            })?;
-            tx.execute(
-                "INSERT INTO ota_rollout_devices
-                     (rollout_id, device_id, position, state, detail, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'pending', '', ?4)",
-                params![rollout_id, device, position, now_ms],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
-            rows.push(RolloutDevice {
-                device_id: device.clone(),
-                position,
-                state: RolloutDeviceState::Pending,
-                detail: String::new(),
-                updated_at_ms: now_ms,
-            });
-        }
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: path.clone(),
-            source,
-        })?;
+        let rows = insert_rollout_devices(&tx, rollout_id, devices, now_ms).map_err(&sqlite)?;
+        tx.commit().map_err(&sqlite)?;
         Ok(Rollout {
             id: rollout_id,
             kind,
@@ -1798,37 +1746,15 @@ impl Storage {
         timeout_ms: i64,
     ) -> Result<Vec<String>, StorageError> {
         let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
-        let newly_stale: Vec<String> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT device_id
-                     FROM ota_devices
-                     WHERE heartbeat_stale = 0 AND ?1 - last_heartbeat_at_ms > ?2
-                     ORDER BY device_id",
-                )
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?;
-            let rows = statement
-                .query_map(params![now_ms, timeout_ms], |row| row.get(0))
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?;
-            rows.collect::<rusqlite::Result<Vec<String>>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?
-        };
+            .map_err(&sqlite)?;
+        let newly_stale = newly_stale_devices(&tx, now_ms, timeout_ms).map_err(&sqlite)?;
         for device_id in &newly_stale {
             tx.execute(
                 "UPDATE ota_devices
@@ -1836,39 +1762,9 @@ impl Storage {
                  WHERE device_id = ?2",
                 params![now_ms, device_id],
             )
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+            .map_err(&sqlite)?;
         }
-        let stale_rows: Vec<(i64, String)> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT r.id, rd.device_id
-                     FROM ota_rollouts r
-                     JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
-                     JOIN ota_devices d ON d.device_id = rd.device_id
-                     WHERE r.state = 'in_progress'
-                       AND d.heartbeat_stale = 1
-                       AND rd.state IN ('pending','in_progress')
-                     ORDER BY r.id, rd.position, rd.device_id",
-                )
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?;
-            rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: path.clone(),
-                    source,
-                })?
-        };
+        let stale_rows = stale_rollout_rows(&tx).map_err(&sqlite)?;
         let mut paused_rollouts = BTreeSet::new();
         for (rollout_id, device_id) in &stale_rows {
             tx.execute(
@@ -1877,10 +1773,7 @@ impl Storage {
                  WHERE rollout_id = ?2 AND device_id = ?3",
                 params![now_ms, rollout_id, device_id],
             )
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+            .map_err(&sqlite)?;
             paused_rollouts.insert(*rollout_id);
         }
         for rollout_id in paused_rollouts {
@@ -1890,15 +1783,9 @@ impl Storage {
                  WHERE id = ?2 AND state = 'in_progress'",
                 params![now_ms, rollout_id],
             )
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+            .map_err(&sqlite)?;
         }
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: path.clone(),
-            source,
-        })?;
+        tx.commit().map_err(&sqlite)?;
         Ok(newly_stale)
     }
 
@@ -2145,6 +2032,89 @@ fn validate_rollout_devices(devices: &[String]) -> Result<(), RolloutError> {
         }
     }
     Ok(())
+}
+
+/// Returns the first listed device that already has an `in_progress` rollout.
+fn busy_rollout_device(conn: &Connection, devices: &[String]) -> rusqlite::Result<Option<String>> {
+    for device in devices {
+        let busy: Option<i64> = conn
+            .query_row(
+                "SELECT r.id
+                 FROM ota_rollouts r
+                 JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+                 WHERE rd.device_id = ?1 AND r.state = 'in_progress'
+                 LIMIT 1",
+                [device],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if busy.is_some() {
+            return Ok(Some(device.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Inserts `pending` rollout device rows at their list positions.
+fn insert_rollout_devices(
+    tx: &rusqlite::Transaction<'_>,
+    rollout_id: i64,
+    devices: &[String],
+    now_ms: i64,
+) -> rusqlite::Result<Vec<RolloutDevice>> {
+    let mut rows = Vec::with_capacity(devices.len());
+    for (index, device) in devices.iter().enumerate() {
+        // The device list was validated to hold at most 32 entries.
+        let position = index as u32;
+        tx.execute(
+            "INSERT INTO ota_rollout_devices
+                 (rollout_id, device_id, position, state, detail, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'pending', '', ?4)",
+            params![rollout_id, device, position, now_ms],
+        )?;
+        rows.push(RolloutDevice {
+            device_id: device.clone(),
+            position,
+            state: RolloutDeviceState::Pending,
+            detail: String::new(),
+            updated_at_ms: now_ms,
+        });
+    }
+    Ok(rows)
+}
+
+/// Device ids with `heartbeat_stale = 0` whose heartbeat is older than
+/// `timeout_ms`, in device-id order.
+fn newly_stale_devices(
+    conn: &Connection,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT device_id
+         FROM ota_devices
+         WHERE heartbeat_stale = 0 AND ?1 - last_heartbeat_at_ms > ?2
+         ORDER BY device_id",
+    )?;
+    let rows = statement.query_map(params![now_ms, timeout_ms], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// `(rollout_id, device_id)` rows where a stale device has a
+/// `pending`/`in_progress` row in an `in_progress` rollout.
+fn stale_rollout_rows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut statement = conn.prepare(
+        "SELECT r.id, rd.device_id
+         FROM ota_rollouts r
+         JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
+         JOIN ota_devices d ON d.device_id = rd.device_id
+         WHERE r.state = 'in_progress'
+           AND d.heartbeat_stale = 1
+           AND rd.state IN ('pending','in_progress')
+         ORDER BY r.id, rd.position, rd.device_id",
+    )?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 /// Returns the newest `in_progress` or `paused` rollout with the same package
