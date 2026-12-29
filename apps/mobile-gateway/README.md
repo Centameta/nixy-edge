@@ -299,8 +299,9 @@ cargo test --locked -p mobile-gateway
 bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
+bash bench/check-mobile-ota.sh
 cargo fmt --all --check
 ```
 
-The three bench checks need `apps/mobile-ui/dist` built first with
+The four bench checks need `apps/mobile-ui/dist` built first with
 `(cd apps/mobile-ui && trunk build --locked)`.

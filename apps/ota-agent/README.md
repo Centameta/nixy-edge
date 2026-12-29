@@ -297,6 +297,8 @@ outcome=<installed|rolled_back|rejected> reason=<reason>`, and
 cargo test --locked -p ota-agent
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo fmt --all --check
+bash bench/check-ota-agent.sh
+bash bench/check-ota-rollout.sh
 ```
 
 Unit tests use fake Zenoh transports (`FleetTransport` fakes with scripted
@@ -305,8 +307,13 @@ heartbeat/chunk replies and paused tokio time for the backoff tests) and call
 outside tests (`#![deny(clippy::unwrap_used, clippy::expect_used,
 clippy::panic)]`).
 
-## Out of scope
+## Related components and checks
 
-`bench/check-ota-agent.sh` end-to-end bench (M4-7), fleet-server/rollout
-storage (M4-3/M4-4), mobile gateway/PWA (M4-9/M4-10), MCU bootloader
-(M4-13).
+`bench/check-ota-agent.sh` and `bench/check-ota-rollout.sh` exercise the
+end-to-end update, rollback, canary, stale-heartbeat, and restart paths;
+`bench/check-mobile-ota.sh` covers phone-assisted delivery. The fleet-server
+OTA API and storage live in `apps/fleet-server` and `crates/storage`, the
+package format in `crates/ota`, and the STM32 bootloader evaluation in
+`firmware/stm32-bootloader`. Pi deployment notes and the M4-H1 hardware
+checklist are in `hosts/rpi/README.md`; swap/revert/power loss on a
+NUCLEO-F103RB is hardware-gated (M4-H2/M4-H3).
