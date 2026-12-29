@@ -138,46 +138,68 @@ impl Agent {
         now_ms: i64,
     ) -> InstallOutcome {
         let manifest = package.manifest();
+        let (record, sha256) = match self.preflight(package, manifest, now_ms) {
+            Ok(preflight) => preflight,
+            Err(outcome) => return outcome,
+        };
+        let manifest = match manifest {
+            ota::Manifest::PiOs(manifest) => manifest,
+            _ => return self.reject(record.version, &sha256, "wrong_target", now_ms),
+        };
+        let release_dir =
+            match self.stage_release(manifest, package.payload(), &record, &sha256, now_ms) {
+                Ok(dir) => dir,
+                Err(outcome) => return outcome,
+            };
+        let previous = match self.record_activating(manifest, &record, &sha256, now_ms) {
+            Ok(previous) => previous,
+            Err(outcome) => return outcome,
+        };
+        if let Err(outcome) = self.switch_release(&record, &sha256, previous.as_ref(), now_ms) {
+            return outcome;
+        }
+        self.health_and_confirm(
+            manifest,
+            &record,
+            &sha256,
+            &release_dir,
+            previous.as_ref(),
+            now_ms,
+        )
+    }
 
-        // Signature + key_id checks (payload/file hashes are covered by
-        // `verify` as well).
+    /// Signature, kind/target, version rules, and size cap (§4.4.2 step 1).
+    fn preflight(
+        &mut self,
+        package: &ota::Package,
+        manifest: &ota::Manifest,
+        now_ms: i64,
+    ) -> Result<(VersionRecord, String), InstallOutcome> {
         if let Err(error) = package.verify(&self.trust_store) {
             let reason = reject_reason(&error);
             let version = package
                 .version_record()
                 .map(|record| record.version)
                 .unwrap_or(0);
-            return self.reject(version, manifest.payload_sha256(), reason, now_ms);
+            return Err(self.reject(version, manifest.payload_sha256(), reason, now_ms));
         }
-
-        // Kind/target checks.
-        if manifest.kind() != PackageKind::PiOs {
-            return self.reject(
+        if manifest.kind() != PackageKind::PiOs || manifest.target() != self.config.target {
+            return Err(self.reject(
                 manifest.version(),
                 manifest.payload_sha256(),
                 "wrong_target",
                 now_ms,
-            );
+            ));
         }
-        if manifest.target() != self.config.target {
-            return self.reject(
-                manifest.version(),
-                manifest.payload_sha256(),
-                "wrong_target",
-                now_ms,
-            );
-        }
-
-        // Version rules.
         let record = match package.version_record() {
             Ok(record) => record,
             Err(_) => {
-                return self.reject(
+                return Err(self.reject(
                     manifest.version(),
                     manifest.payload_sha256(),
                     "bad_manifest",
                     now_ms,
-                );
+                ));
             }
         };
         let sha256 = manifest.payload_sha256().to_string();
@@ -185,7 +207,7 @@ impl Agent {
             Ok(state) => state,
             Err(error) => {
                 (self.log)(&format!("OTA state store error: {error}"));
-                return self.reject(record.version, &sha256, "state_error", now_ms);
+                return Err(self.reject(record.version, &sha256, "state_error", now_ms));
             }
         };
         match ota::decide_version(&version_state(&state), record) {
@@ -197,94 +219,117 @@ impl Agent {
                 if let Err(error) = self.store.mark_already_installed(now_ms) {
                     (self.log)(&format!("OTA state store error: {error}"));
                 }
-                return self.outcome(
+                return Err(self.outcome(
                     InstallOutcomeKind::AlreadyInstalled,
                     "",
                     record.version,
                     &sha256,
                     "already_installed",
-                );
+                ));
             }
             VersionDecision::FailedUnchanged => {
-                return self.reject(record.version, &sha256, "failed_unchanged", now_ms);
+                return Err(self.reject(record.version, &sha256, "failed_unchanged", now_ms));
             }
             VersionDecision::Downgrade => {
-                return self.reject(record.version, &sha256, "downgrade", now_ms);
+                return Err(self.reject(record.version, &sha256, "downgrade", now_ms));
             }
             VersionDecision::VersionConflict => {
-                return self.reject(record.version, &sha256, "version_conflict", now_ms);
+                return Err(self.reject(record.version, &sha256, "version_conflict", now_ms));
             }
             VersionDecision::Accept => {}
         }
-
         (self.log)(&format!(
             "OTA package verified version={} sha256={} kind=pi-os target={}",
             record.version,
             sha256,
             manifest.target()
         ));
-
-        // Package size cap.
         if usize::try_from(manifest.payload_size()).unwrap_or(usize::MAX)
             > self.config.max_package_bytes
         {
-            return self.reject(record.version, &sha256, "too_large", now_ms);
+            return Err(self.reject(record.version, &sha256, "too_large", now_ms));
         }
+        Ok((record, sha256))
+    }
 
-        // Stage into releases/<version> via staging/<version>.tmp.
-        let manifest = match manifest {
-            ota::Manifest::PiOs(manifest) => manifest,
-            _ => {
-                return self.reject(record.version, &sha256, "wrong_target", now_ms);
+    /// Extract the payload into `releases/<version>` via `staging/<version>.tmp`.
+    fn stage_release(
+        &mut self,
+        manifest: &ota::PiOsManifest,
+        payload: &[u8],
+        record: &VersionRecord,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<PathBuf, InstallOutcome> {
+        match self.stage_package(manifest, payload, record.version) {
+            Ok(dir) => {
+                (self.log)(&format!(
+                    "OTA staged version={} path={}",
+                    record.version,
+                    dir.display()
+                ));
+                Ok(dir)
             }
-        };
-        let release_dir = match self.stage_package(manifest, package.payload(), record.version) {
-            Ok(dir) => dir,
             Err(StageError::Reject(reason)) => {
-                return self.reject(record.version, &sha256, reason, now_ms);
+                Err(self.reject(record.version, sha256, reason, now_ms))
             }
             Err(StageError::Io(detail)) => {
                 (self.log)(&format!(
                     "OTA staging failed version={}: {detail}",
                     record.version
                 ));
-                return self.reject(record.version, &sha256, "stage_failed", now_ms);
+                Err(self.reject(record.version, sha256, "stage_failed", now_ms))
             }
-        };
-        (self.log)(&format!(
-            "OTA staged version={} path={}",
-            record.version,
-            release_dir.display()
-        ));
+        }
+    }
 
-        // Record the activation and switch the `current` symlink.
+    /// Commit `state = 'activating'` and carry the old active release over as
+    /// `previous` (§4.4.2 step 3).
+    fn record_activating(
+        &mut self,
+        manifest: &ota::PiOsManifest,
+        record: &VersionRecord,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<Option<ReleaseVersion>, InstallOutcome> {
         let before = match self.store.state() {
             Ok(state) => state,
             Err(error) => {
                 (self.log)(&format!("OTA state store error: {error}"));
-                return self.reject(record.version, &sha256, "state_error", now_ms);
+                return Err(self.reject(record.version, sha256, "state_error", now_ms));
             }
         };
         let previous = before.active.clone();
         let candidate = ReleaseCandidate {
             version: record.version,
-            sha256: sha256.clone(),
+            sha256: sha256.to_string(),
             label: manifest.label.clone(),
             dir: format!("releases/{}", record.version),
         };
         if let Err(error) = self.store.begin_activating(&candidate, now_ms) {
             (self.log)(&format!("OTA state store error: {error}"));
-            return self.reject(record.version, &sha256, "state_error", now_ms);
+            return Err(self.reject(record.version, sha256, "state_error", now_ms));
         }
         (self.log)(&format!(
             "OTA activating version={} previous={}",
             record.version,
             version_or_none(previous.as_ref().map(|release| release.version))
         ));
+        Ok(previous)
+    }
 
+    /// Atomically point `current` (and `previous`) at the staged release
+    /// (§4.4.2 step 4).
+    fn switch_release(
+        &mut self,
+        record: &VersionRecord,
+        sha256: &str,
+        previous: Option<&ReleaseVersion>,
+        now_ms: i64,
+    ) -> Result<(), InstallOutcome> {
         let switch = (|| -> io::Result<()> {
             atomic_symlink(&self.config.root, "current", &release_rel(record.version))?;
-            if let Some(previous) = &previous {
+            if let Some(previous) = previous {
                 let want = release_rel(previous.version);
                 match fs::read_link(self.config.root.join("previous")) {
                     Ok(current) if current == want => {}
@@ -298,14 +343,11 @@ impl Agent {
                 "OTA symlink switch failed version={}: {error}",
                 record.version
             ));
-            let _ = set_current(
-                &self.config.root,
-                previous.as_ref().map(|release| release.version),
-            );
+            let _ = set_current(&self.config.root, previous.map(|release| release.version));
             if let Err(error) = self.store.rollback_failed(
                 &ReleaseVersion {
                     version: record.version,
-                    sha256: sha256.clone(),
+                    sha256: sha256.to_string(),
                 },
                 "switch_failed",
                 now_ms,
@@ -315,21 +357,33 @@ impl Agent {
             (self.log)(&format!(
                 "OTA rolled back version={} previous={} reason=switch_failed",
                 record.version,
-                version_or_none(previous.as_ref().map(|release| release.version))
+                version_or_none(previous.map(|release| release.version))
             ));
-            return self.outcome(
+            return Err(self.outcome(
                 InstallOutcomeKind::RolledBack,
                 "switch_failed",
                 record.version,
-                &sha256,
+                sha256,
                 "switch_failed",
-            );
+            ));
         }
+        Ok(())
+    }
 
-        // Health check: argv executed directly, no shell, timeout bounded.
+    /// Run the signed health check and confirm or roll back (§4.4.2 step 5-6).
+    fn health_and_confirm(
+        &mut self,
+        manifest: &ota::PiOsManifest,
+        record: &VersionRecord,
+        sha256: &str,
+        release_dir: &Path,
+        previous: Option<&ReleaseVersion>,
+        now_ms: i64,
+    ) -> InstallOutcome {
+        let previous_version = previous.map(|release| release.version);
         let health = run_health_check(
             &manifest.health_check,
-            &release_dir,
+            release_dir,
             &self.config,
             record.version,
         );
@@ -342,7 +396,7 @@ impl Agent {
                 if let Err(error) = self.store.confirm_active(
                     &ReleaseVersion {
                         version: record.version,
-                        sha256: sha256.clone(),
+                        sha256: sha256.to_string(),
                     },
                     now_ms,
                 ) {
@@ -351,20 +405,20 @@ impl Agent {
                         InstallOutcomeKind::Rejected,
                         "state_error",
                         record.version,
-                        &sha256,
+                        sha256,
                         "state_error",
                     );
                 }
                 (self.log)(&format!(
                     "OTA activated version={} previous={}",
                     record.version,
-                    version_or_none(previous.as_ref().map(|release| release.version))
+                    version_or_none(previous_version)
                 ));
                 self.outcome(
                     InstallOutcomeKind::Installed,
                     "",
                     record.version,
-                    &sha256,
+                    sha256,
                     "activated",
                 )
             }
@@ -373,10 +427,7 @@ impl Agent {
                     "OTA health check failed version={} exit={exit}",
                     record.version
                 ));
-                if let Err(error) = set_current(
-                    &self.config.root,
-                    previous.as_ref().map(|release| release.version),
-                ) {
+                if let Err(error) = set_current(&self.config.root, previous_version) {
                     (self.log)(&format!(
                         "OTA rollback symlink restore failed version={}: {error}",
                         record.version
@@ -385,7 +436,7 @@ impl Agent {
                 if let Err(error) = self.store.rollback_failed(
                     &ReleaseVersion {
                         version: record.version,
-                        sha256: sha256.clone(),
+                        sha256: sha256.to_string(),
                     },
                     "health_check_failed",
                     now_ms,
@@ -395,13 +446,13 @@ impl Agent {
                 (self.log)(&format!(
                     "OTA rolled back version={} previous={} reason=health_check_failed",
                     record.version,
-                    version_or_none(previous.as_ref().map(|release| release.version))
+                    version_or_none(previous_version)
                 ));
                 self.outcome(
                     InstallOutcomeKind::RolledBack,
                     "health_check_failed",
                     record.version,
-                    &sha256,
+                    sha256,
                     "health_check_failed",
                 )
             }
