@@ -1,0 +1,73 @@
+name: Evidence
+
+# Builds the evidence pack for each component in docs/evidence/components.json
+# with `python3 scripts/evidence_pack.py <component> --check`. Fails when a
+# requirement's tests fail or no longer exist, a hazard has no handling record,
+# or the SBOM or coverage could not be made. The pack is uploaded as an
+# artifact; on main it also gets a GitHub build-provenance attestation, which
+# records which workflow run made it. None of this certifies anything; see
+# docs/evidence/README.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/wire-protocol/**"
+      - "docs/evidence/**"
+      - "scripts/evidence_pack.py"
+      - "scripts/test_evidence_pack.py"
+      - "scripts/quality_core.py"
+      - ".github/workflows/evidence.yml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_LLVM_COV_VERSION: "0.9.4"
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
+
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # build-provenance attestation on main
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [wire-protocol]
+    steps:
+      # Same checkout as ci.yml: newer versions fail on the LabWired subtree's
+      # gitlink that has no .gitmodules entry.
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain && rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: evidence
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install evidence tools
+        run: |
+          python3 -m pip install --quiet -r docs/evidence/requirements.txt
+          command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
+          command -v cargo-cyclonedx >/dev/null || cargo install --locked cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION"
+      - run: python3 -m unittest scripts/test_evidence_pack.py
+      - run: python3 scripts/evidence_pack.py "${{ matrix.component }}" --check
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.component }}
+          path: target/evidence/*.tar.gz
+          if-no-files-found: ignore
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/evidence/*.tar.gz
