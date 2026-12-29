@@ -20,6 +20,29 @@ tool versions), and `SHA256SUMS`. Download it instead of compiling on the
 phone. On a computer with the Android NDK, `bash hosts/mobile/build.sh` makes
 the same archive in `target/phone/`.
 
+## Check a device
+
+`hosts/mobile/phone-check.py` installs that build in Termux on the Android
+device that `adb` reaches, runs the gateway, fleet server, and simulated node on
+this computer, and checks:
+
+1. the package arrives intact and starts inside Termux
+2. readings reach the phone and are stored once
+3. the web app opens in Chrome
+4. unsent readings survive a server outage and a killed gateway
+5. the phone reconnects by itself after airplane mode
+6. an interval request that is out of date is refused, a new one applied
+7. what Android does with the gateway in the background; this one is a
+   measurement, and only failing to recover afterwards counts as a failure
+
+`agent.sh` runs in Termux and starts the gateway there, so that Android treats
+it as an app. A program started by `adb shell` would escape the limits that
+matter here. Results, logs, and a screenshot go to `target/phone-runs/`.
+
+CI does this on an Android 12 emulator for every code change (job `android`,
+artifact `phone-run`). An emulator has Android's app limits but no real radio or
+battery, and not the phone maker's own battery manager.
+
 ## Physical validation (M3-H1)
 
 Not yet recorded — hardware-gated. Append the M3-H1 run here with the date,
