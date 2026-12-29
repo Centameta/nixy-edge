@@ -42,6 +42,11 @@ echo ready >"$outbox/agent"
 while true; do
     if read -r id verb <"$inbox/command" && [[ "$id" != "$last" ]]; then
         last="$id"
+        if [[ "$verb" == quit ]]; then
+            [[ -z "$gateway" ]] || kill -9 "$gateway"
+            rm -f "$outbox/agent"
+            exit
+        fi
         # Not in a subshell, so that run can set the gateway's process ID.
         run "$verb" >"$outbox/output" 2>&1
         echo "$id $?" >"$outbox/answer.new"

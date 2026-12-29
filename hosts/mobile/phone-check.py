@@ -60,7 +60,8 @@ class Device:
     """The Android device, over adb."""
 
     def __init__(self):
-        self.commands = 0
+        # Later than any ID that an earlier run left on the device.
+        self.commands = int(time.time())
 
     def adb(self, *args, check=True, timeout=60):
         result = subprocess.run(
@@ -73,13 +74,16 @@ class Device:
     def shell(self, command, check=True):
         return self.adb("shell", command, check=check)
 
-    def ask(self, verb, seconds=60):
-        """Have agent.sh do `verb`; return whether it worked and its output."""
+    def send(self, verb):
         self.commands += 1
         self.shell(
             f"echo '{self.commands} {verb}' > {INBOX}/command.new"
             f" && mv {INBOX}/command.new {INBOX}/command"
         )
+
+    def ask(self, verb, seconds=60):
+        """Have agent.sh do `verb`; return whether it worked and its output."""
+        self.send(verb)
         answer = wait_for(
             f"answer to {verb!r}",
             seconds,
@@ -99,6 +103,12 @@ class Device:
         if not worked:
             raise Failed(f"{verb} on the device failed: {output}")
         return output
+
+    def quit_agent(self):
+        """Stop the agent and its gateway, if they run."""
+        if self.shell(f"ls {OUTBOX}/agent", check=False):
+            self.send("quit")
+            time.sleep(3)
 
     def start_agent(self):
         """Type the agent's command into Termux, as a person would."""
@@ -191,6 +201,7 @@ class Check:
     def install(self):
         """The package arrives intact and starts inside Termux"""
         device = self.device
+        device.quit_agent()
         device.shell(f"rm -rf {INBOX} {OUTBOX}; mkdir -p {INBOX} {OUTBOX}")
         device.adb("push", str(self.options.package), f"{INBOX}/package")
         device.adb("push", str(ROOT / "hosts/mobile/agent.sh"), f"{INBOX}/agent.sh")
@@ -432,6 +443,7 @@ def main():
         bench.stop_all()
         for name in ("gateway.log", "output"):
             device.adb("pull", f"{OUTBOX}/{name}", str(run_dir / f"phone-{name}"), check=False)
+        device.quit_agent()
         report(run_dir, facts, results, emulator)
     print(f"Report: {run_dir / 'report.md'}")
     if len(results) < len(Check.ORDER) or results[-1][1] == "FAIL":
