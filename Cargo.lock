@@ -2829,6 +2829,7 @@ dependencies = [
  "labwired-gdbstub",
  "labwired-loader",
  "node-faults",
+ "serde",
  "serde_json",
  "wire-protocol",
 ]

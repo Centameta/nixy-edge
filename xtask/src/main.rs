@@ -1,5 +1,6 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
+mod compare;
 mod debug;
 mod firmware;
 mod mcp;
@@ -27,7 +28,7 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
-    slice-report [run ID] | mcp | ota-package <args> | ota-image <args> | \
+    slice-report [run ID | --baseline <run directory>] | mcp | ota-package <args> | ota-image <args> | \
     swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>] | \
     debug [--break <file:line>] [--print <expression>] [--stops <n>] [--seconds <n>] \
     [--device <device.yaml>]>, where output is a new directory";
@@ -462,9 +463,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ["slice-report"] => {
             let run_id = slice::latest_run(&root)?.ok_or("no slice has run yet")?;
-            report::print(&root, &run_id)
+            report::print(&root, &run_id, None)
         }
-        ["slice-report", run_id] => report::print(&root, run_id),
+        ["slice-report", "--baseline", baseline] => {
+            let run_id = slice::latest_run(&root)?.ok_or("no slice has run yet")?;
+            report::print(&root, &run_id, Some(Path::new(baseline)))
+        }
+        ["slice-report", run_id] => report::print(&root, run_id, None),
         ["swap-sensor", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
             let options = swap::Options::parse(args, &reference.to_string_lossy())
