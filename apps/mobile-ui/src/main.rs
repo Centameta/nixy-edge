@@ -1,9 +1,11 @@
 //! Local PWA view for `mobile-gateway`.
 //!
-//! Polls `/api/readings`, `/api/status`, and `/api/config` once a second and
-//! renders the upload-queue header, a local temperature plot, and the
-//! Requested / Desired / Applied configuration view per node. A form posts
-//! new interval requests to `/api/config/request`.
+//! Polls `/api/readings`, `/api/status`, `/api/config`, and `/api/ota` once a
+//! second and renders the upload-queue header, a local temperature plot, the
+//! Requested / Desired / Applied configuration view per node, and the OTA
+//! Updates section. Forms post new interval requests to `/api/config/request`,
+//! raw package bytes to `/api/ota/packages`, and delivery requests to
+//! `/api/ota/deliver`.
 //!
 //! Browser-only: the `browser` feature is required to build this binary.
 
@@ -19,6 +21,9 @@ const API_READINGS: &str = "/api/readings";
 const API_STATUS: &str = "/api/status";
 const API_CONFIG: &str = "/api/config";
 const API_CONFIG_REQUEST: &str = "/api/config/request";
+const API_OTA: &str = "/api/ota";
+const API_OTA_PACKAGES: &str = "/api/ota/packages";
+const API_OTA_DELIVER: &str = "/api/ota/deliver";
 
 /// `GET /api/status` response (schema 1).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -75,6 +80,43 @@ struct ConfigRequestBody {
     interval_ms: u32,
 }
 
+/// `GET /api/ota` response (schema 1).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaResponse {
+    schema: u32,
+    enabled: bool,
+    packages: Vec<OtaPackageView>,
+    deliveries: Vec<OtaDeliveryView>,
+}
+
+/// One cached OTA package in `GET /api/ota`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaPackageView {
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+}
+
+/// One delivery in `GET /api/ota`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaDeliveryView {
+    device_id: String,
+    version: u32,
+    state: String,
+    detail: String,
+    reported: bool,
+}
+
+/// Body of `POST /api/ota/deliver`.
+#[derive(Clone, Debug, Serialize)]
+struct OtaDeliverRequestBody {
+    device_id: String,
+    sha256: String,
+}
+
 /// 32-hex display of a 16-byte node id, collapsed in the middle.
 fn node_hex(bytes: [u8; 16]) -> String {
     let full: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -104,6 +146,37 @@ fn chart_points(readings: &[Reading], low: i16, high: i16) -> String {
         .join(" ")
 }
 
+/// First 12 hex characters of a sha256 digest, as shown in the Updates view.
+fn sha256_prefix(sha256: &str) -> String {
+    sha256.chars().take(12).collect()
+}
+
+/// One cached package line in the Updates view.
+fn ota_package_text(package: &OtaPackageView) -> String {
+    format!(
+        "{}… · {} · {} · version {} · {} · {} bytes",
+        sha256_prefix(&package.sha256),
+        package.kind,
+        package.target,
+        package.version,
+        package.label,
+        package.size
+    )
+}
+
+/// One delivery line in the Updates view.
+fn ota_delivery_text(delivery: &OtaDeliveryView) -> String {
+    let reported = if delivery.reported {
+        "reported"
+    } else {
+        "unreported"
+    };
+    format!(
+        "{} · version {} · {} · {} · {}",
+        delivery.device_id, delivery.version, delivery.state, reported, delivery.detail
+    )
+}
+
 async fn load_json<T>(url: &str, signal: RwSignal<Option<T>>)
 where
     T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
@@ -130,16 +203,22 @@ fn App() -> impl IntoView {
     let status = RwSignal::new(None::<StatusResponse>);
     let readings = RwSignal::new(None::<Vec<Reading>>);
     let config = RwSignal::new(None::<ConfigResponse>);
+    let ota = RwSignal::new(None::<OtaResponse>);
 
     let form_node = RwSignal::new(String::new());
     let form_interval = RwSignal::new(String::new());
     let form_message = RwSignal::new(String::new());
+    let upload_message = RwSignal::new(String::new());
+    let deliver_device = RwSignal::new(String::new());
+    let deliver_sha256 = RwSignal::new(String::new());
+    let deliver_message = RwSignal::new(String::new());
 
     spawn_local(async move {
         loop {
             load_json(API_STATUS, status).await;
             load_json(API_READINGS, readings).await;
             load_json(API_CONFIG, config).await;
+            load_json(API_OTA, ota).await;
             TimeoutFuture::new(POLL_INTERVAL_MS).await;
         }
     });
@@ -191,6 +270,81 @@ fn App() -> impl IntoView {
                 }
                 Err(error) => {
                     form_message.set(format!("request failed: {error}"));
+                }
+            }
+        });
+    };
+
+    let upload_package = move |ev: web_sys::Event| {
+        let input: web_sys::HtmlInputElement = event_target(&ev);
+        let Some(file) = input.files().and_then(|files| files.get(0)) else {
+            upload_message.set("choose a package file".into());
+            return;
+        };
+        upload_message.set(format!("uploading {}", file.name()));
+
+        spawn_local(async move {
+            let request = match Request::post(API_OTA_PACKAGES).body(file) {
+                Ok(request) => request,
+                Err(error) => {
+                    upload_message.set(format!("upload failed: {error}"));
+                    return;
+                }
+            };
+            match request.send().await {
+                Ok(response) if response.ok() => {
+                    upload_message.set(format!("package stored: HTTP {}", response.status()));
+                }
+                Ok(response) => {
+                    upload_message.set(format!("package rejected: HTTP {}", response.status()));
+                }
+                Err(error) => {
+                    upload_message.set(format!("upload failed: {error}"));
+                }
+            }
+        });
+    };
+
+    let submit_deliver = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+
+        let device_id = deliver_device.get().trim().to_string();
+        let sha256 = deliver_sha256.get().trim().to_ascii_lowercase();
+
+        if device_id.is_empty() {
+            deliver_message.set("device_id must not be empty".into());
+            return;
+        }
+        let Ok(bytes) = hex::decode(&sha256) else {
+            deliver_message.set("sha256 must be 64 hex characters".into());
+            return;
+        };
+        if bytes.len() != 32 {
+            deliver_message.set("sha256 must be 64 hex characters".into());
+            return;
+        }
+
+        let body = OtaDeliverRequestBody { device_id, sha256 };
+
+        spawn_local(async move {
+            let request = match Request::post(API_OTA_DELIVER).json(&body) {
+                Ok(request) => request,
+                Err(error) => {
+                    deliver_message.set(format!("delivery failed: {error}"));
+                    return;
+                }
+            };
+            match request.send().await {
+                Ok(response) if response.ok() => {
+                    deliver_device.set(String::new());
+                    deliver_sha256.set(String::new());
+                    deliver_message.set("delivery queued".into());
+                }
+                Ok(response) => {
+                    deliver_message.set(format!("delivery rejected: HTTP {}", response.status()));
+                }
+                Err(error) => {
+                    deliver_message.set(format!("delivery failed: {error}"));
                 }
             }
         });
@@ -284,6 +438,68 @@ fn App() -> impl IntoView {
                 }}
             </section>
 
+            <section class="updates">
+                <h2>"Updates"</h2>
+                {move || match ota.get() {
+                    None => view! { <p class="range">"loading OTA status"</p> }.into_any(),
+                    Some(response) if !response.enabled => view! {
+                        <p id="ota-disabled">"OTA disabled"</p>
+                    }.into_any(),
+                    Some(response) => view! {
+                        <div id="ota-packages">
+                            <h3>"Cached packages"</h3>
+                            <ul class="ota-packages">
+                                {response
+                                    .packages
+                                    .iter()
+                                    .map(|package| view! { <li>{ota_package_text(package)}</li> })
+                                    .collect::<Vec<_>>()}
+                            </ul>
+                            <label>
+                                "Package file"
+                                <input
+                                    type="file"
+                                    accept=".nixyota"
+                                    on:change=upload_package
+                                />
+                            </label>
+                            {message_view(upload_message)}
+                        </div>
+                        <div id="ota-deliveries">
+                            <h3>"Deliveries"</h3>
+                            <ul class="ota-deliveries">
+                                {response
+                                    .deliveries
+                                    .iter()
+                                    .map(|delivery| view! { <li>{ota_delivery_text(delivery)}</li> })
+                                    .collect::<Vec<_>>()}
+                            </ul>
+                            <form on:submit=submit_deliver>
+                                <label>
+                                    "Device id"
+                                    <input
+                                        type="text"
+                                        value=move || deliver_device.get()
+                                        on:input=move |ev| deliver_device.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                <label>
+                                    "Package sha256 (64 hex)"
+                                    <input
+                                        type="text"
+                                        maxlength="64"
+                                        value=move || deliver_sha256.get()
+                                        on:input=move |ev| deliver_sha256.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                <button type="submit">"Deliver"</button>
+                            </form>
+                            {message_view(deliver_message)}
+                        </div>
+                    }.into_any(),
+                }}
+            </section>
+
             <section class="form">
                 <h2>"Request configuration"</h2>
                 <form on:submit=submit_request>
@@ -366,6 +582,18 @@ fn ConfigCard(index: usize, node: NodeConfig) -> impl IntoView {
                 <p>{applied_text}</p>
             </div>
         </article>
+    }
+}
+
+/// Renders a form status message, or nothing while the message is empty.
+fn message_view(message: RwSignal<String>) -> impl IntoView {
+    move || {
+        let text = message.get();
+        if text.is_empty() {
+            None
+        } else {
+            Some(view! { <p class="message">{text}</p> })
+        }
     }
 }
 

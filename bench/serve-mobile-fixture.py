@@ -13,11 +13,12 @@ API = {
     "/api/readings": ("readings.json", {"x-local-status": "live"}),
     "/api/status": ("status.json", {}),
     "/api/config": ("config.json", {}),
+    "/api/ota": ("ota.json", {}),
 }
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
-    """Built files, plus the three `/api/*` responses from the fixture directory."""
+    """Built files, plus the `/api/*` responses from the fixture directory."""
 
     def __init__(self, *args):
         super().__init__(*args, directory=DIST)

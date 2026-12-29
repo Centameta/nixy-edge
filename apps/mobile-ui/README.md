@@ -1,8 +1,10 @@
 # mobile-ui
 
-Local PWA view for `mobile-gateway` (nixy-edge M3-8): live temperature plot,
-upload queue history, and Requested / Desired / Applied configuration per
-node, plus a form that posts new interval requests to `/api/config/request`.
+Local PWA view for `mobile-gateway` (nixy-edge M3-8, M4-10): live temperature
+plot, upload queue history, Requested / Desired / Applied configuration per
+node, and the OTA Updates section. Forms post new interval requests to
+`/api/config/request`, raw package bytes to `/api/ota/packages`, and
+`device_id` + `sha256` delivery requests to `/api/ota/deliver`.
 
 A Leptos CSR app, browser-only (`[[bin]] required-features = ["browser"]`),
 served by `mobile-gateway` at `GET /`.
@@ -18,6 +20,25 @@ cargo build --locked -p mobile-ui --target wasm32-unknown-unknown --features bro
 `mobile-gateway` and open it in a browser. Physical phone install and
 validation are hardware-gated; see
 [hosts/mobile/README.md](../../hosts/mobile/README.md).
+
+## Updates
+
+The Updates section polls `GET /api/ota` once a second alongside the M3
+endpoints:
+
+- `id="ota-packages"` lists cached packages (`sha256` prefix, kind, target,
+  version, label, size) and a file input that POSTs the selected package's raw
+  bytes to `POST /api/ota/packages`.
+- `id="ota-deliveries"` lists each delivery (`device_id`, `version <n>`,
+  `pending` / `installed` / `rolled_back` / `failed`, and `reported` /
+  `unreported`) and has a form that posts `device_id` + `sha256` to
+  `POST /api/ota/deliver`.
+- When the gateway reports `enabled: false`, the section shows `OTA disabled`
+  and hides the forms.
+
+`bench/check-mobile-ui.sh` serves `bench/fixtures/mobile/ota.json` at
+`/api/ota` through `bench/serve-mobile-fixture.py` and asserts the fixture
+packages and deliveries.
 
 ## PWA
 
