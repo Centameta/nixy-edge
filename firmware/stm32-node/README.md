@@ -82,5 +82,59 @@ physical field link) is pending (M2-14); this README covers LabWired scope
 only.
 
 Then run the same firmware on the physical board and verify telemetry reaches
-the gateway on a Raspberry Pi after adding a field adapter. Signed firmware
-updates and rollback are a later milestone.
+the gateway on a Raspberry Pi after adding a field adapter.
+
+## MCU OTA and bootloader
+
+The signed MCU path from the [M4 signed OTA plan](../../docs/m4-signed-ota.md)
+§4.7 (container slice M4-13; physical validation M4-H2/M4-H3):
+
+- **Package and signature.** A `stm32-node` package (`target` `stm32f103rb`)
+  carries the raw MCU image in a `NIXYOTA1` container. `crates/ota` verifies
+  the container Ed25519 signature and the manifest `image_sha512` /
+  `image_signature` (Ed25519 over the 64-byte SHA-512 digest, matching Embassy
+  Boot 0.7's `ed25519-dalek` `verify_and_mark_updated` convention).
+  `cargo xtask ota-image --image <bin> --version <n> --label <l> --target
+  stm32f103rb --key-file <seed> --key-id <k> --out <file>` builds a signed
+  package; see [`crates/ota/README.md`](../../crates/ota/README.md).
+- **Bootloader layout.** [`firmware/stm32-bootloader`](../stm32-bootloader/README.md)
+  is a compile/link-verified Embassy Boot evaluation for the STM32F103RB with
+  host-tested layout constants: bootloader `0x0800_0000..0x0800_4000`
+  (16 KiB), Active `0x0800_4000..0x0800_F000` (44 KiB), DFU
+  `0x0800_F000..0x0801_A800` (46 KiB), Embassy Boot State
+  `0x0801_F800..0x0801_FC00` (1 KiB), and the existing Boot-prefix identity
+  page `0x0801_FC00..0x0802_0000` (1 KiB), disjoint from State. The default
+  LabWired build and `cargo xtask firmware-check` stay at `0x0800_0000`;
+  moving the OTA-enabled app to Active (`0x0800_4000`) is part of M4-H2.
+- **Container checks.** `bash bench/check-ota-mcu.sh` runs the `crates/ota`
+  MCU fixture tests, the bootloader host layout tests, and both
+  `thumbv7m-none-eabi` release builds. It does not flash or run the board:
+  signature enforcement in the app's `FirmwareUpdater`, swap, revert, and
+  power-loss behavior are hardware-gated (M4-H2/M4-H3).
+
+## Physical validation (M4-H2)
+
+Not yet recorded — hardware-gated. The exact hardware, procedure, and values to
+record are in the
+[M4 signed OTA plan §6.2](../../docs/m4-signed-ota.md#62-stm32-signed-firmware-install-and-rollback-through-embassy-boot-m4-h2):
+bootloader and baseline active image flashed, signed v2 image installed through
+Embassy Boot, tampered/wrong-target/wrong-version images rejected, and a
+failed-health v3 reverted on the next reset.
+
+Append the M4-H2 run here with the board serial, `probe-rs` version,
+bootloader/active/DFU addresses and sizes, package/image SHA-256s,
+signature/key id, accepted-swap and rejected-image log excerpts, revert
+behavior and boot times, and the exact firmware feature/build used. Keep
+physical evidence separate from container results.
+
+## Physical evidence (M4-H3)
+
+Not yet recorded — hardware-gated. The power-loss procedure is in the
+[M4 signed OTA plan §6.3](../../docs/m4-signed-ota.md#63-stm32-power-loss-during-swap-and-real-bootloader-behavior-m4-h3):
+power cut during DFU write, during swap, and during revert, repeated at least
+three times each.
+
+Append each cycle's observed image version, bootloader state, boot result, and
+log excerpt here and in
+[`firmware/stm32-bootloader/README.md`](../stm32-bootloader/README.md). Do not
+claim power-loss durability from container checks.

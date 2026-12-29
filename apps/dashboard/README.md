@@ -27,5 +27,8 @@ See the [local bench guide](../../docs/development.md#running-the-local-bench)
 for build and run commands.
 
 `bash bench/check-dashboard.sh` renders the built dashboard in headless Chrome
-or Chromium from the fixtures in `bench/fixtures/dashboard` and checks the
-latest temperature, every fault ID, and the OTA status panel.
+or Chromium from the fixtures in `bench/fixtures/dashboard` (including
+`ota.json` for the OTA panel) and checks the latest temperature, every fault
+ID, and the OTA status panel. Build the dashboard with
+`(cd apps/dashboard && trunk build --locked)`; set `CHROME` when no browser is
+on the `PATH`.

@@ -1,8 +1,9 @@
 # Fleet server
 
 Receives forwarded Zenoh telemetry, acknowledges durable commits, serves
-native-to-native config control on `bench/gateway/config`, and serves recent
-readings and reporting configuration over a loopback HTTP API.
+native-to-native config control on `bench/gateway/config`, serves the signed
+OTA package/rollout API and `bench/gateway/ota` queryable, and serves recent
+readings, reporting configuration, and OTA status over a loopback HTTP API.
 
 ## Ingest and acknowledgment
 

@@ -476,6 +476,11 @@ listed in the matching version-2 ack; unlisted rows stay pending.
 | `--db <path>` / `--db=<path>` (fleet server) | `NIXY_DB_PATH` | unset: in-process 128-reading window and in-memory config state |
 | `--device <path>` (fleet server, repeatable) | — | no node is watched |
 | `--drop-first-ack` (fleet server) | — | off |
+| `--ota-trusted-keys <path>` / `--ota-trusted-keys=<path>` (fleet server) | — | unset: OTA disabled |
+| `--ota-max-package-bytes <n>` / `--ota-max-package-bytes=<n>` (fleet server) | — | `67108864` |
+| `--chunk-size <n>` / `--chunk-size=<n>` (fleet server) | — | `16384` (allowed `1..=65536`) |
+| `--heartbeat-timeout-ms <n>` / `--heartbeat-timeout-ms=<n>` (fleet server) | — | `15000` |
+| `--heartbeat-sweep-ms <n>` / `--heartbeat-sweep-ms=<n>` (fleet server) | — | `1000` |
 | `--store <path>` / `--store=<path>` (mobile gateway) | `NIXY_MOBILE_STORE` | `nixy-mobile.db` |
 | `--store-max-rows <n>` / `--store-max-rows=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_ROWS` | `10000` (pending rows) |
 | `--store-max-bytes <n>` / `--store-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_BYTES` | `16777216` (pending payload bytes) |
@@ -483,6 +488,18 @@ listed in the matching version-2 ack; unlisted rows stay pending.
 | `--history-max-bytes <n>` / `--history-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_HISTORY_MAX_BYTES` | `4194304` (acked payload bytes) |
 | `--batch-max <n>` / `--batch-max=<n>` (mobile gateway) | `NIXY_MOBILE_BATCH_MAX` | `1` (allowed `1..=16`) |
 | `--ui-dir <path>` / `--ui-dir=<path>` (mobile gateway) | `NIXY_MOBILE_UI_DIR` | `apps/mobile-ui/dist` |
+| `--ota-trusted-keys <path>` / `--ota-trusted-keys=<path>` (mobile gateway) | `NIXY_MOBILE_OTA_TRUSTED_KEYS` | unset: OTA disabled |
+| `--ota-max-bytes <n>` / `--ota-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_OTA_MAX_BYTES` | `67108864` (cached package bytes and upload body cap) |
+| `--ota-chunk-size <n>` / `--ota-chunk-size=<n>` (mobile gateway) | `NIXY_MOBILE_OTA_CHUNK_SIZE` | `16384` (allowed `1..=65536`) |
+| `--root <path>` / `--root=<path>` (ota-agent) | `NIXY_OTA_ROOT` | `nixy-ota` |
+| `--state <path>` / `--state=<path>` (ota-agent) | `NIXY_OTA_STATE` | `<root>/ota.db` |
+| `--device-id <id>` / `--device-id=<id>` (ota-agent) | `NIXY_OTA_DEVICE_ID` | `pi-gateway-01` |
+| `--target <target>` / `--target=<target>` (ota-agent) | `NIXY_OTA_TARGET` | `pi-gateway` |
+| `--trusted-keys <path>` / `--trusted-keys=<path>` (ota-agent) | `NIXY_OTA_TRUSTED_KEYS` | **required** |
+| `--max-package-bytes <n>` / `--max-package-bytes=<n>` (ota-agent) | `NIXY_OTA_MAX_PACKAGE_BYTES` | `67108864` |
+| `--health-timeout-ms <n>` / `--health-timeout-ms=<n>` (ota-agent) | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
+| `--heartbeat-interval-ms <n>` / `--heartbeat-interval-ms=<n>` (ota-agent) | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
+| positional `ADDR` (ota-agent) | — | `127.0.0.1:8084` (loopback only) |
 
 Flags win over environment variables; empty flag values, zero `max_rows` or
 `max_bytes`, batch sizes outside `1..=16` (zero, above 16, or non-integer),
@@ -502,7 +519,11 @@ paths above persist between runs; use fresh paths or remove the files for a
 clean bench. The mobile gateway parses its flags the same way, rejects every
 cap that is not positive and a `--batch-max` outside `1..=16`, takes its
 positional `host:port` default `127.0.0.1:8083` (loopback only), and fails
-startup when `--ui-dir` has no `index.html`.
+startup when `--ui-dir` has no `index.html`. `ota-agent` uses the same parsing
+rules: `--trusted-keys` is required and validated at startup, every cap and
+timeout must be positive, and its positional `ADDR` must be a loopback address.
+The fleet-server OTA flags are described in
+[`apps/fleet-server/README.md`](../apps/fleet-server/README.md#signed-ota).
 
 To reproduce the outage and replay path by hand with the three terminals
 above:
@@ -584,6 +605,58 @@ rejected, acked rows are trimmed to the `--history-max-rows` /
 `--history-max-bytes` bounds, and startup compacts a wasteful store. The full
 contract is in
 [`apps/mobile-gateway/README.md`](../apps/mobile-gateway/README.md).
+
+### Signed OTA
+
+The M4 container slice ([M4 signed OTA plan](m4-signed-ota.md),
+[decision 14](decisions.md#14-m4-signed-ota-package-format-separate-pi-os-and-mcu-paths-rollbackheartbeats-and-mobile-assisted-delivery))
+adds the signed update path:
+
+- `fleet-server` enables OTA only with both `--db` and `--ota-trusted-keys
+  <path>` (a JSON array of 1..=4 `{"key_id":n,"public_key":"<64 hex>"}`
+  entries). It serves `POST /ota/packages` (raw `NIXYOTA1` bytes),
+  `POST /ota/rollouts` (ordered `devices` list, first is the canary), and
+  `GET /ota/status`, and declares the `bench/gateway/ota` Zenoh queryable
+  (`op: "heartbeat"|"chunk"|"delivery_ack"`). Without both flags the HTTP OTA
+  routes return `503 ota_disabled`, `GET /ota/status` reports `enabled:false`,
+  and the queryable is not declared.
+- `ota-agent` runs on the device (`--root`, `--state`, `--device-id`,
+  `--target`, `--trusted-keys`, `--max-package-bytes`, `--health-timeout-ms`,
+  `--heartbeat-interval-ms`, positional loopback `ADDR`, default
+  `127.0.0.1:8084`). It verifies packages against `crates/ota`, stages under
+  `<root>/releases/<version>`, runs the manifest health check, switches the
+  `current` symlink atomically, rolls back on failure or an interrupted
+  `activating` state, polls `bench/gateway/ota`, and declares the
+  `bench/device/ota` queryable (`op: "begin"|"chunk"|"commit"`) for phone
+  delivery. `GET /api/status` is loopback-only.
+- `mobile-gateway` with `--ota-trusted-keys` caches verified packages
+  (`POST /api/ota/packages`), queues deliveries (`POST /api/ota/deliver`),
+  lists them on `GET /api/ota`, and pushes them over `bench/device/ota`; it
+  marks a delivery terminal only after the Pi's `commit` reply
+  (ack-after-commit) and reports `op:"delivery_ack"` on `bench/gateway/ota`
+  until the fleet accepts it. `--ota-max-bytes` caps cached package bytes and
+  `--ota-chunk-size` sets the delivery chunk size.
+- The `apps/mobile-ui` PWA renders the Updates section (`id="ota-packages"`,
+  `id="ota-deliveries"`), and `apps/dashboard` renders a read-only
+  `id="ota-status"` panel from `GET /ota/status` (no rollout trigger while
+  command authorization is open).
+- `cargo xtask ota-package` builds a signed `pi-os` package from a payload
+  directory and `cargo xtask ota-image` builds a signed `stm32-node` package
+  from a raw MCU image; see
+  [`crates/ota/README.md`](../crates/ota/README.md#signing-cli-cargo-xtask-ota-package--ota-image).
+- `bench/fixtures/ota/` holds the deterministic, non-sensitive test fixtures
+  used by the checks: `test-seed.txt` (explicit test-only 32-byte seed, never
+  valid for deployment), `test-trusted-keys.json` (key ids 1–3), tiny
+  `payload-v*/` bundles with good/failing/slow health checks, `pi-os-v*.nixyota`
+  (valid, tampered, wrong-target, bad-health, same-version-different-bytes,
+  slow-health), and `mcu-v1*.nixyota`. `bench/fixtures/mobile/ota.json` and
+  `bench/fixtures/dashboard/ota.json` feed the PWA and dashboard checks.
+- Full contracts:
+  [`apps/fleet-server/README.md`](../apps/fleet-server/README.md#signed-ota),
+  [`apps/ota-agent/README.md`](../apps/ota-agent/README.md),
+  [`apps/mobile-gateway/README.md`](../apps/mobile-gateway/README.md#ota-package-cache-and-mobile-assisted-delivery-srcotars),
+  [`crates/storage/README.md`](../crates/storage/README.md#ota-state), and
+  [`firmware/stm32-bootloader/README.md`](../firmware/stm32-bootloader/README.md).
 
 ## Running the browser-controlled bench
 

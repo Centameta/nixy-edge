@@ -38,7 +38,8 @@ endpoints:
 
 `bench/check-mobile-ui.sh` serves `bench/fixtures/mobile/ota.json` at
 `/api/ota` through `bench/serve-mobile-fixture.py` and asserts the fixture
-packages and deliveries.
+packages and deliveries. `bench/check-mobile-ota.sh` uses the built `dist/`
+and exercises mobile-assisted delivery end to end through `mobile-gateway`.
 
 ## PWA
 
@@ -57,9 +58,11 @@ bundles, so the whole directory is deployable as-is.
 cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
 (cd apps/mobile-ui && trunk build --locked)
 bash bench/check-mobile-ui.sh
+bash bench/check-mobile-ota.sh
 cargo test --workspace --locked
 cargo fmt --all --check
 ```
 
 `bench/check-mobile-ui.sh` renders the built `dist/` against the fixture API in
 headless Chrome or Chromium; set `CHROME` when no browser is on the `PATH`.
+`bench/check-mobile-ota.sh` also needs the built `dist/`.
