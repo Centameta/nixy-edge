@@ -1,4 +1,7 @@
 //! Browser dashboard for the local fleet bench.
+//!
+//! Polls `/readings`, `/faults`, and `/ota/status` once a second and renders
+//! the telemetry chart, detected faults, and the read-only OTA status panel.
 
 mod simulator;
 
@@ -6,6 +9,7 @@ use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
 use node_faults::{Fault, FaultKind, RecordNumber};
+use serde::Deserialize;
 use wire_protocol::Reading;
 
 #[derive(Clone, Copy)]
@@ -43,6 +47,59 @@ struct Snapshot {
     readings: Vec<Reading>,
 }
 
+/// `GET /ota/status` response (schema 1).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaStatus {
+    schema: u32,
+    enabled: bool,
+    packages: Vec<OtaPackage>,
+    devices: Vec<OtaDevice>,
+    rollouts: Vec<OtaRollout>,
+}
+
+/// One uploaded package in `GET /ota/status`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaPackage {
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+}
+
+/// One device and its latest heartbeat in `GET /ota/status`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaDevice {
+    device_id: String,
+    kind: String,
+    target: String,
+    installed_version: u32,
+    state: String,
+    detail: String,
+    heartbeat: String,
+}
+
+/// One rollout in `GET /ota/status`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaRollout {
+    id: i64,
+    kind: String,
+    target: String,
+    version: u32,
+    state: String,
+    canary: String,
+    devices: Vec<OtaRolloutDevice>,
+}
+
+/// One device's progress in a rollout.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct OtaRolloutDevice {
+    device_id: String,
+    state: String,
+    detail: String,
+}
+
 async fn load_readings() -> Result<Snapshot, String> {
     let response = Request::get("/readings")
         .send()
@@ -67,6 +124,17 @@ async fn load_readings() -> Result<Snapshot, String> {
 
 async fn load_faults() -> Result<Vec<Fault>, String> {
     let response = Request::get("/faults")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response.json().await.map_err(|error| error.to_string())
+}
+
+async fn load_ota() -> Result<OtaStatus, String> {
+    let response = Request::get("/ota/status")
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -104,6 +172,101 @@ fn faults_view(faults: Vec<Fault>) -> impl IntoView {
         })
         .collect_view();
     view! { <ul class="faults" id="fault-list">{rows}</ul> }
+}
+
+/// Leading 12 hex characters of a SHA-256 digest, or the whole string if short.
+fn sha256_prefix(sha256: &str) -> &str {
+    sha256.get(..12).unwrap_or(sha256)
+}
+
+/// One package line in the OTA status panel.
+fn ota_package_text(package: &OtaPackage) -> String {
+    format!(
+        "{}… · {} · {} · version {} · {} · {} bytes",
+        sha256_prefix(&package.sha256),
+        package.kind,
+        package.target,
+        package.version,
+        package.label,
+        package.size
+    )
+}
+
+/// One device line in the OTA status panel.
+fn ota_device_text(device: &OtaDevice) -> String {
+    format!(
+        "{} · {} · {} · version {} · {} · {} · {}",
+        device.device_id,
+        device.kind,
+        device.target,
+        device.installed_version,
+        device.state,
+        device.heartbeat,
+        device.detail
+    )
+}
+
+/// Rollout summary line in the OTA status panel.
+fn ota_rollout_text(rollout: &OtaRollout) -> String {
+    format!(
+        "rollout #{} · {} · {} · version {} · {} · canary {}",
+        rollout.id, rollout.kind, rollout.target, rollout.version, rollout.state, rollout.canary
+    )
+}
+
+/// Read-only view of packages, device heartbeats, and rollouts.
+fn ota_status_view(status: OtaStatus) -> impl IntoView {
+    let packages = status
+        .packages
+        .iter()
+        .map(|package| view! { <li>{ota_package_text(package)}</li> })
+        .collect::<Vec<_>>();
+    let devices = status
+        .devices
+        .iter()
+        .map(|device| view! { <li>{ota_device_text(device)}</li> })
+        .collect::<Vec<_>>();
+    let rollouts = status
+        .rollouts
+        .iter()
+        .map(|rollout| {
+            let devices = rollout
+                .devices
+                .iter()
+                .map(|device| {
+                    view! {
+                        <li>{format!("{} · {} · {}", device.device_id, device.state, device.detail)}</li>
+                    }
+                })
+                .collect::<Vec<_>>();
+            view! {
+                <li>
+                    <strong>{ota_rollout_text(rollout)}</strong>
+                    <ul class="ota-rollout-devices">{devices}</ul>
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
+    view! {
+        <h3>"Packages"</h3>
+        {if packages.is_empty() {
+            view! { <p class="muted">"No packages uploaded."</p> }.into_any()
+        } else {
+            view! { <ul class="ota-list">{packages}</ul> }.into_any()
+        }}
+        <h3>"Devices"</h3>
+        {if devices.is_empty() {
+            view! { <p class="muted">"No devices have reported a heartbeat."</p> }.into_any()
+        } else {
+            view! { <ul class="ota-list">{devices}</ul> }.into_any()
+        }}
+        <h3>"Rollouts"</h3>
+        {if rollouts.is_empty() {
+            view! { <p class="muted">"No rollouts."</p> }.into_any()
+        } else {
+            view! { <ul class="ota-list">{rollouts}</ul> }.into_any()
+        }}
+    }
 }
 
 fn temperature(centi_c: i16) -> String {
@@ -164,10 +327,12 @@ fn telemetry_view(readings: Vec<Reading>) -> impl IntoView {
 fn Dashboard() -> impl IntoView {
     let readings = RwSignal::new(None);
     let faults = RwSignal::new(None);
+    let ota = RwSignal::new(None);
     spawn_local(async move {
         loop {
             readings.set(Some(load_readings().await));
             faults.set(Some(load_faults().await));
+            ota.set(Some(load_ota().await));
             TimeoutFuture::new(1_000).await;
         }
     });
@@ -226,6 +391,21 @@ fn Dashboard() -> impl IntoView {
                     }.into_any(),
                     Some(Ok(faults)) => faults_view(faults).into_any(),
                 }}
+            </section>
+            <section aria-labelledby="ota">
+                <h2 id="ota">"OTA updates"</h2>
+                <div id="ota-status">
+                    {move || match ota.get() {
+                        None => view! { <p role="status">"Loading OTA status..."</p> }.into_any(),
+                        Some(Err(error)) => view! {
+                            <p role="status" class="error">{format!("OTA updates unavailable: {error}. Retrying.")}</p>
+                        }.into_any(),
+                        Some(Ok(status)) if !status.enabled => view! {
+                            <p role="status" class="muted">"OTA updates unavailable"</p>
+                        }.into_any(),
+                        Some(Ok(status)) => ota_status_view(status).into_any(),
+                    }}
+                </div>
             </section>
         </main>
     }

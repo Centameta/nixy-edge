@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Renders the built dashboard in a headless browser from fixture API responses
-# and checks that it shows the latest reading and every fault ID once.
+# and checks that it shows the latest reading, every fault ID once, and the OTA
+# status panel.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -34,4 +35,24 @@ if [[ -z "$expected" || "$shown" != "$expected" ]]; then
     printf 'Fault IDs differ. Fixture:\n%s\nDashboard:\n%s\n' "$expected" "$shown" >&2
     exit 1
 fi
-echo "Dashboard check passed: latest reading and $(count_lines <<<"$expected") fault IDs rendered"
+
+# Fails unless the element with id "$1" is present and its body contains every
+# string from "$3" on. "$2" is the element's closing tag.
+require_element() {
+    local id="$1" close="$2" body text
+    shift 2
+    if [[ "$page" != *"id=\"$id\""* ]]; then
+        printf 'The dashboard does not contain id="%s":\n%s\n' "$id" "$page" >&2
+        exit 1
+    fi
+    body="$(sed -E "s/.*id=\"$id\"[^>]*>//; s/<\/$close>.*//" <<<"$page")"
+    for text in "$@"; do
+        if [[ "$body" != *"$text"* ]]; then
+            printf 'The dashboard element id="%s" does not show %s:\n%s\n' "$id" "$text" "$body" >&2
+            exit 1
+        fi
+    done
+}
+
+require_element ota-status div pi-gateway-01 'version 2' online pi-gateway-02 stale paused completed
+echo "Dashboard check passed: latest reading, $(count_lines <<<"$expected") fault IDs, and OTA status rendered"

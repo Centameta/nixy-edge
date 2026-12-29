@@ -9,18 +9,23 @@ import pathlib
 import sys
 
 DIST, FIXTURES = sys.argv[1], pathlib.Path(sys.argv[2])
+API = {
+    "/readings": "readings.json",
+    "/faults": "faults.json",
+    "/ota/status": "ota.json",
+}
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
-    """Built files, plus `/readings` and `/faults` from the fixture directory."""
+    """Built files, plus `/readings`, `/faults`, and `/ota/status` fixtures."""
 
     def __init__(self, *args):
         super().__init__(*args, directory=DIST)
 
     def do_GET(self):
-        if self.path not in ("/readings", "/faults"):
+        if self.path not in API:
             return super().do_GET()
-        body = (FIXTURES / f"{self.path[1:]}.json").read_bytes()
+        body = (FIXTURES / API[self.path]).read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
