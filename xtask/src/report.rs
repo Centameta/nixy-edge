@@ -12,6 +12,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
+    compare,
     run_log::{Outcome, Step},
     slice,
 };
@@ -94,14 +95,15 @@ pub fn tail(path: &Path, lines: usize) -> Result<String, Box<dyn Error>> {
     Ok(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
-/// Print a run as Markdown.
-pub fn print(root: &Path, run_id: &str) -> Result<(), Box<dyn Error>> {
-    print!("{}", markdown(run_id, &slice::existing_run(root, run_id)?)?);
+/// Print a run as Markdown, compared with the one in `baseline` if given.
+pub fn print(root: &Path, run_id: &str, baseline: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let dir = slice::existing_run(root, run_id)?;
+    print!("{}", markdown(run_id, &dir, baseline)?);
     Ok(())
 }
 
 /// Render the run in `dir` as Markdown.
-fn markdown(run_id: &str, dir: &Path) -> Result<String, Box<dyn Error>> {
+fn markdown(run_id: &str, dir: &Path, baseline: Option<&Path>) -> Result<String, Box<dyn Error>> {
     let run = describe(run_id, dir, false)?;
     let mut text = String::new();
     let summary = run["summary"].as_str().unwrap_or("no result");
@@ -122,8 +124,15 @@ fn markdown(run_id: &str, dir: &Path) -> Result<String, Box<dyn Error>> {
         }
         writeln!(text)?;
     }
+    if let Some(baseline) = baseline {
+        compare::write(&mut text, dir, baseline)?;
+    }
     if let Some(output) = run["output_tail"].as_str().filter(|text| !text.is_empty()) {
-        writeln!(text, "**End of the failed output**\n\n{}\n", fenced(output))?;
+        writeln!(
+            text,
+            "**End of the failed output**\n\n{}\n",
+            fenced(output, "text")
+        )?;
     }
     let steps: Vec<Step> = serde_json::from_value(run["run_log"].clone())?;
     if !steps.is_empty() {
@@ -168,10 +177,10 @@ fn cell(text: &str) -> String {
 }
 
 /// `text` as a code block that nothing in it can close.
-fn fenced(text: &str) -> String {
+pub fn fenced(text: &str, language: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}text\n{text}\n{fence}")
+    format!("{fence}{language}\n{text}\n{fence}")
 }
 
 #[cfg(test)]
@@ -186,7 +195,7 @@ mod tests {
             json!({
                 "run_id": "1-1", "step": number, "started_at_ms": 1, "duration_ms": 1500,
                 "actor": {"agent": "hermes-dev", "task": "S1-15"},
-                "command": format!("a | b --out {}/device", dir.display()), "result": result,
+                "command": format!("a | b --out {}/{number}", dir.display()), "result": result,
             })
         };
         let log = format!(
@@ -211,7 +220,7 @@ mod tests {
     #[test]
     fn a_failed_run_shows_its_checks_log_and_output() -> Result<(), Box<dyn Error>> {
         let dir = failed_run("failed")?;
-        let text = markdown("1-1", &dir)?;
+        let text = markdown("1-1", &dir, Some(&dir))?;
         fs::remove_dir_all(dir)?;
         for wanted in [
             "1 of 3 checks passed, 1 failed, 1 not run",
@@ -220,7 +229,8 @@ mod tests {
             "````text\nnoise\n",
             "Timed out\n````",
             "Run log: 2 steps",
-            "| 2 | `a \\| b --out device` | **fail** | 1.5 s | hermes-dev | S1-15 |",
+            "at c\n\n- Checks and steps: no change\n- Bus trace: this run has none",
+            "| 2 | `a \\| b --out 2` | **fail** | 1.5 s | hermes-dev | S1-15 |",
         ] {
             assert!(text.contains(wanted), "{wanted} is missing from:\n{text}");
         }
@@ -234,7 +244,7 @@ mod tests {
         fs::remove_file(dir.join("result.json"))?;
         assert_eq!(describe("1-1", &dir, true)?["status"], "running");
         assert_eq!(describe("1-1", &dir, false)?["status"], "stopped");
-        assert!(markdown("1-1", &dir)?.contains("slice: no result"));
+        assert!(markdown("1-1", &dir, None)?.contains("slice: no result"));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

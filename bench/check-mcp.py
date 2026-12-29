@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs the slice through the MCP server, as a coding agent would, and requires
-all eight checks and the run log to come back.
+all eight checks, the run log, the bus trace and the JUnit file to come back.
 
 Usage: bench/check-mcp.py [device name]
 NIXY_AGENT and NIXY_TASK name the agent and task, as for `cargo xtask slice`.
@@ -13,6 +13,7 @@ import sys
 import time
 from itertools import count
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent.parent
 TIME_LIMIT_S = 30 * 60
@@ -77,6 +78,13 @@ def main():
         sys.exit(f"Expected eight passing checks, got {not_passed}")
     if any(step["actor"] != {"agent": agent, "task": task} for step in run["run_log"]):
         sys.exit("A run log step does not name this agent and task")
+    directory = Path(run["directory"])
+    cases = ElementTree.parse(directory / "junit.xml").findall("testsuite/testcase")
+    if len(cases) != 8 or any(case.find("system-out") is None for case in cases):
+        sys.exit("junit.xml does not show eight passing checks")
+    trace = (directory / "bus-trace/trace.jsonl").read_text(encoding="utf-8")
+    if trace.count("TELEMETRY") != 4 or trace.count("APPLIED") != 1:
+        sys.exit(f"The bus trace does not show four readings and one new configuration: {trace}")
     last = run["run_log"][-2]
     if "passed" not in call(server, "read_log", run_id=run_id, step=last["step"])["tail"]:
         sys.exit(f"The log of step {last['step']} does not show its result")

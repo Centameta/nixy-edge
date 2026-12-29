@@ -32,6 +32,7 @@ bash bench/check-replay.sh
 bash bench/check-field-link.sh
 python3 bench/check-mcp.py
 bash bench/check-swap.sh
+bash bench/check-swap-part.sh
 python3 bench/check-debug.py
 bash bench/check-capacity.sh
 bash bench/check-batch.sh
@@ -274,6 +275,10 @@ The time limits suit reporting intervals from 200 ms to 3 s.
 `bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
 twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
 wrong address must be reported as unreadable.
+
+`bash bench/check-swap-part.sh` runs [`cargo xtask swap-part`](sim-slice.md#swap-a-circuit-part)
+three times: a resistor 5 % off must pass, and two parts of another value must
+not.
 
 `python3 bench/check-debug.py` [debugs the node firmware](sim-slice.md#debug-the-firmware)
 through the MCP server: it reads two readings at the line that sends them, asks

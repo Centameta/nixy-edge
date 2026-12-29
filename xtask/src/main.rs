@@ -1,5 +1,6 @@
 //! Runs Nixy Edge checks that cross the two Cargo workspaces.
 
+mod compare;
 mod debug;
 mod firmware;
 mod mcp;
@@ -9,6 +10,7 @@ mod run_log;
 mod sim_config;
 mod slice;
 mod swap;
+mod swap_part;
 
 use std::{
     error::Error,
@@ -27,8 +29,9 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-check <device.yaml> | device-sim-config <device.yaml> --out <directory> | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
-    slice-report [run ID] | mcp | ota-package <args> | ota-image <args> | \
+    slice-report [run ID | --baseline <run directory>] | mcp | ota-package <args> | ota-image <args> | \
     swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>] | \
+    swap-part --part <name> --value <value> [--tolerance <volts>] | \
     debug [--break <file:line>] [--print <expression>] [--stops <n>] [--seconds <n>] \
     [--device <device.yaml>]>, where output is a new directory";
 
@@ -51,6 +54,16 @@ fn build_rc_firmware(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
         .join("release/rc-oscilloscope-lab"))
 }
 
+/// Build LabWired's command-line program and return its path.
+fn build_labwired(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let target_dir = root.join("target/labwired-build");
+    let labwired = root.join("third_party/labwired");
+    build(root, &labwired, &target_dir, &["-p", "labwired-cli"])?;
+    Ok(target_dir
+        .join("debug")
+        .join(format!("labwired{}", std::env::consts::EXE_SUFFIX)))
+}
+
 fn build_circuit_web(root: &Path) -> Result<(), Box<dyn Error>> {
     let firmware = build_rc_firmware(root)?;
     let dist = root.join("target/circuit-web");
@@ -71,23 +84,22 @@ fn build_circuit_web(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn check_trace(csv: &str) -> Result<(), Box<dyn Error>> {
+/// Read an analog trace: times in nanoseconds, evenly spaced, and voltages.
+fn trace_samples(csv: &str) -> Result<Vec<(u64, f64)>, Box<dyn Error>> {
     let mut lines = csv.lines();
     if lines.next() != Some("time_ns,rc.v_out") {
         return Err("expected time_ns and rc.v_out columns in the analog trace".into());
     }
 
-    let mut previous = None;
-    let mut saw_low = false;
-    let mut saw_high = false;
-    let mut saw_release = false;
+    let mut samples: Vec<(u64, f64)> = Vec::new();
     for (index, line) in lines.enumerate() {
         let (time, volts) = line
             .split_once(',')
             .ok_or_else(|| format!("missing voltage on CSV line {}", index + 2))?;
         let time: u64 = time.parse()?;
         let volts: f64 = volts.parse()?;
-        if previous.is_some_and(|last: u64| last.checked_add(STEP_NS) != Some(time)) {
+        let previous = samples.last().map(|(time, _)| *time);
+        if previous.is_some_and(|last| last.checked_add(STEP_NS) != Some(time)) {
             return Err(
                 format!("invalid sample timing at {time} ns: expected {STEP_NS} ns steps").into(),
             );
@@ -95,10 +107,19 @@ fn check_trace(csv: &str) -> Result<(), Box<dyn Error>> {
         if !(-0.01..=3.31).contains(&volts) {
             return Err(format!("out-of-range RC voltage {volts} at {time} ns").into());
         }
+        samples.push((time, volts));
+    }
+    Ok(samples)
+}
+
+fn check_trace(csv: &str) -> Result<(), Box<dyn Error>> {
+    let mut saw_low = false;
+    let mut saw_high = false;
+    let mut saw_release = false;
+    for (_, volts) in trace_samples(csv)? {
         saw_low |= volts <= 0.1;
         saw_release |= saw_high && volts <= 0.1;
         saw_high |= saw_low && volts >= 3.2;
-        previous = Some(time);
     }
 
     if !saw_release {
@@ -158,9 +179,8 @@ fn check(
     let generated = device.is_some();
     let device = device.map_or_else(|| root.join(REFERENCE_DEVICE), Path::to_path_buf);
     let labwired = root.join("third_party/labwired");
-    let labwired_target = root.join("target/labwired-build");
     let output = output_dir(root, name, requested)?;
-    build(root, &labwired, &labwired_target, &["-p", "labwired-cli"])?;
+    let program = build_labwired(root)?;
 
     let circuit = name == "circuit-check";
     let (script, firmware) = if circuit {
@@ -179,11 +199,7 @@ fn check(
         (script, firmware)
     };
 
-    let mut command = Command::new(
-        labwired_target
-            .join("debug")
-            .join(format!("labwired{}", std::env::consts::EXE_SUFFIX)),
-    );
+    let mut command = Command::new(program);
     command
         .current_dir(root)
         .args(["test", "--script"])
@@ -462,9 +478,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ["slice-report"] => {
             let run_id = slice::latest_run(&root)?.ok_or("no slice has run yet")?;
-            report::print(&root, &run_id)
+            report::print(&root, &run_id, None)
         }
-        ["slice-report", run_id] => report::print(&root, run_id),
+        ["slice-report", "--baseline", baseline] => {
+            let run_id = slice::latest_run(&root)?.ok_or("no slice has run yet")?;
+            report::print(&root, &run_id, Some(Path::new(baseline)))
+        }
+        ["slice-report", run_id] => report::print(&root, run_id, None),
         ["swap-sensor", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
             let options = swap::Options::parse(args, &reference.to_string_lossy())
@@ -484,6 +504,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("{report:#}");
             if report["status"] != "stopped" {
                 return Err("the firmware did not stop where asked".into());
+            }
+            Ok(())
+        }
+        ["swap-part", args @ ..] => {
+            let options =
+                swap_part::Options::parse(args).map_err(|error| format!("{error}; {USAGE}"))?;
+            if !swap_part::run(&root, &options)? {
+                return Err("the new part changes the circuit too much".into());
             }
             Ok(())
         }
