@@ -179,6 +179,8 @@ jobs:
         with:
           tool: trunk@0.22.2
       - run: bash hosts/mobile/build.sh x86_64
+      # The fleet server does not start without the dashboard.
+      - run: cd apps/dashboard && trunk build --locked
       - run: cargo build --locked --bins
       - name: Download Termux
         env:
