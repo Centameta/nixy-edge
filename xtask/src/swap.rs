@@ -118,7 +118,7 @@ pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
 
     let dir = root.join("target/swap-runs").join(slice::new_run_id()?);
     let dirs = [dir.join("original"), dir.join("replacement")];
-    crate::build_device(root, &options.device, &dirs[0])?;
+    crate::build_device(root, &options.device, &dirs[0], firmware::Profile::Release)?;
     // The replacement gets the very same firmware file. Its description stays
     // too, because that is what the firmware was built for.
     fs::create_dir_all(&dirs[1])?;

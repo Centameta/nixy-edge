@@ -58,6 +58,14 @@ impl Simulation {
         })
     }
 
+    /// Serve one GDB session on loopback `port`, or on a free one for 0, and
+    /// print its address. The firmware waits at reset until GDB continues it.
+    pub fn debug(self, port: u16) -> Result<(), Box<dyn Error>> {
+        let server = labwired_gdbstub::GdbServer::bind(port)?;
+        println!("{}", server.local_addr());
+        Ok(server.run(self.machine)?)
+    }
+
     /// Set the temperature that the modeled sensor measures.
     pub fn set_temperature(&mut self, celsius: f64) -> Result<(), Box<dyn Error>> {
         self.machine

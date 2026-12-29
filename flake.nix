@@ -18,7 +18,9 @@
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         in {
-          default = pkgs.mkShell { packages = [ rust pkgs.trunk ]; };
+          default = pkgs.mkShell { packages = [ rust pkgs.trunk ]
+            # GDB for `cargo xtask debug`; Nix has none for Apple processors.
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gdb ]; };
         });
     };
 }

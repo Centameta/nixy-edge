@@ -11,6 +11,24 @@ use device_description::{Device, FirmwareSupport};
 /// Tells the firmware build script which device description to compile in.
 const DEVICE_ENV: &str = "NIXY_DEVICE";
 
+/// How to compile firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Release,
+    /// For a debugger: variables hold what the source says at every line.
+    Debuggable,
+}
+
+impl Profile {
+    /// The Cargo profile, which also names its output directory.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Debuggable => "firmware-debug",
+        }
+    }
+}
+
 /// A device description whose chip, wiring and firmware crate are supported.
 pub struct DeviceFirmware {
     pub device: Device,
@@ -20,10 +38,10 @@ pub struct DeviceFirmware {
 
 impl DeviceFirmware {
     /// Path of the ELF that [`build`] writes.
-    pub fn elf(&self, root: &Path) -> PathBuf {
+    pub fn elf(&self, root: &Path, profile: Profile) -> PathBuf {
         root.join("target")
             .join(self.support.rust_target)
-            .join("release")
+            .join(profile.name())
             .join(&self.device.firmware.package)
     }
 }
@@ -47,19 +65,24 @@ pub fn load(root: &Path, path: &Path) -> Result<DeviceFirmware, Box<dyn Error>> 
 }
 
 /// Build the firmware for `firmware` and return the ELF path.
-pub fn build(root: &Path, firmware: &DeviceFirmware) -> Result<PathBuf, Box<dyn Error>> {
+pub fn build(
+    root: &Path,
+    firmware: &DeviceFirmware,
+    profile: Profile,
+) -> Result<PathBuf, Box<dyn Error>> {
     let selected = &firmware.device.firmware;
     crate::run(
         Command::new(env!("CARGO"))
             .current_dir(root)
             .env(DEVICE_ENV, &firmware.description)
-            .args(["build", "--locked", "--release", "-p", &selected.package])
+            .args(["build", "--locked", "-p", &selected.package])
+            .args(["--profile", profile.name()])
             .args(["--features", &selected.features.join(",")])
             .args(["--target", firmware.support.rust_target])
             .arg("--target-dir")
             .arg(root.join("target")),
     )?;
-    Ok(firmware.elf(root))
+    Ok(firmware.elf(root, profile))
 }
 
 fn check_features(root: &Path, device: &Device) -> Result<(), Box<dyn Error>> {

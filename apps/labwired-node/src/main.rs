@@ -6,7 +6,8 @@
 //! into the firmware's receiver.
 //!
 //! With `--sweep` it runs without a gateway and as fast as it can instead, and
-//! records what the firmware reports at several sensor temperatures.
+//! records what the firmware reports at several sensor temperatures. With
+//! `--gdb` it lets GDB run the firmware.
 
 mod simulation;
 mod sweep;
@@ -29,7 +30,8 @@ use simulation::Simulation;
 const USAGE: &str = "usage: labwired-node --build <directory> --field-link-out <path> \
     --field-link-in <path> [--faults <scenario.yaml> --fault-log <path>], \
     where build is the output of cargo xtask device-build; \
-    or: labwired-node --build <directory> --sweep <path>";
+    or: labwired-node --build <directory> --sweep <path>; \
+    or: labwired-node --build <directory> --gdb <port>";
 /// Simulated time between exchanges with the field link.
 const SLICE: Duration = Duration::from_millis(5);
 /// Lag behind real time that is worth a warning.
@@ -142,6 +144,14 @@ fn open(options: &mut OpenOptions, path: &Path) -> Result<File, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Let GDB run the firmware, with the sensor at the middle of its range.
+fn debug(build: &Path, port: &str) -> Result<(), Box<dyn Error>> {
+    let port = port.parse().map_err(|error| format!("--gdb: {error}"))?;
+    let (device, mut simulation) = load(build)?;
+    simulation.set_temperature(device.sensor.valid_range.midpoint())?;
+    simulation.debug(port)
+}
+
 /// Load a directory that `cargo xtask device-build` wrote.
 fn load(build: &Path) -> Result<(Device, Simulation), Box<dyn Error>> {
     let device = Device::read(&build.join("device.yaml"))?;
@@ -205,12 +215,12 @@ fn run(config: &Config) -> Result<(), Box<dyn Error>> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let result = if let ["--build", build, "--sweep", out] = args[..] {
-        sweep::run(Path::new(build), Path::new(out))
-    } else {
-        parse_config(args.into_iter().map(str::to_owned))
+    let result = match args[..] {
+        ["--build", build, "--sweep", out] => sweep::run(Path::new(build), Path::new(out)),
+        ["--build", build, "--gdb", port] => debug(Path::new(build), port),
+        _ => parse_config(args.into_iter().map(str::to_owned))
             .map_err(Into::into)
-            .and_then(|config| run(&config))
+            .and_then(|config| run(&config)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
