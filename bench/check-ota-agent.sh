@@ -374,6 +374,7 @@ size5o="$upload_size"
 delivery_query "$(begin_payload "$sha5o" 5 "$label5o" "$size5o")"
 require_delivery_reply rejected version_conflict
 wait_log agent1 "OTA package rejected version=5 sha256=$sha5o reason=version_conflict"
+wait_log agent1 "OTA delivery begin device=$device_id version=5 sha256=$sha5o outcome=rejected reason=version_conflict"
 require_current 5
 wait_until 10 "agent rejected v5-other version_conflict" agent_status_is \
     "doc['state'] == 'failed' and doc['active_version'] == 5 and doc['failed_version'] is None and doc['last_update']['detail'] == 'rejected:version_conflict'"
@@ -421,6 +422,7 @@ wait_until 10 "fleet rollout $rollout6 paused after kill -9" fleet_status_is \
 delivery_query "$(begin_payload "$sha1" 1 "$label1" "$size1")"
 require_delivery_reply rejected downgrade
 wait_log agent2 "OTA package rejected version=1 sha256=$sha1 reason=downgrade"
+wait_log agent2 "OTA delivery begin device=$device_id version=1 sha256=$sha1 outcome=rejected reason=downgrade"
 require_current 5
 wait_until 10 "agent rejected v1 downgrade" agent_status_is \
     "doc['state'] == 'failed' and doc['active_version'] == 5 and doc['failed_version'] == 6 and doc['last_update']['detail'] == 'rejected:downgrade'"
@@ -429,6 +431,7 @@ wait_until 10 "agent rejected v1 downgrade" agent_status_is \
 delivery_query "$(begin_payload "$sha5" 5 "$label5" "$size5")"
 require_delivery_reply have ""
 wait_log agent2 "OTA already installed version=5 sha256=$sha5"
+wait_log agent2 "OTA delivery begin device=$device_id version=5 sha256=$sha5 outcome=have reason="
 require_current 5
 wait_until 10 "agent already_installed v5" agent_status_is \
     "doc['state'] == 'active' and doc['active_version'] == 5 and doc['active_sha256'] == '$sha5' and doc['last_update']['outcome'] == 'already_installed'"
