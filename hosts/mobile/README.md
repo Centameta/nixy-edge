@@ -12,6 +12,14 @@ The exact hardware, procedures, and values to record are in the
 - [§6.1 Phone install, PWA, LAN sync, background limits, battery (M3-H1)](../../docs/m3-mobile-gateway.md#61-phone-install-pwa-lan-sync-background-limits-battery-m3-h1)
 - [§6.2 Real radio, BLE/GPS/battery measurements (M3-H2)](../../docs/m3-mobile-gateway.md#62-real-radio-blegpsbattery-measurements-m3-h2)
 
+## Build for the phone
+
+Every CI run attaches `nixy-phone-arm64-v8a` to its `Workspace` run: the gateway
+for 64-bit ARM Android 11 or newer, the web app in `ui/`, `BUILD` (commit and
+tool versions), and `SHA256SUMS`. Download it instead of compiling on the
+phone. On a computer with the Android NDK, `bash hosts/mobile/build.sh` makes
+the same archive in `target/phone/`.
+
 ## Physical validation (M3-H1)
 
 Not yet recorded — hardware-gated. Append the M3-H1 run here with the date,

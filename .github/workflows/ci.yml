@@ -151,6 +151,13 @@ jobs:
           tool: trunk@0.22.2
       - run: cd apps/mobile-ui && trunk build --locked
       - run: bash bench/check-mobile-arm.sh
+      # The runner has the Android NDK installed.
+      - run: bash hosts/mobile/build.sh arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nixy-phone-arm64-v8a
+          path: target/phone/nixy-phone-arm64-v8a.tar.gz
+          if-no-files-found: error
 
   # The eight S1 checks, on their own so that their result does not depend on
   # the other benches.
