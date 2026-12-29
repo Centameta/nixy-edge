@@ -17,10 +17,18 @@
         let
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-        in {
           default = pkgs.mkShell { packages = [ rust pkgs.trunk ]
             # GDB for `cargo xtask debug`; Nix has none for Apple processors.
             ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gdb ]; };
+        in {
+          inherit default;
+          # The Dockerfile's shell: everything `scripts/try.sh` and the slice
+          # need on a bare machine. Chromium renders the dashboard for the checks.
+          try = pkgs.mkShell {
+            inputsFrom = [ default ];
+            packages = [ pkgs.python3 pkgs.git pkgs.curl ]
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.chromium ];
+          };
         });
     };
 }
