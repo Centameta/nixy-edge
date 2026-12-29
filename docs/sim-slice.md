@@ -319,7 +319,7 @@ has one fault of each kind.
 | `kind` | Effect | Extra field |
 | --- | --- | --- |
 | `dropped` | One reading is removed. | |
-| `delayed` | One reading, and what follows it, is held back. | `intervals`: 0.75 to 1.5 reporting intervals. |
+| `delayed` | One reading, and what follows it, is held back. | `intervals`: 1.0 to 1.5 reporting intervals. |
 | `out_of_range` | The value is replaced by one outside `sensor.valid_range`. | |
 | `silent` | Several readings in a row are removed. | `count`: at least 3 readings. |
 

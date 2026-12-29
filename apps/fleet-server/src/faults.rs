@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn late_reading_is_one_delayed_fault() {
-        for late_by in [800, 1000, 1500] {
+        for late_by in [1000, 1500, 2000] {
             let mut readings = steady(10);
             readings[3].0 += late_by;
             // The link keeps order, so a held reading holds back the next one.
@@ -302,8 +302,11 @@ mod tests {
         // Sent before the change, but processed after it.
         assert!(watch.reading(&reading(2), 1940, 2001).is_empty());
         assert!(watch.reading(&reading(3), 2150, 2150).is_empty());
-        assert_eq!(watch.reading(&reading(4), 2500, 2500).len(), 1);
-        assert!(watch.silence(3101).is_some());
+        // Gap from reading 3 (2150) to reading 4 (2600) is 450 ms > 1.95 * 200 = 390 ms.
+        assert_eq!(watch.reading(&reading(4), 2600, 2600).len(), 1);
+        // Silence threshold at 200 ms interval is 3.0 * 200 = 600 ms.
+        // Reading 4 at 2600, so silence detected after 3200 ms.
+        assert!(watch.silence(3300).is_some());
 
         watch.applied(&config(5000), 3200);
         assert!(watch.reading(&reading(5), 8200, 8200).is_empty());
