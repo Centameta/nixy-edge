@@ -111,18 +111,38 @@ class Device:
             self.send("quit")
             time.sleep(3)
 
+    def termux_focused(self):
+        """Whether Termux's window has the keyboard focus."""
+        windows = self.shell(
+            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", check=False
+        )
+        return "com.termux/" in windows
+
     def start_agent(self):
         """Type the agent's command into Termux, as a person would."""
         self.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
-        self.shell("am start -n com.termux/.app.TermuxActivity")
+        self.shell("am start -W -n com.termux/.app.TermuxActivity")
 
         def started():
+            # Termux unpacks its files the first time it opens. Until its
+            # window has the focus, keystrokes go to whatever is in front
+            # instead: the launcher opens its search app and keeps the focus,
+            # so the command never reaches Termux. Bring Termux forward again
+            # before typing whenever it lost the focus.
+            if not self.termux_focused():
+                self.shell("am start -W -n com.termux/.app.TermuxActivity", check=False)
+                time.sleep(1)
+                if not self.termux_focused():
+                    return False
             self.shell(f"input text 'bash%s{INBOX}/agent.sh' && input keyevent KEYCODE_ENTER")
             time.sleep(5)
             return self.shell(f"cat {OUTBOX}/agent", check=False) == "ready"
 
-        # Termux unpacks its files the first time it opens.
-        wait_for("answer from Termux", 240, started)
+        try:
+            wait_for("answer from Termux", 240, started)
+        except Failed as error:
+            focus = self.shell("dumpsys window | grep mCurrentFocus", check=False).strip()
+            raise Failed(f"{error} (focus: {focus or 'none'})") from None
 
 
 class Bench:
