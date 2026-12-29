@@ -90,10 +90,12 @@ JSON: `device_id`, `kind`, `target`, `state`, `active_version`,
 
 ## Log lines
 
-`OTA package verified/accepted/rejected`, `OTA staged`, `OTA activating`,
-`OTA health check passed/failed`, `OTA activated`, `OTA rolled back`,
-`OTA recovered interrupted update`, `OTA reconciled current symlink`, and
-`OTA agent started` / `OTA agent HTTP API listening on <addr>`.
+`OTA package verified`, `OTA package rejected`, `OTA already installed`,
+`OTA staged`, `OTA activating`, `OTA health check passed/failed`,
+`OTA activated`, `OTA rolled back`, `OTA recovered interrupted update`,
+`OTA reconciled current symlink`, `OTA agent device=<id> target=<target>
+root=<root> state=<state> active_version=<v|none>`, and `OTA agent HTTP API
+listening on <addr>`.
 
 ## Verification
 

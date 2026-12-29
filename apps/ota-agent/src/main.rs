@@ -395,7 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     install::recover_interrupted(&config.root, &mut store, &log, now)?;
     let state = store.state()?;
     log(&format!(
-        "OTA agent started device={} target={} root={} state={} active_version={} heartbeat_interval_ms={}",
+        "OTA agent device={} target={} root={} state={} active_version={}",
         config.device_id,
         config.target,
         config.root.display(),
@@ -405,7 +405,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .as_ref()
             .map(|release| release.version.to_string())
             .unwrap_or_else(|| "none".to_string()),
-        config.heartbeat_interval_ms,
     ));
 
     let http_store = Store::open(&config.state, &config.device_id, now)?;
