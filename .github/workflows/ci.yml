@@ -55,6 +55,8 @@ jobs:
       - run: cargo check --locked -p wire-protocol --target wasm32-unknown-unknown
       - run: cargo clippy --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release -- -D warnings
       - run: cargo build --locked -p stm32-node --features firmware --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p stm32-bootloader --features firmware --target thumbv7m-none-eabi --release -- -D warnings
+      - run: cargo build --locked -p stm32-bootloader --features firmware --target thumbv7m-none-eabi --release
       - run: cargo clippy --locked -p dashboard --target wasm32-unknown-unknown --features browser -- -D warnings
       - run: cargo clippy --locked -p mobile-ui --target wasm32-unknown-unknown --features browser -- -D warnings
 
@@ -134,6 +136,7 @@ jobs:
       - run: bash bench/check-ota-agent.sh
       - run: bash bench/check-ota-rollout.sh
       - run: bash bench/check-mobile-ota.sh
+      - run: bash bench/check-ota-mcu.sh
 
   # The phone gateway on the phone's processor type. Uses the runner's own
   # packages, because the Nix shell has no ARM compiler or emulator.

@@ -1,0 +1,48 @@
+[package]
+name = "stm32-bootloader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "stm32_bootloader"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "stm32-bootloader"
+path = "src/main.rs"
+required-features = ["firmware"]
+test = false
+bench = false
+
+[features]
+firmware = []
+
+[target.thumbv7m-none-eabi.dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+embassy-boot = { version = "0.7.0", features = ["ed25519-dalek"] }
+embassy-boot-stm32 = "0.8.0"
+embassy-stm32 = { version = "0.6", features = ["stm32f103rb", "unstable-pac"] }
+embassy-sync = "0.8.0"
+embedded-storage = "0.3.2"
+panic-halt = "1"
+
+# The workspace forbids unsafe code. The boot jump needs one documented
+# `#[allow(unsafe_code)]` helper calling `BootLoader::load` in src/main.rs;
+# this crate restates the workspace lints with `unsafe_code` denied instead
+# of forbidden. Keep in sync with the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+borrowed_box = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+ptr_arg = "warn"
+should_implement_trait = "warn"
+wrong_self_convention = "warn"

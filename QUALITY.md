@@ -39,7 +39,7 @@ Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`). `main` th
 | 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 83.2% | Never below baseline - 0.5; aim for 85% | Weakest file is `xtask/src/slice.rs` (34%); raise it when slice code changes |
 | 3 | `dependencies`: `cargo deny` advisories, licenses, bans, sources | gate | 3 known advisories, licenses and sources clean | 0 new; 4 accepted with reasons in `deny.toml` | 0 accepted | All come through zenoh, vendored LabWired, or crates/ota; see below |
 | 4 | `secrets`: `gitleaks` on history and files | gate | 0 (5 false positives in LabWired fixtures allowlisted) | 0 | 0 | Any real key is a stop-and-rotate problem |
-| 5 | `unsafe`: unsafe sites in own code, each with `// SAFETY:` | ratchet + gate on comments | 2 (firmware flash reads/writes) | 2 | Stay at 2 | Workspace forbids unsafe; the firmware needs volatile flash access |
+| 5 | `unsafe`: unsafe sites in own code, each with `// SAFETY:` | ratchet + gate on comments | 2 (firmware flash reads/writes) | 3 (M4-13 added the Embassy Boot boot jump) | Stay at 3 | Workspace forbids unsafe; the firmware needs volatile flash access and `BootLoader::load` needs one boot-jump call |
 | 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 28 (M3-2 added 5 in `fleet-server`) | 15 | Network-facing services should return errors, not abort |
 | 7 | `complexity`: functions over clippy's cognitive complexity 25 or 100 lines | ratchet | 5 | 5 | 3 | Split `erc.rs` checks and the gateway's main loop when they next change |
 | 8 | `simulator`: two `cargo xtask circuit-check` runs give byte-identical `waveform.csv` and `uart.log`; RC time constant vs `tau = R*C = 1 ms` | gate | identical; tau 1005.2 us, error 0.52% | same | identical, error <= 2% | 4x headroom over today; LabWired's own assertion only checks +-20% |
@@ -68,8 +68,9 @@ Also measured, not gated (run by hand):
 - **MISRA C / C++**: nixy-edge has no C or C++ of its own (only inside
   `third_party/labwired`). MISRA rules do not apply to Rust, and MISRA's licence
   does not allow copying rule text into the repository.
-- **Miri**: the only unsafe code is volatile access to STM32 flash addresses,
-  which Miri cannot run.
+- **Miri**: the only unsafe code is volatile access to STM32 flash addresses
+  and the bootloader's one `BootLoader::load` boot-jump call, which Miri cannot
+  run.
 - **Coverage-guided fuzzing** (`cargo fuzz`): needs nightly Rust. The
   `wire-protocol/tests/robustness.rs` tests cover the decoders with 20,000
   fixed-seed random and mutated inputs each instead. Revisit for the gateway's

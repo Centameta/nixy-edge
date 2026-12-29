@@ -16,6 +16,7 @@ members = [
     "crates/ota",
     "crates/storage",
     "crates/wire-protocol",
+    "firmware/stm32-bootloader",
     "firmware/stm32-node",
     "xtask",
 ]
