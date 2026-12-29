@@ -1227,7 +1227,7 @@ one `stale`), and rollouts for the dashboard fixture.
 
 Container note: `CHROME` must point at an installed browser; in this
 container use
-`CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome`. CI's
+`CHROME=/path/to/chrome-linux64/chrome`. CI's
 `ubuntu-latest` runners already provide `google-chrome`, which `find_chrome`
 finds.
 
@@ -1576,7 +1576,7 @@ M4-H2, and M4-H3 are **hardware-gated** and are created blocked
 - Commands: `cargo clippy --locked -p mobile-ui --target
   wasm32-unknown-unknown --features browser -- -D warnings`,
   `(cd apps/mobile-ui && trunk build --locked)`,
-  `CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome bash bench/check-mobile-ui.sh`.
+  `CHROME=/path/to/chrome-linux64/chrome bash bench/check-mobile-ui.sh`.
 
 ### M4-11 — `bench/check-mobile-ota.sh`: mobile-assisted delivery with ack-after-commit (container-verifiable)
 
@@ -1611,7 +1611,7 @@ M4-H2, and M4-H3 are **hardware-gated** and are created blocked
 - Commands: `cargo clippy --locked -p dashboard --target
   wasm32-unknown-unknown --features browser -- -D warnings`,
   `(cd apps/dashboard && trunk build --locked)`,
-  `CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome bash bench/check-dashboard.sh`.
+  `CHROME=/path/to/chrome-linux64/chrome bash bench/check-dashboard.sh`.
 
 ### M4-13 — `firmware/stm32-bootloader`: Embassy Boot evaluation, layout tests, and `bench/check-ota-mcu.sh` (container-verifiable)
 

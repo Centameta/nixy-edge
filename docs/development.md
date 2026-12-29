@@ -207,7 +207,7 @@ chart `polyline`, `Pending: 3`, the requested/desired/applied config revisions
 It builds nothing itself: build `apps/mobile-ui/dist` first with
 `(cd apps/mobile-ui && trunk build --locked)`. In containers without Chrome on
 the `PATH`, set `CHROME` to the browser binary, for example
-`CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome`.
+`CHROME=/path/to/chrome-linux64/chrome`.
 
 `bash bench/check-mobile-gateway.sh` exercises the mobile gateway end to end
 with `edge-gateway` hosting the bench router, `fleet-server`, `node-sim` at
