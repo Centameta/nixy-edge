@@ -558,10 +558,15 @@ fn to_version_record(release: &ReleaseVersion) -> Option<VersionRecord> {
 
 fn reject_reason(error: &ota::OtaError) -> &'static str {
     match error {
-        ota::OtaError::UnknownKeyId(_) => "unknown_key",
+        ota::OtaError::UnknownKeyId(_) | ota::OtaError::InvalidTrustedKey(_) => "unknown_key",
         ota::OtaError::SignatureInvalid => "invalid_signature",
         ota::OtaError::PayloadOversize { .. } => "too_large",
         ota::OtaError::WrongKind { .. } | ota::OtaError::WrongTarget { .. } => "wrong_target",
+        ota::OtaError::PayloadSizeMismatch { .. }
+        | ota::OtaError::PayloadHashMismatch { .. }
+        | ota::OtaError::FileSizeMismatch { .. }
+        | ota::OtaError::FileHashMismatch { .. }
+        | ota::OtaError::ImageHashMismatch { .. } => "hash_mismatch",
         ota::OtaError::Truncated { .. }
         | ota::OtaError::BadMagic
         | ota::OtaError::UnsupportedFormatVersion(_)
@@ -571,13 +576,11 @@ fn reject_reason(error: &ota::OtaError) -> &'static str {
         | ota::OtaError::InvalidManifestJson(_)
         | ota::OtaError::InvalidManifestShape(_)
         | ota::OtaError::UnsupportedSchema(_)
+        | ota::OtaError::UnsupportedKind(_)
         | ota::OtaError::InvalidField(_, _)
         | ota::OtaError::PathRejected(_)
         | ota::OtaError::BadMode { .. }
-        | ota::OtaError::PayloadSizeMismatch { .. }
-        | ota::OtaError::PayloadHashMismatch { .. }
-        | ota::OtaError::FileHashMismatch { .. } => "hash_mismatch",
-        ota::OtaError::ImageSignatureInvalid => "bad_manifest",
+        | ota::OtaError::ImageSignatureInvalid => "bad_manifest",
     }
 }
 
