@@ -427,6 +427,12 @@ mod tests {
         assert_eq!(value["last_update"]["outcome"], "activating");
         assert_eq!(value["last_update"]["version"], 5);
         assert_eq!(value["last_update"]["sha256"], "55".repeat(32));
+        // While activating no release is confirmed active: previous holds the
+        // last confirmed release and failed is cleared.
+        assert_eq!(value["active_version"], serde_json::Value::Null);
+        assert_eq!(value["active_sha256"], serde_json::Value::Null);
+        assert_eq!(value["previous_version"], 1);
+        assert_eq!(value["failed_version"], serde_json::Value::Null);
     }
 
     #[tokio::test]
