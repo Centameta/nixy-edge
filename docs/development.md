@@ -43,6 +43,7 @@ bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
 bash bench/check-ota-agent.sh
 bash bench/check-ota-rollout.sh
+bash bench/check-mobile-ota.sh
 bash bench/check-mobile-arm.sh
 ```
 
@@ -320,6 +321,38 @@ rollout stays paused. A fleet-server restart with the same `--db` must keep the
 packages, rollouts, and devices, with both agents still heartbeating. It prints
 `OTA rollout bench passed: canary gated, rollout completed, failed health
 paused, stale heartbeat alerted and paused, fleet restart durable, 0 bypasses`.
+
+`bash bench/check-mobile-ota.sh` exercises mobile-assisted OTA delivery end to
+end with `edge-gateway` hosting the bench router, `fleet-server --db <path>
+--ota-trusted-keys bench/fixtures/ota/test-trusted-keys.json
+--heartbeat-timeout-ms 2000 --heartbeat-sweep-ms 200`, `ota-agent` for
+`pi-gateway-01` (`--root <path> --state <path> --trusted-keys
+bench/fixtures/ota/test-trusted-keys.json --heartbeat-interval-ms 100`), and
+`mobile-gateway --store <path> --ui-dir apps/mobile-ui/dist
+--ota-trusted-keys bench/fixtures/ota/test-trusted-keys.json`. The phone
+caches `pi-os-v1.nixyota` via `POST /api/ota/packages`; with the fleet server
+stopped (`kill -9`), `POST /api/ota/deliver` queues a delivery the phone
+performs over `bench/device/ota` (`begin`/chunks/`commit`) while the Pi
+installs v1, and `GET /api/ota` shows the delivery `installed` with
+`reported:false`. The phone records the outcome only after the Pi's `OTA
+delivery commit` line is logged (ack-after-commit). Killing and restarting the
+phone with the same `--store` keeps the cached package and the unreported
+delivery; restarting the fleet server with the same `--db` makes the phone
+report `delivery_ack`, `reported:true`, and fleet `/ota/status` shows
+`pi-gateway-01` active at version 1. With the fleet server and agent stopped
+again, a v4 delivery stays `pending` across another phone `kill -9` restart;
+once the agent returns, `pi-os-v4-bad-health.nixyota` fails its health check
+and rolls back to v1, the phone marks the delivery `rolled_back`/`unreported`,
+and the fleet restart plus report shows the device `rolled_back` with
+`installed_version` 1. `pi-os-v5.nixyota` then installs v5 and the fleet shows
+the device active at version 5. A tampered upload to the phone returns `400`,
+an unknown sha delivery returns `404`, and re-delivering v5 returns the
+existing row; the phone ends with three packages, three delivery rows, and no
+duplicates. It prints `Mobile OTA bench passed: phone cached v1, delivered
+while uplink down, acked after Pi commit, report survived phone kill and fleet
+restart, bad-health v4 rolled back to v1, v5 installed, 0 duplicates`. Like
+`check-mobile-ui.sh`, it needs `apps/mobile-ui/dist/index.html` built first
+with `(cd apps/mobile-ui && trunk build --locked)`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
