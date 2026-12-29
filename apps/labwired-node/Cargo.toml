@@ -13,6 +13,7 @@ labwired-core = { path = "../../third_party/labwired/crates/core", features = ["
 labwired-gdbstub = { path = "../../third_party/labwired/crates/gdbstub" }
 labwired-loader = { path = "../../third_party/labwired/crates/loader" }
 node-faults = { path = "../../crates/node-faults" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wire-protocol.workspace = true
 

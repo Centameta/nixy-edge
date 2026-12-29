@@ -142,6 +142,32 @@ default the latest.
 LabWired's GitHub Action also keeps one updated comment per pull request. This
 one shares no code with it and uploads nothing outside GitHub.
 
+The comment also compares the run with the latest one of `main`: checks and
+steps that changed, and what the firmware does differently on its buses. For
+example, a firmware that reads the sensor once more shows the added transfer.
+
+### Bus trace and JUnit file
+
+Each slice runs the firmware on its own through a fixed scenario: two readings,
+a `CONFIG` line that halves the interval, and two more. It writes what the
+firmware did into `target/slice-runs/<run_id>/bus-trace/`:
+
+- `trace.jsonl` has one line for each sensor transfer and each line on the UART,
+  with its simulated time in microseconds.
+- `trace.vcd` has the same bytes for a waveform viewer such as GTKWave. Bytes
+  that LabWired moves in the same cycle are drawn a nanosecond apart.
+
+Time is simulated, so the same firmware always gives the same trace. LabWired
+does not record bytes that the UART receives, so the `CONFIG` line itself is
+missing; the firmware's `APPLIED` answer is there.
+
+`junit.xml` in the run directory has the eight checks for tools that read JUnit.
+To compare two runs yourself:
+
+```sh
+cargo xtask slice-report --baseline target/slice-runs/<older run ID>
+```
+
 ## Connect a coding agent
 
 `cargo xtask mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
@@ -375,3 +401,4 @@ A review of LabWired's features on 2026-12-28 added these cards.
 | S1-15 | [Slice result and run log](#on-pull-requests) as a comment on every pull request | S1-14 | A pull request shows one comment with the eight checks and the run log, updated by each push; a failing slice shows which check failed. |
 | S1-16 | [Swap a part](#swap-a-sensor): the same firmware against a second sensor setup, and a comparison of the two runs | S1-14 | One command runs one firmware file against two sensor setups and reports what differs; a setup the firmware cannot read is reported as such. |
 | S1-17 | [Debug the firmware](#debug-the-firmware) without a board, from the command line and the MCP server | S1-14 | `python3 bench/check-debug.py`: an agent reads the value of two readings at the line that sends them, and is told where the firmware was when a line is not reached. |
+| S1-18 | [Bus trace, JUnit file](#bus-trace-and-junit-file) and a comparison with `main` on every pull request | S1-15 | The same firmware gives the same trace twice; a changed firmware shows its changed transfers in the pull request comment. |

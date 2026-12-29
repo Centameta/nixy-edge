@@ -7,10 +7,12 @@
 //!
 //! With `--sweep` it runs without a gateway and as fast as it can instead, and
 //! records what the firmware reports at several sensor temperatures. With
+//! `--trace` it records the traffic on the sensor bus and UART, and with
 //! `--gdb` it lets GDB run the firmware.
 
 mod simulation;
 mod sweep;
+mod trace;
 
 use std::{
     error::Error,
@@ -31,6 +33,7 @@ const USAGE: &str = "usage: labwired-node --build <directory> --field-link-out <
     --field-link-in <path> [--faults <scenario.yaml> --fault-log <path>], \
     where build is the output of cargo xtask device-build; \
     or: labwired-node --build <directory> --sweep <path>; \
+    or: labwired-node --build <directory> --trace <directory>; \
     or: labwired-node --build <directory> --gdb <port>";
 /// Simulated time between exchanges with the field link.
 const SLICE: Duration = Duration::from_millis(5);
@@ -217,6 +220,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["--build", build, "--sweep", out] => sweep::run(Path::new(build), Path::new(out)),
+        ["--build", build, "--trace", out] => trace::run(Path::new(build), Path::new(out)),
         ["--build", build, "--gdb", port] => debug(Path::new(build), port),
         _ => parse_config(args.into_iter().map(str::to_owned))
             .map_err(Into::into)

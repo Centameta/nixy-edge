@@ -2,6 +2,7 @@
 
 use std::{
     error::Error,
+    num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -10,7 +11,7 @@ use std::{
 use labwired_config::{ChipDescriptor, SystemManifest};
 use labwired_core::{
     Machine,
-    bus::SystemBus,
+    bus::{BusTraceEvent, SystemBus},
     cpu::CortexM,
     machine::{AdvanceRequest, AdvanceStop},
     system::{builder::anchor_chip_path, cortex_m::configure_cortex_m},
@@ -21,7 +22,9 @@ pub struct Simulation {
     machine: Machine<CortexM>,
     uart: String,
     transmitted: Arc<Mutex<Vec<u8>>>,
-    core_hz: u64,
+    core_hz: NonZeroU64,
+    /// Last bus event taken, by its sequence number.
+    bus_seq: u64,
 }
 
 impl Simulation {
@@ -54,7 +57,8 @@ impl Simulation {
             machine,
             uart: uart.to_owned(),
             transmitted,
-            core_hz: u64::from(core_hz),
+            core_hz: NonZeroU64::new(core_hz.into()).ok_or("the core clock is zero")?,
+            bus_seq: 0,
         })
     }
 
@@ -73,6 +77,23 @@ impl Simulation {
             .map_err(|error| format!("cannot set the sensor temperature: {error}").into())
     }
 
+    /// The core clock, in which bus events are timed.
+    pub const fn core_hz(&self) -> NonZeroU64 {
+        self.core_hz
+    }
+
+    /// Append what moved on the sensor bus and UARTs since the last call.
+    pub fn take_bus_events(&mut self, events: &mut Vec<BusTraceEvent>) -> Result<(), String> {
+        let trace = &self.machine.bus.bus_trace;
+        if trace.evicted() > self.bus_seq {
+            return Err("bus events were lost; look more often".into());
+        }
+        let new = trace.snapshot().into_iter();
+        events.extend(new.filter(|event| event.seq > self.bus_seq));
+        self.bus_seq = trace.latest_seq();
+        Ok(())
+    }
+
     /// Simulated time since reset.
     pub fn elapsed(&self) -> Duration {
         Duration::from_micros(self.machine.total_cycles.saturating_mul(1_000_000) / self.core_hz)
@@ -80,7 +101,7 @@ impl Simulation {
 
     /// Run for about `duration` of simulated time and return the UART output.
     pub fn advance(&mut self, duration: Duration) -> Result<Vec<u8>, Box<dyn Error>> {
-        let cycles = u64::try_from(duration.as_micros())? * self.core_hz / 1_000_000;
+        let cycles = u64::try_from(duration.as_micros())? * self.core_hz.get() / 1_000_000;
         let end = self.machine.total_cycles + cycles;
         while self.machine.total_cycles < end {
             let remaining = end - self.machine.total_cycles;

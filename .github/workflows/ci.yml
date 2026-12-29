@@ -215,6 +215,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the slice of main to compare with
     defaults:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
@@ -234,9 +237,16 @@ jobs:
           NIXY_TASK: ci-${{ github.run_id }}
       - run: bash bench/check-swap.sh
       - run: python3 bench/check-debug.py
+      # Without one, the report only lacks the comparison.
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/main-slice.sh target/main-slice
       - if: ${{ !cancelled() }}
         run: |
-          cargo xtask slice-report > target/slice-runs/report.md
+          baseline="$(find target/main-slice -name result.json -printf '%h' -quit 2>/dev/null || true)"
+          cargo xtask slice-report ${baseline:+--baseline "$baseline"} > target/slice-runs/report.md
           cat target/slice-runs/report.md >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
