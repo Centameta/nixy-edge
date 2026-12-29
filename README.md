@@ -135,6 +135,7 @@ xtask/                       Rust orchestration for cross-workspace checks
 - [M2 hardware and offline recovery plan](docs/m2-hardware-recovery.md): UART field link, periodic STM32 node, node-retention decision, spool caps and batching, and the physical-hardware split.
 - [M3 mobile gateway plan](docs/m3-mobile-gateway.md): Leptos/WASM PWA client, phone local store and plot, Zenoh sync/dedupe, and the durable config conflict policy (container slices M3-1..M3-13, physical-phone split M3-H1..M3-H2).
 - [M4 signed OTA plan](docs/m4-signed-ota.md): signed Ed25519 packages, Pi OS/host bundle activation with health-checked rollback, fleet rollout/heartbeat status, mobile-assisted delivery, and the STM32 Embassy Boot evaluation (container slices M4-1..M4-14, physical-hardware split M4-H1..M4-H3).
+- [M5 scale and analytics plan](docs/m5-scale-analytics.md): storage/ingestion measurement and caps, a fixed-point EWMA baseline, historical-label validation, signed model packages, server-side advisory alerts with confidence bands and Needs Human Inspection routing, and the hardware-gated Pi/field/canary steps (container slices M5-1..M5-11, hardware split M5-H1..M5-H3).
 - [S1 simulated slice](docs/sim-slice.md): the end-to-end simulated chain, how to run it and add a device, and its eight pass/fail checks.
 - [Development guide](docs/development.md): toolchains, checks, and adding a workspace member.
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.

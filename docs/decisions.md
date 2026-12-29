@@ -420,3 +420,61 @@ live in [M4 signed OTA](m4-signed-ota.md).
   loopback-only, and defers dashboard rollout triggers, full OS image
   updates, secure boot/readout protection, HSM key custody, MCU delivery over
   UART from the phone, and M5 analytics.
+
+## 15. M5 scale and analytics: fixed-point EWMA baseline, signed model packages, advisory alerts, and growth caps
+
+This section fixes the M5 baseline model, training data, validation/canary
+rules, model package trust connection, server inference/advisory path, and
+storage growth caps. The full plan, container checks, physical-hardware split,
+and card breakdown live in
+[M5 scale and analytics](m5-scale-analytics.md).
+
+- **Training data and baseline:** start with a deterministic integer
+  fixed-point EWMA control chart over `temperature_centi_c`
+  (`algorithm: "ewma_control"`), shared through `crates/features` and
+  `crates/inference`. Train on committed synthetic labeled fixtures plus
+  recorded telemetry exported from the fleet SQLite store
+  (`model-trainer export`); field telemetry and real accuracy are
+  hardware-gated (M5-H2). No LLM sits in the raw-data path, and no external
+  ML crate is added; Polars/Burn evaluation stays deferred per decision 7
+  until real data warrants the build, license, and memory cost.
+- **Validation and canary:** `model-trainer eval --gate` requires at least 50
+  normal and 20 anomaly rows, recall ≥ 0.80, precision ≥ 0.80, and
+  false-positive rate ≤ 0.05, and writes a canonical `model-eval.json`
+  (`passed: true`). A signed model package must include the passing report
+  matching the model SHA-256; `xtask model-package` refuses to sign a failing
+  or mismatched report and `fleet-server` re-validates it at startup.
+  Server canary is an explicit `--advisory-canary-node` scope until restart
+  without the flag; edge/Pi bundles use M4's ordered-device canary rollout.
+- **Model package and trust list:** add `PackageKind::Model` to
+  `crates/ota` (`target: "fleet-server"` for M5; `pi-gateway` reserved for
+  the hardware-gated edge decision), with manifest schema 1 and payload files
+  `model.json` + `model-eval.json` hashed in the signed manifest. Packages
+  use the existing Ed25519 signing and 1..=4 entry `--ota-trusted-keys` trust
+  list; key rotation stays manual and `ota_packages` in M4's SQLite schema is
+  not changed (fleet-server loads `--advisory-model-package` directly).
+- **Inference location and advisory path:** server-side inference in
+  `fleet-server` is the M5 default because readings and the dashboard/API
+  already live there; `crates/inference` stays platform-neutral and Pi edge
+  inference is selected only after M5-H1 measures Pi latency, memory, CPU,
+  and storage. Advisories are stored in a new `advisories` table (migration
+  `0005_advisories.sql`) and served by loopback `GET /advisories`; the
+  dashboard renders a read-only `id="advisory-alerts"` panel. `GET /faults`
+  and the deterministic fault rules stay unchanged. Confidence bands are
+  `high`/`medium`/`low`; low-confidence or novel anomalies route to
+  `needs_human_inspection` and render `Needs Human Inspection`. Advisory is
+  decision-support only and never commands a device.
+- **Growth caps:** `fleet-server` adds `--readings-max-rows` (default
+  10,000,000; ≈1.08 GiB at the measured 115.7 bytes/row) and
+  `--advisories-max-rows` (default 100,000), evicting oldest rows in the same
+  transaction. Existing gateway spool, phone store, and OTA package caps are
+  unchanged; time-based retention/archival remains a follow-up. Container
+  measurement (SQLite probe: 115.7 bytes/row, ~931 autocommit rows/s on this
+  container filesystem) is re-measured by `bench/check-scale.sh`; Pi
+  measurements are M5-H1.
+- **Hardware gates and open items:** M5-H1 (Pi inference/storage measurement
+  and edge-vs-server decision), M5-H2 (real field telemetry capture/labeling
+  and accuracy), and M5-H3 (real fleet canary rollout and technician
+  feedback) stay blocked `needs_input` pending owner hardware. Uplink
+  auth/TLS and command authorization (M2 §9) remain open; model packages
+  authenticate artifacts, not callers, and advisory HTTP stays loopback-only.
