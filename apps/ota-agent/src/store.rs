@@ -309,8 +309,13 @@ impl Store {
         Ok(())
     }
 
-    /// Begin an activation: mark `candidate` as `staged` and move state to
-    /// `activating`, carrying over any existing `active` as `previous`.
+    /// Begin an activation (§4.4.2 step 3): in one transaction mark
+    /// `candidate` as `staged`, move the current `active` release to
+    /// `previous`, clear any recorded `failed` release, and set
+    /// `state = 'activating'`. While activating, `active_version` is NULL and
+    /// `previous_version` holds the last confirmed release; `/api/status` and
+    /// M4-6 heartbeats therefore report no active/installed version until the
+    /// health check confirms the new release.
     pub(crate) fn begin_activating(
         &mut self,
         candidate: &ReleaseCandidate,
@@ -348,6 +353,7 @@ impl Store {
         }
         tx.execute(
             "UPDATE ota_state SET active_version = NULL, active_sha256 = NULL, previous_version = ?1, previous_sha256 = ?2,
+                     failed_version = NULL, failed_sha256 = NULL,
                      state = 'activating', detail = '', updated_at_ms = ?3 WHERE id = 1",
             (
                 previous.as_ref().map(|r| r.version as i64),
@@ -359,21 +365,25 @@ impl Store {
         Ok(())
     }
 
-    /// Mark the staged release `active` (health check passed).
+    /// Mark the staged release `active` (health check passed) in one
+    /// transaction so a crash can never leave the release row `active` while
+    /// `ota_state` is still `activating` (§4.4.2 step 6).
     pub(crate) fn confirm_active(
         &mut self,
         version: &ReleaseVersion,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE ota_releases SET state = 'active', updated_at_ms = ?1 WHERE version = ?2",
             (&now_ms, &version.version),
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE ota_state SET active_version = ?1, active_sha256 = ?2,
                      state = 'active', detail = 'activated', updated_at_ms = ?3 WHERE id = 1",
             (&version.version, &version.sha256, &now_ms),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -421,8 +431,11 @@ impl Store {
         Ok(())
     }
 
-    /// Record a rejection (pre-activation): leaves `active` untouched; sets
-    /// `failed_version` only when `version` is newer than the current floor.
+    /// Record a rejection (pre-activation, §4.4.2): leaves `active` untouched
+    /// and sets `detail = "rejected:<reason>"`. `failed_version` is set only
+    /// when `version` is newer than the current floor `max(active, previous,
+    /// failed)`, so a rejected downgrade never lowers the floor and the same
+    /// rejected version stays recorded instead of being retried in a loop.
     pub(crate) fn record_rejection(
         &mut self,
         version: u32,
@@ -430,37 +443,36 @@ impl Store {
         reason: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let floor: Option<u32> = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(active_version), MAX(previous_version), MAX(failed_version), 0) FROM ota_state WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )?;
-        let should_fail = floor.is_some_and(|floor| version > floor);
-        let detail = if should_fail {
-            format!(
-                "rejected:{reason} (version {version} newer than floor {})",
-                floor.unwrap_or(0)
-            )
-        } else {
-            format!("rejected:{reason}")
-        };
-        self.conn.execute(
-            "UPDATE ota_state SET state = 'failed', detail = ?1, updated_at_ms = ?2 WHERE id = 1",
-            (&detail, &now_ms),
+        let floor: u32 = self.conn.query_row(
+            "SELECT MAX(COALESCE(active_version, 0), COALESCE(previous_version, 0), COALESCE(failed_version, 0))
+             FROM ota_state WHERE id = 1",
+            [],
+            |row| row.get(0),
         )?;
-        if should_fail {
-            self.conn.execute(
-                "UPDATE ota_state SET failed_version = ?1, failed_sha256 = ?2 WHERE id = 1",
-                (version as i64, &sha256),
+        let detail = format!("rejected:{reason}");
+        let tx = self.conn.transaction()?;
+        if version > floor {
+            tx.execute(
+                "UPDATE ota_state SET state = 'failed', detail = ?1, failed_version = ?2, failed_sha256 = ?3,
+                         updated_at_ms = ?4 WHERE id = 1",
+                (&detail, version as i64, &sha256, &now_ms),
             )?;
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?5)",
-                (&version, &sha256, &String::new(), &String::new(), &now_ms),
+            tx.execute(
+                "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, '', '', 'failed', ?3, ?3)
+                 ON CONFLICT(version) DO UPDATE SET
+                     sha256 = excluded.sha256,
+                     state = 'failed',
+                     updated_at_ms = excluded.updated_at_ms",
+                (&version, &sha256, &now_ms),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE ota_state SET state = 'failed', detail = ?1, updated_at_ms = ?2 WHERE id = 1",
+                (&detail, &now_ms),
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -726,10 +738,7 @@ mod tests {
         assert_eq!(state.state, AgentState::Failed);
         assert_eq!(state.active, None);
         assert_eq!(state.failed.as_ref().unwrap().version, 5);
-        assert_eq!(
-            state.detail,
-            "rejected:wrong_target (version 5 newer than floor 0)"
-        );
+        assert_eq!(state.detail, "rejected:wrong_target");
         let releases = store.releases().unwrap();
         assert_eq!(releases[0].version, 5);
         assert_eq!(releases[0].state, "failed");
@@ -740,6 +749,237 @@ mod tests {
         let state = store.state().unwrap();
         assert_eq!(state.failed.as_ref().unwrap().version, 5); // downgrade does not lower the floor
         assert_eq!(state.detail, "rejected:downgrade");
+    }
+
+    #[test]
+    fn rejection_floor_is_max_of_active_previous_and_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        let sha = |n: u8| format!("{n:0>64}");
+        // active=1, previous=6, failed=4: the floor is 6, not the first
+        // non-NULL column (active) and not the failed version.
+        store
+            .conn
+            .execute(
+                "UPDATE ota_state SET active_version = 1, active_sha256 = ?1,
+                         previous_version = 6, previous_sha256 = ?1,
+                         failed_version = 4, failed_sha256 = ?1 WHERE id = 1",
+                [&sha(1)],
+            )
+            .unwrap();
+        store
+            .record_rejection(5, &sha(5), "downgrade", 2000)
+            .unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.state, AgentState::Failed);
+        assert_eq!(state.failed.as_ref().unwrap().version, 4); // 5 < floor 6: floor unchanged
+        assert_eq!(state.detail, "rejected:downgrade");
+        assert_eq!(state.active.as_ref().unwrap().version, 1);
+
+        store
+            .record_rejection(7, &sha(7), "wrong_target", 3000)
+            .unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.failed.as_ref().unwrap().version, 7); // 7 > floor 6: new floor
+        assert_eq!(state.detail, "rejected:wrong_target");
+    }
+
+    #[test]
+    fn rejection_after_rollback_keeps_higher_failed_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        let sha = |n: u8| format!("{n:0>64}");
+        store
+            .confirm_active(
+                &ReleaseVersion {
+                    version: 1,
+                    sha256: sha(1),
+                },
+                1000,
+            )
+            .unwrap();
+        store
+            .begin_activating(
+                &ReleaseCandidate {
+                    version: 4,
+                    sha256: sha(4),
+                    label: "4.0.0".into(),
+                    dir: "releases/4".into(),
+                },
+                2000,
+            )
+            .unwrap();
+        store
+            .rollback_failed(
+                &ReleaseVersion {
+                    version: 4,
+                    sha256: sha(4),
+                },
+                "health_check_failed",
+                3000,
+            )
+            .unwrap();
+        // active=1, failed=4: a rejected v3 is below the floor max(1, 4) = 4.
+        store
+            .record_rejection(3, &sha(3), "wrong_target", 4000)
+            .unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().version, 1);
+        assert_eq!(state.failed.as_ref().unwrap().version, 4);
+        assert_eq!(state.failed.as_ref().unwrap().sha256, sha(4));
+        assert_eq!(state.detail, "rejected:wrong_target");
+        assert!(
+            !store
+                .releases()
+                .unwrap()
+                .iter()
+                .any(|release| release.version == 3)
+        );
+    }
+
+    #[test]
+    fn begin_activating_clears_failed_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        let sha = |n: u8| format!("{n:0>64}");
+        store
+            .confirm_active(
+                &ReleaseVersion {
+                    version: 1,
+                    sha256: sha(1),
+                },
+                1000,
+            )
+            .unwrap();
+        store
+            .begin_activating(
+                &ReleaseCandidate {
+                    version: 4,
+                    sha256: sha(4),
+                    label: "4.0.0".into(),
+                    dir: "releases/4".into(),
+                },
+                2000,
+            )
+            .unwrap();
+        store
+            .rollback_failed(
+                &ReleaseVersion {
+                    version: 4,
+                    sha256: sha(4),
+                },
+                "health_check_failed",
+                3000,
+            )
+            .unwrap();
+        assert_eq!(store.state().unwrap().failed.as_ref().unwrap().version, 4);
+
+        // §4.4.2 step 3: starting the next activation clears failed_*.
+        store
+            .begin_activating(
+                &ReleaseCandidate {
+                    version: 5,
+                    sha256: sha(5),
+                    label: "5.0.0".into(),
+                    dir: "releases/5".into(),
+                },
+                4000,
+            )
+            .unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.state, AgentState::Activating);
+        assert_eq!(state.failed, None);
+        let (failed_version, failed_sha256): (Option<u32>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT failed_version, failed_sha256 FROM ota_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(failed_version, None);
+        assert_eq!(failed_sha256, None);
+
+        store
+            .confirm_active(
+                &ReleaseVersion {
+                    version: 5,
+                    sha256: sha(5),
+                },
+                5000,
+            )
+            .unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.state, AgentState::Active);
+        assert_eq!(state.active.as_ref().unwrap().version, 5);
+        assert_eq!(state.failed, None);
+    }
+
+    #[test]
+    fn confirm_active_is_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        let sha = |n: u8| format!("{n:0>64}");
+        store
+            .confirm_active(
+                &ReleaseVersion {
+                    version: 1,
+                    sha256: sha(1),
+                },
+                1000,
+            )
+            .unwrap();
+        store
+            .begin_activating(
+                &ReleaseCandidate {
+                    version: 2,
+                    sha256: sha(2),
+                    label: "2.0.0".into(),
+                    dir: "releases/2".into(),
+                },
+                2000,
+            )
+            .unwrap();
+        // Inject a failure on the second UPDATE of confirm_active: without a
+        // transaction the release row would stay `active` while state remains
+        // `activating`.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_state_update BEFORE UPDATE ON ota_state
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let error = store
+            .confirm_active(
+                &ReleaseVersion {
+                    version: 2,
+                    sha256: sha(2),
+                },
+                3000,
+            )
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Sqlite { .. }));
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_state_update")
+            .unwrap();
+
+        let state = store.state().unwrap();
+        assert_eq!(state.state, AgentState::Activating);
+        assert_eq!(state.active, None);
+        assert_eq!(state.previous.as_ref().unwrap().version, 1);
+        let releases = store.releases().unwrap();
+        let staged = releases
+            .iter()
+            .find(|release| release.version == 2)
+            .unwrap();
+        assert_eq!(staged.state, "staged");
+        let active = releases
+            .iter()
+            .find(|release| release.version == 1)
+            .unwrap();
+        assert_eq!(active.state, "previous");
     }
 
     #[test]

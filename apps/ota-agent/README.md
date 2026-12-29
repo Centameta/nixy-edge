@@ -69,6 +69,20 @@ addresses are rejected.
   verification: rejected.
 - `bad_manifest` — container, manifest, file, or path violations: rejected.
 
+Rejected packages never change `current` or `active_version`; they set
+`state = 'failed'` with `detail = "rejected:<reason>"`. `failed_version` is
+only replaced when the rejected version is newer than the floor
+`max(active, previous, failed)`, so a rejected downgrade never lowers the
+floor and the same rejected version is not retried in a loop.
+
+Starting an activation commits `state = 'activating'`, moves the current
+release to `previous_version`/`previous_sha256`, and clears
+`failed_version`/`failed_sha256` in one transaction. While `activating`,
+`active_version`/`active_sha256` are null (no release is confirmed active
+yet), so `/api/status` and future M4-6 heartbeats report no installed
+version until the health check passes. Confirmation marks the release and
+state `active` in one transaction.
+
 Health check: `argv[0]` executed directly (no shell) with `cwd` set to
 `releases/<version>`, bounded by `--health-timeout-ms`. On failure the
 `current` symlink is restored to the previous release and the state becomes

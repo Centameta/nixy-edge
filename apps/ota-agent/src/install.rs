@@ -1205,6 +1205,84 @@ mod tests {
     }
 
     #[test]
+    fn rejected_downgrade_after_rollback_keeps_failed_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _) = make_agent(&dir);
+        let v1 = package_from_fixture("pi-os-v1.nixyota");
+        assert_eq!(
+            agent.install_package(&v1, 1000).outcome,
+            InstallOutcomeKind::Installed
+        );
+        let v4 = package_from_fixture("pi-os-v4-bad-health.nixyota");
+        assert_eq!(
+            agent.install_package(&v4, 2000).outcome,
+            InstallOutcomeKind::RolledBack
+        );
+        let state = agent.store.state().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().version, 1);
+        assert_eq!(state.failed.as_ref().unwrap().version, 4);
+
+        // v3 is below the floor max(active=1, failed=4)=4: rejected without
+        // lowering the recorded failed version.
+        let v3 = package_from_fixture("pi-os-v3-wrong-target.nixyota");
+        let outcome = agent.install_package(&v3, 3000);
+        assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
+        assert_eq!(outcome.reason, "wrong_target");
+        assert_eq!(outcome.detail, "rejected:wrong_target");
+        let state = agent.store.state().unwrap();
+        assert_eq!(state.state, AgentState::Failed);
+        assert_eq!(state.active.as_ref().unwrap().version, 1);
+        assert_eq!(state.failed.as_ref().unwrap().version, 4);
+        assert!(
+            !agent
+                .store
+                .releases()
+                .unwrap()
+                .iter()
+                .any(|release| release.version == 3)
+        );
+
+        // The previously failed v4 must still be `failed_unchanged`, not
+        // accepted again.
+        let outcome = agent.install_package(&v4, 4000);
+        assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
+        assert_eq!(outcome.reason, "failed_unchanged");
+        let state = agent.store.state().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().version, 1);
+        assert_eq!(state.failed.as_ref().unwrap().version, 4);
+    }
+
+    #[test]
+    fn successful_activation_clears_failed_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _) = make_agent(&dir);
+        let v1 = package_from_fixture("pi-os-v1.nixyota");
+        assert_eq!(
+            agent.install_package(&v1, 1000).outcome,
+            InstallOutcomeKind::Installed
+        );
+        let v4 = package_from_fixture("pi-os-v4-bad-health.nixyota");
+        assert_eq!(
+            agent.install_package(&v4, 2000).outcome,
+            InstallOutcomeKind::RolledBack
+        );
+        assert_eq!(agent.store.state().unwrap().failed.unwrap().version, 4);
+
+        let v5 = package_from_fixture("pi-os-v5.nixyota");
+        let outcome = agent.install_package(&v5, 3000);
+        assert_eq!(outcome.outcome, InstallOutcomeKind::Installed);
+        assert_eq!(outcome.active_version, Some(5));
+        let state = agent.store.state().unwrap();
+        assert_eq!(state.state, AgentState::Active);
+        assert_eq!(state.active.as_ref().unwrap().version, 5);
+        assert_eq!(state.failed, None);
+        let status = crate::http::build_status(&agent.store, "pi-gateway").unwrap();
+        assert_eq!(status.state, "active");
+        assert_eq!(status.active_version, Some(5));
+        assert_eq!(status.failed_version, None);
+    }
+
+    #[test]
     fn install_slow_health_times_out() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, logs) = make_agent_with_timeout(&dir, 100);
