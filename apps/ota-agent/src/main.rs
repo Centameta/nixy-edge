@@ -1,23 +1,24 @@
-//! `ota-agent` — signed OTA installation agent (nixy-edge M4-5).
+//! `ota-agent` — signed OTA installation agent (nixy-edge M4-5/M4-6).
 //!
 //! Serves `docs/m4-signed-ota.md` §4.4: SQLite state store, CLI, package
-//! verify/stage/health/activate/rollback, interrupted-update recovery, and the
-//! loopback-only `GET /api/status` API. Zenoh fleet poll/heartbeat/chunk is
-//! M4-6.
+//! verify/stage/health/activate/rollback, interrupted-update recovery, the
+//! loopback-only `GET /api/status` API, the Zenoh fleet heartbeat/poll/chunk
+//! client, and the `bench/device/ota` delivery queryable.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(dead_code)] // The verify/stage/activate API is exercised by unit tests
-// here and wired into Zenoh delivery in M4-6.
+#![allow(dead_code)] // Some store/install helpers are exercised by unit tests only.
 
+mod delivery;
+mod fleet;
 mod http;
 mod install;
 mod store;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use install::{Agent, AgentConfig, Logger};
+use install::{Agent, AgentConfig, AgentHandle, Logger};
 use store::Store;
 
 const DEFAULT_ROOT: &str = "nixy-ota";
@@ -408,6 +409,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ));
 
     let http_store = Store::open(&config.state, &config.device_id, now)?;
+    let read_store = Arc::new(Mutex::new(Store::open(
+        &config.state,
+        &config.device_id,
+        now,
+    )?));
     let agent_config = AgentConfig {
         root: config.root.clone(),
         device_id: config.device_id.clone(),
@@ -415,10 +421,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         max_package_bytes: config.max_package_bytes,
         health_timeout_ms: config.health_timeout_ms,
     };
-    let _agent = Agent::new(agent_config, store, trust_store, Arc::clone(&log));
+    let agent = Agent::new(agent_config.clone(), store, trust_store, Arc::clone(&log));
+    let agent = Arc::new(AgentHandle::new(agent));
 
     let status_state = Arc::new(http::StatusState::new(http_store, &config.target));
     let app = http::router(Arc::clone(&status_state));
+
+    let session = zenoh::open(zenoh::Config::from_env()?).await?;
+    // Declare the delivery queryable before serving HTTP or polling so phone
+    // delivery works regardless of fleet-server reachability (§4.3.2).
+    let queryable = session.declare_queryable(delivery::DEVICE_KEY).await?;
+    let delivery_state = Arc::new(Mutex::new(delivery::DeliveryState::new(
+        config.root.join("incoming"),
+        agent_config.clone(),
+        Arc::clone(&agent),
+        Arc::clone(&read_store),
+        Arc::clone(&log),
+    )));
+    let delivery_log = Arc::clone(&log);
+    tokio::spawn(async move {
+        if let Err(error) = delivery::serve(queryable, delivery_state, delivery_log).await {
+            eprintln!("OTA delivery queryable failed: {error}");
+        }
+    });
+
+    let mut poller = fleet::FleetPoller::new(agent, read_store, agent_config, Arc::clone(&log));
+    let transport = fleet::ZenohTransport::new(session);
+    let heartbeat_interval = std::time::Duration::from_millis(config.heartbeat_interval_ms);
+    tokio::spawn(async move {
+        poller.run(&transport, heartbeat_interval).await;
+    });
+
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
     let local = listener.local_addr()?;
     log(&format!("OTA agent HTTP API listening on {local}"));

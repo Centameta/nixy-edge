@@ -12,7 +12,7 @@ use std::io;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -65,13 +65,17 @@ pub(crate) enum OfferDecision {
     Rejected(&'static str),
 }
 
+/// Offer metadata checked at `begin`/fleet-offer time, before the package
+/// bytes are available. `sha256` and `size` describe the whole `NIXYOTA1`
+/// package, matching the fleet `ota_packages.sha256` identity used by the
+/// heartbeat, chunk, and phone-delivery protocols.
 #[derive(Debug, Clone)]
 pub(crate) struct OfferMeta<'a> {
     pub kind: PackageKind,
     pub target: &'a str,
     pub version: u32,
-    pub payload_sha256: &'a str,
-    pub payload_size: u32,
+    pub sha256: &'a str,
+    pub size: u64,
 }
 
 /// The agent: configuration, trust store, state store, logger.
@@ -99,35 +103,8 @@ impl Agent {
 
     /// §4.2.4 begin checks: decide whether an offered package may be installed.
     pub(crate) fn check_offer(&self, offer: &OfferMeta<'_>) -> Result<OfferDecision, StoreError> {
-        if offer.kind != PackageKind::PiOs {
-            return Ok(OfferDecision::Rejected("wrong_target"));
-        }
-        if offer.target != self.config.target {
-            return Ok(OfferDecision::Rejected("wrong_target"));
-        }
-        if usize::try_from(offer.payload_size).unwrap_or(usize::MAX) > self.config.max_package_bytes
-        {
-            return Ok(OfferDecision::Rejected("too_large"));
-        }
-        let payload_sha256 = hex::decode(offer.payload_sha256)
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
-        let candidate = match payload_sha256 {
-            Some(payload_sha256) => VersionRecord {
-                version: offer.version,
-                payload_sha256,
-            },
-            None => return Ok(OfferDecision::Rejected("bad_manifest")),
-        };
         let state = self.store.state()?;
-        let decision = ota::decide_version(&version_state(&state), candidate);
-        Ok(match decision {
-            VersionDecision::Accept => OfferDecision::Ready,
-            VersionDecision::AlreadyInstalled => OfferDecision::Have,
-            VersionDecision::FailedUnchanged => OfferDecision::Rejected("failed_unchanged"),
-            VersionDecision::Downgrade => OfferDecision::Rejected("downgrade"),
-            VersionDecision::VersionConflict => OfferDecision::Rejected("version_conflict"),
-        })
+        Ok(check_offer_state(&self.config, &state, offer))
     }
 
     /// Verify, stage, activate, health-check, and confirm or roll back one
@@ -137,8 +114,28 @@ impl Agent {
         package: &ota::Package,
         now_ms: i64,
     ) -> InstallOutcome {
+        let sha256 = match package_sha256(package) {
+            Some(sha256) => sha256,
+            None => {
+                return self.reject(
+                    package.manifest().version(),
+                    package.manifest().payload_sha256(),
+                    "bad_manifest",
+                    now_ms,
+                );
+            }
+        };
+        self.install_package_with_sha(package, &sha256, now_ms)
+    }
+
+    fn install_package_with_sha(
+        &mut self,
+        package: &ota::Package,
+        package_sha256: &str,
+        now_ms: i64,
+    ) -> InstallOutcome {
         let manifest = package.manifest();
-        let (record, sha256) = match self.preflight(package, manifest, now_ms) {
+        let (record, sha256) = match self.preflight(package, manifest, package_sha256, now_ms) {
             Ok(preflight) => preflight,
             Err(outcome) => return outcome,
         };
@@ -168,11 +165,58 @@ impl Agent {
         )
     }
 
+    /// Parse and install raw `NIXYOTA1` bytes (fleet chunk download or phone
+    /// `commit`). Parse failures are recorded as rejections without touching
+    /// `current` or `active_version`.
+    pub(crate) fn install_package_bytes(&mut self, bytes: &[u8], now_ms: i64) -> InstallOutcome {
+        let package = match ota::Package::parse_with_limit(bytes, self.config.max_package_bytes) {
+            Ok(package) => package,
+            Err(error) => {
+                let reason = match error {
+                    ota::OtaError::PayloadOversize { .. } => "too_large",
+                    _ => "bad_manifest",
+                };
+                return self.reject(0, &sha256_hex(bytes), reason, now_ms);
+            }
+        };
+        let sha256 = sha256_hex(bytes);
+        self.install_package_with_sha(&package, &sha256, now_ms)
+    }
+
+    /// Reject an offered package at metadata-check time (before chunks are
+    /// downloaded), logging and recording the rejection (§4.4.2).
+    pub(crate) fn reject_offer(
+        &mut self,
+        version: u32,
+        sha256: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> InstallOutcome {
+        self.reject(version, sha256, reason, now_ms)
+    }
+
+    /// Idempotent `already_installed` ack for `begin`/fleet offers (§4.4.2):
+    /// logs, sets `state = 'active'` with `detail = 'already_installed'`, and
+    /// changes no files.
+    pub(crate) fn mark_already_installed(&mut self, version: u32, sha256: &str, now_ms: i64) {
+        self.already_installed_ack(version, sha256, now_ms);
+    }
+
+    fn already_installed_ack(&mut self, version: u32, sha256: &str, now_ms: i64) {
+        (self.log)(&format!(
+            "OTA already installed version={version} sha256={sha256}"
+        ));
+        if let Err(error) = self.store.mark_already_installed(now_ms) {
+            (self.log)(&format!("OTA state store error: {error}"));
+        }
+    }
+
     /// Signature, kind/target, version rules, and size cap (§4.4.2 step 1).
     fn preflight(
         &mut self,
         package: &ota::Package,
         manifest: &ota::Manifest,
+        package_sha256: &str,
         now_ms: i64,
     ) -> Result<(VersionRecord, String), InstallOutcome> {
         if let Err(error) = package.verify(&self.trust_store) {
@@ -181,75 +225,76 @@ impl Agent {
                 .version_record()
                 .map(|record| record.version)
                 .unwrap_or(0);
-            return Err(self.reject(version, manifest.payload_sha256(), reason, now_ms));
+            return Err(self.reject(version, package_sha256, reason, now_ms));
         }
         if manifest.kind() != PackageKind::PiOs || manifest.target() != self.config.target {
-            return Err(self.reject(
-                manifest.version(),
-                manifest.payload_sha256(),
-                "wrong_target",
-                now_ms,
-            ));
+            return Err(self.reject(manifest.version(), package_sha256, "wrong_target", now_ms));
         }
-        let record = match package.version_record() {
-            Ok(record) => record,
+        let version = match package.version_record() {
+            Ok(record) => record.version,
             Err(_) => {
                 return Err(self.reject(
                     manifest.version(),
-                    manifest.payload_sha256(),
+                    package_sha256,
                     "bad_manifest",
                     now_ms,
                 ));
             }
         };
-        let sha256 = manifest.payload_sha256().to_string();
+        let sha256 = package_sha256.to_string();
+        // The release identity is the package sha256; `VersionRecord` carries
+        // that hash in its hash field for `decide_version`.
+        let identity = match hex::decode(package_sha256)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        {
+            Some(payload_sha256) => VersionRecord {
+                version,
+                payload_sha256,
+            },
+            None => return Err(self.reject(version, &sha256, "bad_manifest", now_ms)),
+        };
         let state = match self.store.state() {
             Ok(state) => state,
             Err(error) => {
                 (self.log)(&format!("OTA state store error: {error}"));
-                return Err(self.reject(record.version, &sha256, "state_error", now_ms));
+                return Err(self.reject(version, &sha256, "state_error", now_ms));
             }
         };
-        match ota::decide_version(&version_state(&state), record) {
+        match ota::decide_version(&version_state(&state), identity) {
             VersionDecision::AlreadyInstalled => {
-                (self.log)(&format!(
-                    "OTA already installed version={} sha256={}",
-                    record.version, sha256
-                ));
-                if let Err(error) = self.store.mark_already_installed(now_ms) {
-                    (self.log)(&format!("OTA state store error: {error}"));
-                }
+                self.already_installed_ack(version, &sha256, now_ms);
                 return Err(self.outcome(
                     InstallOutcomeKind::AlreadyInstalled,
                     "",
-                    record.version,
+                    version,
                     &sha256,
                     "already_installed",
                 ));
             }
             VersionDecision::FailedUnchanged => {
-                return Err(self.reject(record.version, &sha256, "failed_unchanged", now_ms));
+                return Err(self.reject(version, &sha256, "failed_unchanged", now_ms));
             }
             VersionDecision::Downgrade => {
-                return Err(self.reject(record.version, &sha256, "downgrade", now_ms));
+                return Err(self.reject(version, &sha256, "downgrade", now_ms));
             }
             VersionDecision::VersionConflict => {
-                return Err(self.reject(record.version, &sha256, "version_conflict", now_ms));
+                return Err(self.reject(version, &sha256, "version_conflict", now_ms));
             }
             VersionDecision::Accept => {}
         }
         (self.log)(&format!(
             "OTA package verified version={} sha256={} kind=pi-os target={}",
-            record.version,
+            version,
             sha256,
             manifest.target()
         ));
         if usize::try_from(manifest.payload_size()).unwrap_or(usize::MAX)
             > self.config.max_package_bytes
         {
-            return Err(self.reject(record.version, &sha256, "too_large", now_ms));
+            return Err(self.reject(version, &sha256, "too_large", now_ms));
         }
-        Ok((record, sha256))
+        Ok((identity, sha256))
     }
 
     /// Extract the payload into `releases/<version>` via `staging/<version>.tmp`.
@@ -587,6 +632,75 @@ impl Agent {
             .and_then(|dir| dir.sync_all())
             .map_err(|error| StageError::Io(error.to_string()))?;
         Ok(release_dir)
+    }
+}
+
+/// §4.2.4 metadata decision for `begin` and fleet update offers.
+pub(crate) fn check_offer_state(
+    config: &AgentConfig,
+    state: &StateRow,
+    offer: &OfferMeta<'_>,
+) -> OfferDecision {
+    if offer.kind != PackageKind::PiOs || offer.target != config.target {
+        return OfferDecision::Rejected("wrong_target");
+    }
+    if offer.size > u64::try_from(config.max_package_bytes).unwrap_or(u64::MAX) {
+        return OfferDecision::Rejected("too_large");
+    }
+    let sha = hex::decode(offer.sha256)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+    let candidate = match sha {
+        Some(payload_sha256) => VersionRecord {
+            version: offer.version,
+            payload_sha256,
+        },
+        None => return OfferDecision::Rejected("bad_manifest"),
+    };
+    match ota::decide_version(&version_state(state), candidate) {
+        VersionDecision::Accept => OfferDecision::Ready,
+        VersionDecision::AlreadyInstalled => OfferDecision::Have,
+        VersionDecision::FailedUnchanged => OfferDecision::Rejected("failed_unchanged"),
+        VersionDecision::Downgrade => OfferDecision::Rejected("downgrade"),
+        VersionDecision::VersionConflict => OfferDecision::Rejected("version_conflict"),
+    }
+}
+
+/// SHA-256 of the exact `NIXYOTA1` package bytes: the release identity used
+/// by the fleet and phone protocols (`ota_packages.sha256`).
+fn package_sha256(package: &ota::Package) -> Option<String> {
+    let bytes = package.to_bytes().ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Shared handle to the single [`Agent`]: installs are serialized by this
+/// mutex so a fleet update and a phone delivery cannot race (M4-6). A
+/// concurrent delivery attempt uses [`AgentHandle::try_lock`] and gets
+/// `busy` (or `have` when the package is already active).
+pub(crate) struct AgentHandle {
+    agent: Mutex<Agent>,
+}
+
+impl AgentHandle {
+    pub(crate) fn new(agent: Agent) -> Self {
+        Self {
+            agent: Mutex::new(agent),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Agent> {
+        self.agent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, Agent>> {
+        self.agent.try_lock().ok()
     }
 }
 
@@ -929,6 +1043,10 @@ mod tests {
         ota::Package::parse(&bytes).unwrap()
     }
 
+    fn package_sha(package: &ota::Package) -> String {
+        sha256_hex(&package.to_bytes().unwrap())
+    }
+
     #[test]
     fn validate_relative_path_rejects_unsafe() {
         for bad in [
@@ -964,7 +1082,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, logs) = make_agent(&dir);
         let package = package_from_fixture("pi-os-v1.nixyota");
-        let sha256 = package.manifest().payload_sha256().to_string();
+        let sha256 = package_sha(&package);
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Installed);
         assert_eq!(outcome.version, 1);
@@ -1022,7 +1140,7 @@ mod tests {
         let last = bytes.last_mut().unwrap();
         *last = last.wrapping_add(1);
         let package = ota::Package::parse(&bytes).unwrap();
-        let sha256 = package.manifest().payload_sha256().to_string();
+        let sha256 = package_sha(&package);
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "invalid_signature");
@@ -1109,10 +1227,7 @@ mod tests {
         );
         let v5_other = package_from_fixture("pi-os-v5-other.nixyota"); // same version, different sha256
         assert_eq!(v5.manifest().version(), v5_other.manifest().version());
-        assert_ne!(
-            v5.manifest().payload_sha256(),
-            v5_other.manifest().payload_sha256()
-        );
+        assert_ne!(package_sha(&v5), package_sha(&v5_other));
         let outcome = agent.install_package(&v5_other, 2000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "version_conflict");
@@ -1381,7 +1496,7 @@ mod tests {
                 .begin_activating(
                     &ReleaseCandidate {
                         version: 5,
-                        sha256: v5.manifest().payload_sha256().to_string(),
+                        sha256: package_sha(&v5),
                         label: v5.manifest().label().to_string(),
                         dir: "releases/5".to_string(),
                     },
@@ -1465,8 +1580,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target,
                     version: 1,
-                    payload_sha256: &s1,
-                    payload_size: 100,
+                    sha256: &s1,
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Ready
@@ -1487,8 +1602,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target,
                     version: 1,
-                    payload_sha256: &s1,
-                    payload_size: 100,
+                    sha256: &s1,
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Have
@@ -1499,8 +1614,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target,
                     version: 0,
-                    payload_sha256: &sha(0),
-                    payload_size: 100,
+                    sha256: &sha(0),
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("downgrade")
@@ -1511,8 +1626,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target,
                     version: 1,
-                    payload_sha256: &sha(2),
-                    payload_size: 100,
+                    sha256: &sha(2),
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("version_conflict")
@@ -1528,8 +1643,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target,
                     version: 9,
-                    payload_sha256: &s9,
-                    payload_size: 100,
+                    sha256: &s9,
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("failed_unchanged")
@@ -1541,8 +1656,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target: "other-gateway",
                     version: 2,
-                    payload_sha256: &s2,
-                    payload_size: 100,
+                    sha256: &s2,
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("wrong_target")
@@ -1553,8 +1668,8 @@ mod tests {
                     kind: PackageKind::Stm32Node,
                     target: "pi-gateway",
                     version: 2,
-                    payload_sha256: &s2,
-                    payload_size: 100,
+                    sha256: &s2,
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("wrong_target")
@@ -1565,8 +1680,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target: "pi-gateway",
                     version: 2,
-                    payload_sha256: &s2,
-                    payload_size: u32::MAX,
+                    sha256: &s2,
+                    size: u64::MAX,
                 })
                 .unwrap(),
             OfferDecision::Rejected("too_large")
@@ -1577,8 +1692,8 @@ mod tests {
                     kind: PackageKind::PiOs,
                     target: "pi-gateway",
                     version: 2,
-                    payload_sha256: "not-hex",
-                    payload_size: 100,
+                    sha256: "not-hex",
+                    size: 100,
                 })
                 .unwrap(),
             OfferDecision::Rejected("bad_manifest")
