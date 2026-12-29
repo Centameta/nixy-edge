@@ -464,6 +464,8 @@ def options():
 
 def main():
     given = options()
+    if not (ROOT / "apps/dashboard/dist/index.html").is_file():
+        sys.exit("Build the dashboard first: (cd apps/dashboard && trunk build --locked)")
     device = Device()
     emulator = given.emulator = "1" in (
         device.shell("getprop ro.kernel.qemu"), device.shell("getprop ro.boot.qemu"))

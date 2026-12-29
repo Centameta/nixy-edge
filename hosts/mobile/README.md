@@ -73,6 +73,7 @@ adb devices                          # one device, "device"
 adb shell getprop ro.product.cpu.abi # arm64-v8a
 mkdir -p target/phone/arm64-v8a
 tar -C target/phone/arm64-v8a -xzf nixy-phone-arm64-v8a.tar.gz
+(cd apps/dashboard && trunk build --locked) # the fleet server needs it
 
 # M3-H1a: $LAN is this computer's Wi-Fi address, such as 192.168.1.20
 phone_check() {
