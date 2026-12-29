@@ -101,6 +101,12 @@ Never set `:reviewed_by:` to a person's name yourself. See
 - Keep simulation results, local telemetry results, and physical hardware
   measurements separate in reports.
 - Never commit directly to `main`; branch and open a PR.
+- Name a branch after the agent that creates it, so that everyone can see whose
+  it is: `claude/<topic>` for Claude, `hermes/<card>-<topic>` for Hermes. Other
+  agents use their own name in the same way.
+- Use a new branch name for every PR. Deleting a branch closes the open PR on
+  it, so a reused name can close the wrong one.
+- Close a PR or delete a branch only if your agent created it, or the user asks.
 
 ## Key files and folders
 
