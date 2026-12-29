@@ -43,6 +43,7 @@ The full check list is in `docs/development.md`. CI
 - `rust`: format, clippy, tests, cross-target checks, firmware build.
 - `simulation`: `cargo xtask circuit-check` and `firmware-check`.
 - `bench`: dashboard build, every `bench/check*.sh` listed in the guide.
+- `phone`: the mobile gateway checks with its 64-bit ARM build, in emulation.
 - `slice`: the slice through `python3 bench/check-mcp.py`. Its eight checks and
   run log appear as a comment on the pull request.
 - `circuit-web`: only when an input of the browser build changes, and on `main`.

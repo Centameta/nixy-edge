@@ -15,6 +15,7 @@ if [[ ! -f "$dist/index.html" ]]; then
 fi
 cargo build --locked --bins
 bin_dir="${CARGO_TARGET_DIR:-target}/debug"
+phone_bin="${MOBILE_GATEWAY_BIN:-$bin_dir/mobile-gateway}"
 setup_logs
 BENCH_LOGS=(gateway server1 phone1 phone2 server2 node)
 bench_exit_context="during the mobile gateway check"
@@ -157,7 +158,7 @@ done
 [[ -n "$addr1" ]] || fail "Fleet server did not report a listening address"
 sleep 0.5
 
-start phone1 bench/client.json5 "$bin_dir/mobile-gateway" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
+start phone1 bench/client.json5 "$phone_bin" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
 phone_pid=$!
 phone1_addr=""
 deadline=$((SECONDS + 15))
@@ -292,7 +293,7 @@ cp "$logs/phone-readings.body" "$logs/pre-kill.body"
 kill -9 "$phone_pid" 2>/dev/null || true
 wait "$phone_pid" 2>/dev/null || true
 sleep 0.5
-start phone2 bench/client.json5 "$bin_dir/mobile-gateway" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
+start phone2 bench/client.json5 "$phone_bin" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
 phone_pid=$!
 
 phone2_addr=""
@@ -364,9 +365,8 @@ while ((SECONDS < deadline)); do
             pending_ok=1
         fi
     fi
-    if ((pending_ok)) && [[ "$pending" == 0 ]] && [[ -n "$missing_acks" ]]; then
-        fail "Spooled records without an Acked line: $missing_acks"
-    fi
+    # The last record can be acked between reading the log and asking for the
+    # count, so a missing ack only counts if it is still missing at the end.
     if ((pending_ok)) && [[ "$pending" == 0 ]] && [[ -z "$missing_acks" ]] &&
         fetch_readings "$addr2" 2>/dev/null; then
         readings_now="$(record_matches "$logs/readings.body" | count_lines)"
@@ -381,7 +381,7 @@ while ((SECONDS < deadline)); do
     fi
     sleep 0.1
 done
-((drained)) || fail "Timed out waiting for the phone to drain (pending=$pending, fleet /readings=$readings_now, distinct spooled=$spooled_count)"
+((drained)) || fail "Timed out waiting for the phone to drain (pending=$pending, fleet /readings=$readings_now, distinct spooled=$spooled_count, spooled without an Acked line=${missing_acks:-none})"
 
 # Final assertions.
 spooled_records phone1 phone2 | sort -u > "$logs/spooled.ids"

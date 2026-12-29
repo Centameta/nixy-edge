@@ -40,6 +40,7 @@ if [[ ! -f "$dist/index.html" ]]; then
 fi
 cargo build --locked --bins
 bin_dir="${CARGO_TARGET_DIR:-target}/debug"
+phone_bin="${MOBILE_GATEWAY_BIN:-$bin_dir/mobile-gateway}"
 
 BENCH_LOGS=(gateway server1 server2 phone node)
 min_initial=3
@@ -297,7 +298,7 @@ while [[ -z "$server1_addr" ]]; do
     server1_addr=$(server_addr server1)
 done
 
-start phone bench/client.json5 "$bin_dir/mobile-gateway" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
+start phone bench/client.json5 "$phone_bin" --store "$logs/phone.db" --ui-dir "$dist" 127.0.0.1:0
 phone_pid=$!
 phone_addr=""
 deadline=$((SECONDS + startup_deadline_s))

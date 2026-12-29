@@ -131,6 +131,29 @@ jobs:
       - run: bash bench/check-mobile-dedupe.sh
       - run: bash bench/check-mobile-config.sh
 
+  # The phone gateway on the phone's processor type. Uses the runner's own
+  # packages, because the Nix shell has no ARM compiler or emulator.
+  phone:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
+          rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
+      # The fleet server does not start without the dashboard.
+      - run: cd apps/dashboard && trunk build --locked
+      - run: cd apps/mobile-ui && trunk build --locked
+      - run: bash bench/check-mobile-arm.sh
+
   # The eight S1 checks, on their own so that their result does not depend on
   # the other benches.
   slice:
@@ -215,7 +238,7 @@ jobs:
   # One result to look at before merging. Skipped jobs are fine; failed or
   # cancelled ones are not, and `changes` must have succeeded.
   check:
-    needs: [changes, rust, simulation, circuit-web, bench, slice]
+    needs: [changes, rust, simulation, circuit-web, bench, phone, slice]
     if: always()
     runs-on: ubuntu-latest
     steps:

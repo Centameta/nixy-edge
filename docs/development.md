@@ -39,6 +39,7 @@ bash bench/check-mobile-ui.sh
 bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
+bash bench/check-mobile-arm.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -187,6 +188,13 @@ responses in `bench/fixtures/dashboard`, renders it in headless Chrome or
 Chromium, and requires the latest temperature and every fault ID in the
 rendered page. It needs `python3` and a browser: it uses `$CHROME`, or the
 first of `google-chrome` and `chromium` on the `PATH`.
+
+`bash bench/check-mobile-arm.sh` repeats the gateway, dedupe and config checks
+below with `mobile-gateway` built for 64-bit ARM and run under QEMU. It emulates
+the processor, not Android. It needs `qemu-user`,
+`gcc-aarch64-linux-gnu`, `rustup`, and both web apps built. To run
+one of those checks with another build of the gateway, set `MOBILE_GATEWAY_BIN`
+to a program that starts it.
 
 `bash bench/check-mobile-ui.sh` serves the built mobile PWA with the API
 responses in `bench/fixtures/mobile`, renders it in headless Chrome or
