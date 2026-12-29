@@ -713,7 +713,9 @@ pub(crate) fn recover_interrupted(
 ) -> io::Result<()> {
     let state = store.state().map_err(store_error)?;
     if let Some(staged) = store.staged_release().map_err(store_error)? {
-        let previous = state.previous.as_ref().map(|release| release.version);
+        // `Store::open` already promoted the previous release back to active
+        // when it rolled back the interrupted `activating` state.
+        let previous = state.active.as_ref().map(|release| release.version);
         store
             .rollback_failed(
                 &ReleaseVersion {
@@ -969,13 +971,17 @@ mod tests {
         let last = bytes.last_mut().unwrap();
         *last = last.wrapping_add(1);
         let package = ota::Package::parse(&bytes).unwrap();
+        let sha256 = package.manifest().payload_sha256().to_string();
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "invalid_signature");
         assert_eq!(outcome.version, 1);
-        assert_eq!(agent.store.state().unwrap().state, AgentState::Idle);
+        assert_eq!(outcome.sha256, sha256);
+        assert_eq!(agent.store.state().unwrap().state, AgentState::Failed);
         let logs = log_text(&logs);
-        assert!(logs.contains("OTA package rejected version=1 sha256= reason=invalid_signature"));
+        assert!(logs.contains(&format!(
+            "OTA package rejected version=1 sha256={sha256} reason=invalid_signature"
+        )));
     }
 
     #[test]
@@ -990,7 +996,7 @@ mod tests {
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "hash_mismatch");
-        assert_eq!(agent.store.state().unwrap().state, AgentState::Idle);
+        assert_eq!(agent.store.state().unwrap().state, AgentState::Failed);
     }
 
     #[test]
@@ -1014,7 +1020,7 @@ mod tests {
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "unknown_key");
-        assert_eq!(agent.store.state().unwrap().state, AgentState::Idle);
+        assert_eq!(agent.store.state().unwrap().state, AgentState::Failed);
     }
 
     #[test]
@@ -1027,7 +1033,7 @@ mod tests {
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "wrong_target");
         assert_eq!(outcome.version, 3);
-        assert_eq!(agent.store.state().unwrap().state, AgentState::Idle);
+        assert_eq!(agent.store.state().unwrap().state, AgentState::Failed);
     }
 
     #[test]
@@ -1038,7 +1044,7 @@ mod tests {
         assert_eq!(package.manifest().kind(), ota::PackageKind::Stm32Node);
         let outcome = agent.install_package(&package, 1000);
         assert_eq!(outcome.reason, "wrong_target");
-        assert_eq!(agent.store.state().unwrap().state, AgentState::Idle);
+        assert_eq!(agent.store.state().unwrap().state, AgentState::Failed);
     }
 
     #[test]
@@ -1117,7 +1123,7 @@ mod tests {
         let outcome = agent.install_package(&v4, 2000);
         assert_eq!(outcome.outcome, InstallOutcomeKind::RolledBack);
         assert_eq!(outcome.reason, "health_check_failed");
-        assert_eq!(outcome.detail, "rejected:health_check_failed");
+        assert_eq!(outcome.detail, "health_check_failed");
         assert_eq!(outcome.version, 4);
         let state = agent.store.state().unwrap();
         assert_eq!(state.state, AgentState::RolledBack);
@@ -1134,7 +1140,7 @@ mod tests {
     fn install_failed_unchanged_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, _) = make_agent(&dir);
-        let v4 = package_from_fixture("pi-os-v4.nixyota");
+        let v4 = package_from_fixture("pi-os-v4-bad-health.nixyota");
         assert_eq!(
             agent.install_package(&v4, 1000).outcome,
             InstallOutcomeKind::RolledBack
@@ -1143,7 +1149,7 @@ mod tests {
         assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
         assert_eq!(outcome.reason, "failed_unchanged");
         let state = agent.store.state().unwrap();
-        assert_eq!(state.state, AgentState::RolledBack);
+        assert_eq!(state.state, AgentState::Failed);
         assert_eq!(state.failed.as_ref().unwrap().version, 4);
     }
 
@@ -1256,16 +1262,28 @@ mod tests {
             set_current(dir.path(), Some(5)).unwrap();
         }
         let mut store = Store::open(dir.path().join("ota.db"), "test-device", 9000).unwrap();
-        let log: Logger = Arc::new(|_| {});
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log: Logger = {
+            let logs = Arc::clone(&logs);
+            Arc::new(move |line: &str| logs.lock().unwrap().push(line.to_string()))
+        };
         recover_interrupted(dir.path(), &mut store, &log, 9001).unwrap();
         let state = store.state().unwrap();
         assert_eq!(state.state, AgentState::RolledBack);
         assert_eq!(state.active.as_ref().unwrap().version, 1); // previous promoted back
         assert_eq!(state.failed.as_ref().unwrap().version, 5);
         assert_eq!(state.previous, None);
+        assert_eq!(state.detail, "interrupted");
         let current = fs::read_link(dir.path().join("current")).unwrap();
         assert_eq!(current, PathBuf::from("releases/1"));
         assert!(!dir.path().join("staging/5.tmp").exists());
+        let logs = log_text(&logs);
+        assert!(logs.contains("OTA recovered interrupted update version=5 previous=1"));
+        let releases = store.releases().unwrap();
+        assert_eq!(releases[0].version, 5);
+        assert_eq!(releases[0].state, "rolled_back");
+        assert_eq!(releases[1].version, 1);
+        assert_eq!(releases[1].state, "active");
     }
 
     #[test]

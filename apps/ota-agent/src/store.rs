@@ -320,8 +320,14 @@ impl Store {
         let previous = state.active.clone();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'staged', ?5, ?5)",
+            "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'staged', ?5, ?5)
+             ON CONFLICT(version) DO UPDATE SET
+                 sha256 = excluded.sha256,
+                 label = excluded.label,
+                 dir = excluded.dir,
+                 state = 'staged',
+                 updated_at_ms = excluded.updated_at_ms",
             (
                 &candidate.version,
                 &candidate.sha256,
@@ -332,15 +338,12 @@ impl Store {
         )?;
         if let Some(previous) = &previous {
             tx.execute(
-                "INSERT OR REPLACE INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'previous', ?5, ?5)",
-                (
-                    &previous.version,
-                    &previous.sha256,
-                    &String::new(),
-                    &String::new(),
-                    &now_ms,
-                ),
+                "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, '', '', 'previous', ?3, ?3)
+                 ON CONFLICT(version) DO UPDATE SET
+                     state = 'previous',
+                     updated_at_ms = excluded.updated_at_ms",
+                (&previous.version, &previous.sha256, &now_ms),
             )?;
         }
         tx.execute(
@@ -382,12 +385,17 @@ impl Store {
         reason: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let detail = format!("rejected:{reason}");
+        let detail = reason.to_string();
         let previous = self.state()?.previous.clone();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE ota_releases SET state = 'failed', updated_at_ms = ?1 WHERE version = ?2",
-            (&now_ms, &version.version),
+            "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
+             VALUES (?1, ?2, '', '', 'rolled_back', ?3, ?3)
+             ON CONFLICT(version) DO UPDATE SET
+                 sha256 = excluded.sha256,
+                 state = 'rolled_back',
+                 updated_at_ms = excluded.updated_at_ms",
+            (&version.version, &version.sha256, &now_ms),
         )?;
         if let Some(previous) = &previous {
             tx.execute(
@@ -439,7 +447,7 @@ impl Store {
             format!("rejected:{reason}")
         };
         self.conn.execute(
-            "UPDATE ota_state SET detail = ?1, updated_at_ms = ?2 WHERE id = 1",
+            "UPDATE ota_state SET state = 'failed', detail = ?1, updated_at_ms = ?2 WHERE id = 1",
             (&detail, &now_ms),
         )?;
         if should_fail {
@@ -462,24 +470,31 @@ impl Store {
         detail: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
         if let Some(version) = attempted {
-            self.conn.execute(
-                "UPDATE ota_releases SET state = 'failed', updated_at_ms = ?1 WHERE version = ?2",
-                (&now_ms, version as i64),
-            )?;
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?5)",
-                (&version, &String::new(), &String::new(), &String::new(), &now_ms),
+            tx.execute(
+                "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
+                 VALUES (?1, '', '', '', 'rolled_back', ?2, ?2)
+                 ON CONFLICT(version) DO UPDATE SET
+                     state = 'rolled_back',
+                     updated_at_ms = excluded.updated_at_ms",
+                (version as i64, &now_ms),
             )?;
         }
         // Promote the previous release back to active and clear previous.
-        self.conn.execute(
+        tx.execute(
+            "UPDATE ota_releases SET state = 'active', updated_at_ms = ?1
+             WHERE version = (SELECT previous_version FROM ota_state WHERE id = 1)
+               AND (SELECT previous_version FROM ota_state WHERE id = 1) IS NOT NULL",
+            [&now_ms],
+        )?;
+        tx.execute(
             "UPDATE ota_state SET active_version = previous_version, active_sha256 = previous_sha256,
                      previous_version = NULL, previous_sha256 = NULL,
                      state = 'rolled_back', detail = ?1, updated_at_ms = ?2 WHERE id = 1",
             (&detail.to_string(), &now_ms),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -642,7 +657,12 @@ mod tests {
         let state = store.state().unwrap();
         assert_eq!(state.state, AgentState::Active);
         assert_eq!(state.active.as_ref().unwrap().version, 2);
-        assert_eq!(state.previous, None);
+        assert_eq!(state.previous.as_ref().unwrap().version, 1); // old active kept as previous
+        let releases = store.releases().unwrap();
+        assert_eq!(releases[0].version, 2);
+        assert_eq!(releases[0].state, "active");
+        assert_eq!(releases[1].version, 1);
+        assert_eq!(releases[1].state, "previous");
 
         store
             .rollback_failed(
@@ -703,11 +723,16 @@ mod tests {
             .record_rejection(5, &"dd".repeat(32), "wrong_target", 2000)
             .unwrap();
         let state = store.state().unwrap();
+        assert_eq!(state.state, AgentState::Failed);
+        assert_eq!(state.active, None);
         assert_eq!(state.failed.as_ref().unwrap().version, 5);
         assert_eq!(
             state.detail,
             "rejected:wrong_target (version 5 newer than floor 0)"
         );
+        let releases = store.releases().unwrap();
+        assert_eq!(releases[0].version, 5);
+        assert_eq!(releases[0].state, "failed");
 
         store
             .record_rejection(4, &"ee".repeat(32), "downgrade", 3000)

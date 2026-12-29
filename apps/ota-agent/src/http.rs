@@ -367,19 +367,19 @@ mod tests {
                     "version": 4,
                     "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
                     "outcome": "rolled_back",
-                    "detail": "rejected:health_check_failed",
+                    "detail": "health_check_failed",
                     "updated_at_ms": 2000,
                 },
                 "releases": [
                     {
                         "version": 4,
                         "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
-                        "state": "failed"
+                        "state": "rolled_back"
                     },
                     {
                         "version": 1,
                         "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
-                        "state": "previous"
+                        "state": "active"
                     }
                 ]
             })
