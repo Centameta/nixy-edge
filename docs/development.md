@@ -41,6 +41,7 @@ bash bench/check-mobile-ui.sh
 bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
+bash bench/check-ota-agent.sh
 bash bench/check-mobile-arm.sh
 ```
 
@@ -264,6 +265,40 @@ cloud revision 2 applied, offline request base 2 rev 3 rejected at cloud
 revision 4, re-request rev 5 applied, stale cloud post ignored, 0 regressions`.
 Like `check-mobile-ui.sh`, it needs `apps/mobile-ui/dist/index.html` built first
 with `(cd apps/mobile-ui && trunk build --locked)`.
+
+`bash bench/check-ota-agent.sh` exercises the signed OTA path end to end with
+`edge-gateway` hosting the bench router, `fleet-server --db <path>
+--ota-trusted-keys bench/fixtures/ota/test-trusted-keys.json
+--heartbeat-timeout-ms 2000 --heartbeat-sweep-ms 200`, and `ota-agent --root
+<path> --state <path> --device-id pi-gateway-01 --target pi-gateway
+--trusted-keys bench/fixtures/ota/test-trusted-keys.json
+--heartbeat-interval-ms 100`. It uses the deterministic fixtures in
+`bench/fixtures/ota/` (test-only seed `test-seed.txt`, public keys in
+`test-trusted-keys.json`, and the `pi-os-v*.nixyota` packages: v1/v2/v5/v7 good
+health, `v2-tampered` one flipped payload byte, `v3-wrong-target` for
+`pi-gateway-02`, `v4-bad-health` exit 1, `v5-other` same version different
+bytes, `v6-slow-health` a 30 s sleep). The check uploads packages with
+`POST /ota/packages` and creates single-device rollouts with
+`POST /ota/rollouts`: v1 installs and activates (`current -> releases/1`,
+`/api/status` active version 1, fleet rollout completed); tampered v2 is
+rejected `400` and never stored; v3 wrong-target is stored for
+`pi-gateway-02`, offered through a rollout with that target, and rejected
+`wrong_target` without downloading chunks (rollout paused); v4 bad-health
+switches and rolls back to v1 (`current -> releases/1`, state `rolled_back`,
+rollout paused); v5 installs; v5-other is rejected `version_conflict`; v6
+slow-health is killed with `kill -9` after `OTA activating version=6`,
+restarted with the same `--root`/`--state`, and must log `OTA recovered
+interrupted update version=6 previous=5` with `current -> releases/5`; replaying
+v1 is rejected `downgrade`; re-delivering v5 is `already_installed`; v7
+installs; and a fleet-server restart with the same `--db` keeps the packages,
+rollouts, and device with active version 7 and agent status
+`active_version=7`, `previous_version=5`. The version-floor rejections are
+driven through the agent's `bench/device/ota` queryable (`op: "begin"`) using
+the `ota-query` example (`cargo build --locked -p ota-agent --example
+ota-query`), because the fleet never offers a version at or below the
+device's reported version. It prints `OTA agent bench passed: v1-v7 lifecycle,
+tamper/wrong-target/downgrade/version-conflict rejected, bad-health rolled
+back, kill -9 activation recovered, restart durable, 0 bypasses`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
