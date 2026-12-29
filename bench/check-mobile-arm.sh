@@ -4,19 +4,19 @@
 # programs run natively. This covers the processor only: there is no Android in
 # it, and so no app limits, Doze, radio, or battery.
 #
-# Needs qemu-user-static and gcc-aarch64-linux-gnu (Debian and Ubuntu names).
+# Needs qemu-user and gcc-aarch64-linux-gnu (Debian and Ubuntu names).
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 target=aarch64-unknown-linux-gnu
 compiler=aarch64-linux-gnu-gcc
-emulator=qemu-aarch64-static
+emulator=qemu-aarch64
 sysroot=/usr/aarch64-linux-gnu
 
 for tool in "$compiler" "$emulator"; do
     if ! command -v "$tool" >/dev/null; then
-        echo "Missing $tool: apt-get install qemu-user-static gcc-aarch64-linux-gnu" >&2
+        echo "Missing $tool: apt-get install qemu-user gcc-aarch64-linux-gnu" >&2
         exit 1
     fi
 done
