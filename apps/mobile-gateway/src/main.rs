@@ -8,6 +8,7 @@
 
 mod config;
 mod http;
+mod ota;
 mod uplink;
 
 #[allow(dead_code)] // Some store query helpers are exercised only by unit tests.
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use http::{ApiState, LocalStatus};
+use ota::OtaState;
 use store::{CommitOutcome, Logger, Store, StoreCaps, StoreError};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
@@ -56,6 +58,9 @@ mod env {
     pub const HISTORY_MAX_BYTES: &str = "NIXY_MOBILE_HISTORY_MAX_BYTES";
     pub const BATCH_MAX: &str = "NIXY_MOBILE_BATCH_MAX";
     pub const UI_DIR: &str = "NIXY_MOBILE_UI_DIR";
+    pub const OTA_TRUSTED_KEYS: &str = "NIXY_MOBILE_OTA_TRUSTED_KEYS";
+    pub const OTA_MAX_BYTES: &str = "NIXY_MOBILE_OTA_MAX_BYTES";
+    pub const OTA_CHUNK_SIZE: &str = "NIXY_MOBILE_OTA_CHUNK_SIZE";
 }
 
 /// Command-line flags accepted by [`parse_config`].
@@ -67,6 +72,9 @@ mod flag {
     pub const HISTORY_MAX_BYTES: &str = "history-max-bytes";
     pub const BATCH_MAX: &str = "batch-max";
     pub const UI_DIR: &str = "ui-dir";
+    pub const OTA_TRUSTED_KEYS: &str = "ota-trusted-keys";
+    pub const OTA_MAX_BYTES: &str = "ota-max-bytes";
+    pub const OTA_CHUNK_SIZE: &str = "ota-chunk-size";
 }
 
 /// Configuration resolved from flags, environment, and built-in defaults.
@@ -91,6 +99,12 @@ pub(crate) struct Config {
     pub batch_max: usize,
     /// Static file directory served for the PWA.
     pub ui_dir: PathBuf,
+    /// OTA trusted-key JSON file; `None` disables OTA.
+    pub ota_trusted_keys: Option<PathBuf>,
+    /// Total cached OTA package-byte cap (`--ota-max-bytes`).
+    pub ota_max_bytes: usize,
+    /// OTA delivery chunk size in bytes (`--ota-chunk-size`, `1..=65536`).
+    pub ota_chunk_size: usize,
     /// Loopback HTTP bind address.
     pub addr: std::net::SocketAddr,
 }
@@ -105,6 +119,9 @@ struct Env {
     history_max_bytes: Option<String>,
     batch_max: Option<String>,
     ui_dir: Option<String>,
+    ota_trusted_keys: Option<String>,
+    ota_max_bytes: Option<String>,
+    ota_chunk_size: Option<String>,
 }
 
 impl Env {
@@ -117,6 +134,9 @@ impl Env {
             history_max_bytes: std::env::var(env::HISTORY_MAX_BYTES).ok(),
             batch_max: std::env::var(env::BATCH_MAX).ok(),
             ui_dir: std::env::var(env::UI_DIR).ok(),
+            ota_trusted_keys: std::env::var(env::OTA_TRUSTED_KEYS).ok(),
+            ota_max_bytes: std::env::var(env::OTA_MAX_BYTES).ok(),
+            ota_chunk_size: std::env::var(env::OTA_CHUNK_SIZE).ok(),
         }
     }
 }
@@ -161,6 +181,9 @@ struct PendingConfig {
     history_max_bytes: Option<usize>,
     batch_max: Option<usize>,
     ui_dir: Option<String>,
+    ota_trusted_keys: Option<String>,
+    ota_max_bytes: Option<usize>,
+    ota_chunk_size: Option<usize>,
     addr: Option<String>,
 }
 
@@ -173,6 +196,9 @@ fn apply_flag(pending: &mut PendingConfig, flag: &str, value: &str) -> Result<()
         flag::HISTORY_MAX_BYTES => pending.history_max_bytes = Some(parse_positive(flag, value)?),
         flag::BATCH_MAX => pending.batch_max = Some(parse_batch_max(flag, value)?),
         flag::UI_DIR => pending.ui_dir = Some(require_non_empty(flag, value)?),
+        flag::OTA_TRUSTED_KEYS => pending.ota_trusted_keys = Some(require_non_empty(flag, value)?),
+        flag::OTA_MAX_BYTES => pending.ota_max_bytes = Some(parse_positive(flag, value)?),
+        flag::OTA_CHUNK_SIZE => pending.ota_chunk_size = Some(parse_chunk_size(flag, value)?),
         _ => return Err(format!("unknown mobile-gateway option: --{flag}")),
     }
     Ok(())
@@ -226,6 +252,25 @@ fn finish_config(pending: PendingConfig, env: &Env) -> Result<Config, String> {
             .or(env.ui_dir.as_deref().filter(|value| !value.is_empty()))
             .unwrap_or(DEFAULT_UI_DIR),
     );
+    let ota_trusted_keys = pending
+        .ota_trusted_keys
+        .as_deref()
+        .or(env
+            .ota_trusted_keys
+            .as_deref()
+            .filter(|value| !value.is_empty()))
+        .map(PathBuf::from);
+    let ota_max_bytes = resolve_cap(
+        pending.ota_max_bytes,
+        env.ota_max_bytes.as_deref(),
+        ota::DEFAULT_OTA_MAX_BYTES,
+        env::OTA_MAX_BYTES,
+    )?;
+    let ota_chunk_size = resolve_chunk_size(
+        pending.ota_chunk_size,
+        env.ota_chunk_size.as_deref(),
+        env::OTA_CHUNK_SIZE,
+    )?;
     let addr_string = pending.addr.as_deref().unwrap_or(DEFAULT_ADDR).to_string();
     let addr = addr_string
         .parse::<std::net::SocketAddr>()
@@ -240,6 +285,9 @@ fn finish_config(pending: PendingConfig, env: &Env) -> Result<Config, String> {
         history_max_bytes,
         batch_max,
         ui_dir,
+        ota_trusted_keys,
+        ota_max_bytes,
+        ota_chunk_size,
         addr,
     })
 }
@@ -274,6 +322,18 @@ fn parse_batch_max(source: &str, value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_chunk_size(source: &str, value: &str) -> Result<usize, String> {
+    let number = parse_positive(source, value)?;
+    if number > ota::MAX_OTA_CHUNK_SIZE {
+        Err(format!(
+            "{source} must be between 1 and {}, got {number}",
+            ota::MAX_OTA_CHUNK_SIZE
+        ))
+    } else {
+        Ok(number)
+    }
+}
+
 fn resolve_cap(
     flag: Option<usize>,
     env: Option<&str>,
@@ -299,6 +359,20 @@ fn resolve_batch_max(
         None => match env.filter(|value| !value.is_empty()) {
             Some(value) => parse_batch_max(env_name, value),
             None => Ok(DEFAULT_BATCH_MAX),
+        },
+    }
+}
+
+fn resolve_chunk_size(
+    flag: Option<usize>,
+    env: Option<&str>,
+    env_name: &str,
+) -> Result<usize, String> {
+    match flag {
+        Some(number) => Ok(number),
+        None => match env.filter(|value| !value.is_empty()) {
+            Some(value) => parse_chunk_size(env_name, value),
+            None => Ok(ota::DEFAULT_OTA_CHUNK_SIZE),
         },
     }
 }
@@ -551,8 +625,8 @@ async fn config_requests(
 }
 
 /// Runs the gateway until the process exits: serves the HTTP API and PWA,
-/// drains the upload and config request queues, ingests telemetry, and caches
-/// config updates.
+/// drains the upload and config request queues, ingests telemetry, caches
+/// config updates, and runs the OTA delivery task.
 async fn run(
     session: zenoh::Session,
     store: SharedStore,
@@ -560,12 +634,15 @@ async fn run(
     addr: SocketAddr,
     ui_dir: PathBuf,
     log: Logger,
+    ota_state: Arc<OtaState>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     http::ensure_loopback(addr)?;
     let telemetry = session.declare_subscriber(NODE_TELEMETRY_KEY).await?;
     let desired = session.declare_subscriber(NODE_CONFIG_KEY).await?;
     let applied = session.declare_subscriber(NODE_CONFIG_APPLIED_KEY).await?;
     let uplink = ZenohUplink::new(&session);
+    let ota_transport = ota::ZenohOtaTransport::new(&session);
+    let ota_wake = ota_state.wake();
     let listener = TcpListener::bind(addr).await?;
     let listen_addr = listener.local_addr()?;
     let local_status = Arc::new(LocalStatus::new());
@@ -576,7 +653,8 @@ async fn run(
         Arc::clone(gateway.uplink_status()),
         Arc::clone(&local_status),
         caps,
-    );
+    )
+    .with_ota(Arc::clone(&ota_state));
     let config_wake = state.config_wake();
     let config_queue = config::ConfigQueue::with_shared(
         Arc::clone(&store),
@@ -596,6 +674,13 @@ async fn run(
         }
         result = telemetry_and_upload(telemetry, uplink, gateway, log.clone(), local_status) => result,
         result = ingest_config_samples(desired, Arc::clone(&store), ConfigKind::Desired, log.clone()) => result,
+        result = ota::run_delivery_task(
+            &ota_transport,
+            Arc::clone(&store),
+            Arc::clone(&ota_state),
+            log.clone(),
+            ota_wake,
+        ) => result,
         result = ingest_config_samples(applied, store, ConfigKind::Applied, log) => result,
         result = config_requests(&session, config_queue, config_wake) => result,
     }
@@ -616,6 +701,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Resolve the PWA directory before touching the store or Zenoh so a
     // missing index.html fails startup immediately with the resolved path.
     let ui_dir = http::resolve_ui_dir(&config.ui_dir)?;
+    let trust_store = match config.ota_trusted_keys.as_deref() {
+        Some(path) => Some(ota::load_trust_store(path)?),
+        None => None,
+    };
+    let ota_state = Arc::new(OtaState::new(
+        trust_store,
+        config.ota_max_bytes,
+        config.ota_chunk_size,
+    ));
     let log: Logger = Arc::new(|line| eprintln!("{line}"));
     let store = Store::open(
         &config.store_path,
@@ -630,7 +724,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     .await?;
     let store: SharedStore = Arc::new(Mutex::new(store));
     let session = zenoh::open(zenoh::Config::from_env()?).await?;
-    run(session, store, config.batch_max, config.addr, ui_dir, log).await
+    run(
+        session,
+        store,
+        config.batch_max,
+        config.addr,
+        ui_dir,
+        log,
+        ota_state,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1149,5 +1252,108 @@ mod tests {
             )
             .await
             .expect("commit")
+    }
+
+    #[test]
+    fn ota_defaults_are_disabled_with_documented_caps() {
+        let config = parse_config(args(&[]), &env()).expect("defaults parse");
+        assert_eq!(config.ota_trusted_keys, None);
+        assert_eq!(config.ota_max_bytes, 67_108_864);
+        assert_eq!(config.ota_chunk_size, 16_384);
+        assert_eq!(config.ota_max_bytes, ota::DEFAULT_OTA_MAX_BYTES);
+        assert_eq!(config.ota_chunk_size, ota::DEFAULT_OTA_CHUNK_SIZE);
+    }
+
+    #[test]
+    fn ota_flags_env_and_bounds_parse() {
+        let mut env_values = env();
+        env_values.ota_trusted_keys = Some("env-keys.json".to_string());
+        env_values.ota_max_bytes = Some("2048".to_string());
+        env_values.ota_chunk_size = Some("4096".to_string());
+        let config = parse_config(args(&[]), &env_values).expect("env parses");
+        assert_eq!(
+            config.ota_trusted_keys,
+            Some(PathBuf::from("env-keys.json"))
+        );
+        assert_eq!(config.ota_max_bytes, 2048);
+        assert_eq!(config.ota_chunk_size, 4096);
+
+        // Flags win over environment, including invalid environment values.
+        let mut bad_env = env_values.clone();
+        bad_env.ota_max_bytes = Some("not-a-number".to_string());
+        bad_env.ota_chunk_size = Some("65537".to_string());
+        let config = parse_config(
+            args(&[
+                "--ota-trusted-keys",
+                "flag-keys.json",
+                "--ota-max-bytes",
+                "4096",
+                "--ota-chunk-size=8192",
+            ]),
+            &bad_env,
+        )
+        .expect("flags parse");
+        assert_eq!(
+            config.ota_trusted_keys,
+            Some(PathBuf::from("flag-keys.json"))
+        );
+        assert_eq!(config.ota_max_bytes, 4096);
+        assert_eq!(config.ota_chunk_size, 8192);
+
+        let config = parse_config(
+            args(&[
+                "--ota-trusted-keys=inline.json",
+                "--ota-max-bytes=1",
+                "--ota-chunk-size=1",
+            ]),
+            &env(),
+        )
+        .expect("inline parses");
+        assert_eq!(config.ota_trusted_keys, Some(PathBuf::from("inline.json")));
+        assert_eq!(config.ota_max_bytes, 1);
+        assert_eq!(config.ota_chunk_size, 1);
+        assert_eq!(
+            parse_config(args(&["--ota-chunk-size", "65536"]), &env())
+                .expect("max chunk")
+                .ota_chunk_size,
+            65536
+        );
+
+        for bad in [
+            args(&["--ota-chunk-size", "0"]),
+            args(&["--ota-chunk-size", "65537"]),
+            args(&["--ota-chunk-size", "abc"]),
+            args(&["--ota-max-bytes", "0"]),
+            args(&["--ota-max-bytes", "-1"]),
+            args(&["--ota-max-bytes", "abc"]),
+            args(&["--ota-trusted-keys", ""]),
+            args(&["--ota-trusted-keys="]),
+        ] {
+            assert!(parse_config(bad, &env()).is_err());
+        }
+        for (max_bytes, chunk_size) in [
+            ("0", "1"),
+            ("1", "0"),
+            ("1", "65537"),
+            ("1", "abc"),
+            ("x", "1"),
+        ] {
+            let mut invalid_env = env();
+            invalid_env.ota_max_bytes = Some(max_bytes.to_string());
+            invalid_env.ota_chunk_size = Some(chunk_size.to_string());
+            assert!(
+                parse_config(args(&[]), &invalid_env).is_err(),
+                "env max_bytes={max_bytes} chunk_size={chunk_size}"
+            );
+        }
+
+        let mut empty_env = env();
+        empty_env.ota_trusted_keys = Some(String::new());
+        empty_env.ota_max_bytes = Some(String::new());
+        empty_env.ota_chunk_size = Some(String::new());
+        let config = parse_config(args(&[]), &empty_env).expect("empty env unset");
+        assert_eq!(config.ota_trusted_keys, None);
+        assert_eq!(config.ota_max_bytes, ota::DEFAULT_OTA_MAX_BYTES);
+        assert_eq!(config.ota_chunk_size, ota::DEFAULT_OTA_CHUNK_SIZE);
     }
 }

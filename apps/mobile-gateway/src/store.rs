@@ -6,9 +6,13 @@
 //!   by the source-assigned 16-byte `node_id`/`record_id` pair
 //!   (`UNIQUE (node_id, record_id)`);
 //! * `config_requests` — queued config requests and their terminal state;
-//! * `config_state` — the latest known desired and applied config per node.
+//! * `config_state` — the latest known desired and applied config per node;
+//! * `ota_packages` — cached verified `NIXYOTA1` package bytes (schema v2);
+//! * `ota_deliveries` — mobile-assisted deliveries and fleet report state
+//!   (schema v2).
 //!
-//! Schema version 1 is recorded in `PRAGMA user_version`. A pending row cap
+//! Schema version 2 is recorded in `PRAGMA user_version`. Opening a v1 store
+//! creates the OTA tables in place and preserves every existing row. A pending row cap
 //! and payload-byte cap evict the oldest pending rows by `seq` in the same
 //! transaction as a new insert; acked rows stay as bounded local history
 //! trimmed by their own row and byte caps. At startup the store trims history
@@ -27,7 +31,7 @@ use turso::{Builder, Connection, Database};
 use wire_protocol::{NodeId, Reading, RecordId};
 
 /// Schema version recorded in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Default cap on pending rows (`--store-max-rows`).
 pub const DEFAULT_STORE_MAX_ROWS: usize = 10_000;
@@ -76,6 +80,33 @@ CREATE TABLE IF NOT EXISTS config_state (
     applied_revision    INTEGER,
     applied_interval_ms INTEGER,
     updated_at_ms       INTEGER NOT NULL
+)";
+
+/// Schema version 2 OTA tables exactly as specified by plan §4.6.1.
+const CREATE_OTA_SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS ota_packages (
+    sha256       TEXT    PRIMARY KEY CHECK (length(sha256) = 64),
+    kind         TEXT    NOT NULL,
+    target       TEXT    NOT NULL,
+    version      INTEGER NOT NULL CHECK (version > 0),
+    label        TEXT    NOT NULL,
+    size         INTEGER NOT NULL CHECK (size > 0),
+    package      BLOB    NOT NULL,
+    stored_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ota_deliveries (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id      TEXT    NOT NULL,
+    sha256         TEXT    NOT NULL,
+    version        INTEGER NOT NULL CHECK (version > 0),
+    state          TEXT    NOT NULL CHECK (state IN ('pending','installed','rolled_back','failed')),
+    detail         TEXT    NOT NULL,
+    active_version INTEGER,
+    active_sha256  TEXT,
+    created_at_ms  INTEGER NOT NULL,
+    updated_at_ms  INTEGER NOT NULL,
+    reported_at_ms INTEGER,
+    UNIQUE (device_id, sha256)
 )";
 
 /// Capacity caps enforced by a [`Store`].
@@ -246,6 +277,160 @@ pub struct ConfigStateRow {
     /// any.
     pub applied_interval_ms: Option<i64>,
     /// When this row was last updated, in Unix milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Metadata for one cached `ota_packages` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaPackageMeta {
+    /// SHA-256 of the full `NIXYOTA1` package bytes (64 lowercase hex).
+    pub sha256: String,
+    /// Package kind (`pi-os` or `stm32-node`).
+    pub kind: String,
+    /// Package target.
+    pub target: String,
+    /// Monotonic release version.
+    pub version: u32,
+    /// Human-readable label.
+    pub label: String,
+    /// Package byte length.
+    pub size: u64,
+    /// When the package was cached, in Unix milliseconds.
+    pub stored_at_ms: i64,
+}
+
+/// One cached `ota_packages` row including the raw package bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaPackageRow {
+    /// Metadata columns.
+    pub meta: OtaPackageMeta,
+    /// Raw `NIXYOTA1` package bytes.
+    pub package: Vec<u8>,
+}
+
+/// Verified package fields and bytes to insert into `ota_packages`.
+#[derive(Debug, Clone, Copy)]
+pub struct OtaPackageUpload<'a> {
+    /// SHA-256 of the full package bytes (64 lowercase hex).
+    pub sha256: &'a str,
+    /// Package kind (`pi-os` or `stm32-node`).
+    pub kind: &'a str,
+    /// Package target.
+    pub target: &'a str,
+    /// Monotonic release version.
+    pub version: u32,
+    /// Human-readable label.
+    pub label: &'a str,
+    /// Raw `NIXYOTA1` package bytes.
+    pub package: &'a [u8],
+    /// When the package is cached, in Unix milliseconds.
+    pub stored_at_ms: i64,
+}
+
+/// Outcome of [`Store::store_ota_package`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaPackageOutcome {
+    /// Inserted as a new row; `evicted` lists the oldest unreferenced package
+    /// hashes deleted to stay within the cap.
+    Stored {
+        /// SHA-256 hashes of packages evicted in eviction order.
+        evicted: Vec<String>,
+    },
+    /// A row with the same sha256 already existed and was kept unchanged.
+    Duplicate {
+        /// Metadata of the original row.
+        meta: OtaPackageMeta,
+    },
+    /// The package did not fit even after evicting every unreferenced
+    /// package; nothing was changed.
+    StoreFull {
+        /// Size of the rejected package in bytes.
+        size: usize,
+        /// Configured total package-byte cap.
+        max_bytes: usize,
+    },
+}
+
+/// Lifecycle state of an `ota_deliveries` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaDeliveryState {
+    /// Queued locally and waiting for the Pi's commit reply.
+    Pending,
+    /// The Pi committed the package and it is active.
+    Installed,
+    /// The Pi's health check failed and the previous release was restored.
+    RolledBack,
+    /// The Pi rejected the package or the delivery failed.
+    Failed,
+}
+
+impl OtaDeliveryState {
+    /// Returns the state string stored in `ota_deliveries.state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Installed => "installed",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a stored state string.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "installed" => Some(Self::Installed),
+            "rolled_back" => Some(Self::RolledBack),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for installed, rolled_back, and failed.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// One `ota_deliveries` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaDeliveryRow {
+    /// Row identifier, increasing in insertion order.
+    pub id: i64,
+    /// Target device id.
+    pub device_id: String,
+    /// SHA-256 of the package being delivered.
+    pub sha256: String,
+    /// Package version from the cached package metadata.
+    pub version: u32,
+    /// Delivery lifecycle state.
+    pub state: OtaDeliveryState,
+    /// Reply detail or failure reason; empty while pending.
+    pub detail: String,
+    /// Active version reported by the Pi, if any.
+    pub active_version: Option<u32>,
+    /// Active package sha256 reported by the Pi, if any.
+    pub active_sha256: Option<String>,
+    /// When the delivery was queued, in Unix milliseconds.
+    pub created_at_ms: i64,
+    /// When the delivery last changed state, in Unix milliseconds.
+    pub updated_at_ms: i64,
+    /// When the fleet server accepted `delivery_ack`, or `None`.
+    pub reported_at_ms: Option<i64>,
+}
+
+/// Terminal fields recorded by [`Store::finish_ota_delivery`].
+#[derive(Debug, Clone, Copy)]
+pub struct OtaDeliveryUpdate<'a> {
+    /// Terminal state from the Pi's reply.
+    pub state: OtaDeliveryState,
+    /// Reply detail or failure reason.
+    pub detail: &'a str,
+    /// Active version reported by the Pi.
+    pub active_version: Option<u32>,
+    /// Active package sha256 reported by the Pi.
+    pub active_sha256: Option<&'a str>,
+    /// When the terminal state was recorded, in Unix milliseconds.
     pub updated_at_ms: i64,
 }
 
@@ -476,6 +661,12 @@ impl Store {
             .execute_batch(CREATE_SCHEMA_SQL)
             .await
             .map_err(|source| self.sqlite_error(source))?;
+        if version < 2 {
+            self.conn
+                .execute_batch(CREATE_OTA_SCHEMA_SQL)
+                .await
+                .map_err(|source| self.sqlite_error(source))?;
+        }
         if version < SCHEMA_VERSION {
             self.conn
                 .execute(format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
@@ -1298,6 +1489,361 @@ impl Store {
         config_state_for_conn(&self.conn, &self.path, node_id).await
     }
 
+    /// Caches a verified `NIXYOTA1` package under the total package-byte cap.
+    ///
+    /// A duplicate sha256 keeps the original row unchanged and returns
+    /// [`OtaPackageOutcome::Duplicate`]. When inserting would push the total
+    /// cached bytes past `max_bytes`, the oldest packages by `stored_at_ms`
+    /// that have no `pending` delivery are deleted in the same transaction and
+    /// returned in eviction order; each eviction is logged as
+    /// `Evicted cached OTA package sha256=<hex> (ota max_bytes=<n>)` after the
+    /// commit. If the package still does not fit, the transaction is rolled
+    /// back and [`OtaPackageOutcome::StoreFull`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction fails or
+    /// [`StoreError::CorruptRow`] when a stored column cannot be decoded.
+    pub async fn store_ota_package(
+        &mut self,
+        upload: &OtaPackageUpload<'_>,
+        max_bytes: usize,
+    ) -> Result<OtaPackageOutcome, StoreError> {
+        let path = &self.path;
+        let tx = self
+            .conn
+            .transaction()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        if let Some(meta) = ota_package_meta_conn(&tx, path, upload.sha256).await? {
+            tx.commit()
+                .await
+                .map_err(|source| sqlite_error(path, source))?;
+            return Ok(OtaPackageOutcome::Duplicate { meta });
+        }
+        let total = ota_total_bytes_conn(&tx, path).await?;
+        let new_size = i64::try_from(upload.package.len()).unwrap_or(i64::MAX);
+        let max = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let mut evicted = Vec::new();
+        if total.saturating_add(new_size) > max {
+            let candidates = ota_evictable_packages_conn(&tx, path).await?;
+            let mut projected = total;
+            for (sha256, size) in candidates {
+                if projected.saturating_add(new_size) <= max {
+                    break;
+                }
+                tx.execute(
+                    "DELETE FROM ota_packages WHERE sha256 = ?1",
+                    (sha256.clone(),),
+                )
+                .await
+                .map_err(|source| sqlite_error(path, source))?;
+                projected = projected.saturating_sub(size);
+                evicted.push(sha256);
+            }
+            if projected.saturating_add(new_size) > max {
+                tx.rollback()
+                    .await
+                    .map_err(|source| sqlite_error(path, source))?;
+                return Ok(OtaPackageOutcome::StoreFull {
+                    size: upload.package.len(),
+                    max_bytes,
+                });
+            }
+        }
+        let size = i64::try_from(upload.package.len()).map_err(|_| StoreError::CorruptRow {
+            path: path.clone(),
+            column: "size",
+        })?;
+        tx.execute(
+            "INSERT INTO ota_packages \
+             (sha256, kind, target, version, label, size, package, stored_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                upload.sha256.to_string(),
+                upload.kind.to_string(),
+                upload.target.to_string(),
+                i64::from(upload.version),
+                upload.label.to_string(),
+                size,
+                upload.package.to_vec(),
+                upload.stored_at_ms,
+            ),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+        tx.commit()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        for sha256 in &evicted {
+            (self.log)(&format!(
+                "Evicted cached OTA package sha256={sha256} (ota max_bytes={max_bytes})"
+            ));
+        }
+        Ok(OtaPackageOutcome::Stored { evicted })
+    }
+
+    /// Returns metadata for every cached package ordered by
+    /// `(stored_at_ms, sha256)`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or value.
+    pub async fn ota_packages(&self) -> Result<Vec<OtaPackageMeta>, StoreError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT sha256, kind, target, version, label, size, stored_at_ms \
+                 FROM ota_packages ORDER BY stored_at_ms, sha256",
+                (),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        {
+            out.push(decode_ota_package_meta(&row, &self.path)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns one cached package with its raw bytes, or `None` when unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or value.
+    pub async fn ota_package(&self, sha256: &str) -> Result<Option<OtaPackageRow>, StoreError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT sha256, kind, target, version, label, size, stored_at_ms, package \
+                 FROM ota_packages WHERE sha256 = ?1",
+                (sha256.to_string(),),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        else {
+            return Ok(None);
+        };
+        let meta = decode_ota_package_meta(&row, &self.path)?;
+        let package = blob(&row, 7, &self.path, "package")?;
+        Ok(Some(OtaPackageRow { meta, package }))
+    }
+
+    /// Inserts a `pending` delivery for `(device_id, sha256)`, or returns the
+    /// existing row unchanged.
+    ///
+    /// Returns `(row, created)` where `created` is `true` only when a new
+    /// `pending` row was inserted. The `UNIQUE (device_id, sha256)` constraint
+    /// makes the insert idempotent across retries and restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction fails or
+    /// [`StoreError::CorruptRow`] when the inserted row cannot be read.
+    pub async fn insert_ota_delivery(
+        &mut self,
+        device_id: &str,
+        sha256: &str,
+        version: u32,
+        now_ms: i64,
+    ) -> Result<(OtaDeliveryRow, bool), StoreError> {
+        let path = &self.path;
+        let tx = self
+            .conn
+            .transaction()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO ota_deliveries \
+                 (device_id, sha256, version, state, detail, active_version, active_sha256, \
+                  created_at_ms, updated_at_ms, reported_at_ms) \
+                 VALUES (?1, ?2, ?3, 'pending', '', NULL, NULL, ?4, ?4, NULL)",
+                (
+                    device_id.to_string(),
+                    sha256.to_string(),
+                    i64::from(version),
+                    now_ms,
+                ),
+            )
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        let row = ota_delivery_by_pair_conn(&tx, path, device_id, sha256)
+            .await?
+            .ok_or_else(|| StoreError::CorruptRow {
+                path: path.clone(),
+                column: "ota_deliveries",
+            })?;
+        tx.commit()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        Ok((row, inserted > 0))
+    }
+
+    /// Returns every delivery row ordered by `id`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or value.
+    pub async fn ota_deliveries(&self) -> Result<Vec<OtaDeliveryRow>, StoreError> {
+        self.query_ota_deliveries(
+            "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+             created_at_ms, updated_at_ms, reported_at_ms \
+             FROM ota_deliveries ORDER BY id",
+        )
+        .await
+    }
+
+    /// Returns the oldest `pending` delivery row, or `None` when none is
+    /// pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or value.
+    pub async fn next_pending_ota_delivery(&self) -> Result<Option<OtaDeliveryRow>, StoreError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+                 created_at_ms, updated_at_ms, reported_at_ms \
+                 FROM ota_deliveries WHERE state = 'pending' ORDER BY id LIMIT 1",
+                (),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_ota_delivery(&row, &self.path)?))
+    }
+
+    /// Returns terminal deliveries not yet accepted by the fleet server,
+    /// ordered by `id`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails or
+    /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
+    /// or value.
+    pub async fn unreported_ota_deliveries(&self) -> Result<Vec<OtaDeliveryRow>, StoreError> {
+        self.query_ota_deliveries(
+            "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+             created_at_ms, updated_at_ms, reported_at_ms \
+             FROM ota_deliveries \
+             WHERE state != 'pending' AND reported_at_ms IS NULL ORDER BY id",
+        )
+        .await
+    }
+
+    /// Records the terminal state from the Pi's commit (or `have`/rejected
+    /// `begin`) reply on a `pending` delivery row.
+    ///
+    /// Only rows still `pending` are updated: a terminal state is immutable,
+    /// so a repeated call returns the existing row unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction fails or
+    /// [`StoreError::CorruptRow`] when the row cannot be read.
+    pub async fn finish_ota_delivery(
+        &mut self,
+        id: i64,
+        update: &OtaDeliveryUpdate<'_>,
+    ) -> Result<OtaDeliveryRow, StoreError> {
+        let path = &self.path;
+        let tx = self
+            .conn
+            .transaction()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        tx.execute(
+            "UPDATE ota_deliveries \
+             SET state = ?1, detail = ?2, active_version = ?3, active_sha256 = ?4, updated_at_ms = ?5 \
+             WHERE id = ?6 AND state = 'pending'",
+            (
+                update.state.as_str().to_string(),
+                update.detail.to_string(),
+                update.active_version.map(i64::from),
+                update.active_sha256.map(str::to_string),
+                update.updated_at_ms,
+                id,
+            ),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+        let row = ota_delivery_by_id_conn(&tx, path, id)
+            .await?
+            .ok_or_else(|| StoreError::CorruptRow {
+                path: path.clone(),
+                column: "ota_deliveries",
+            })?;
+        tx.commit()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        Ok(row)
+    }
+
+    /// Marks a terminal delivery reported once the fleet server accepts
+    /// `delivery_ack`; the first `reported_at_ms` wins and the call returns
+    /// `false` when the row was already reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the update fails.
+    pub async fn mark_ota_delivery_reported(
+        &mut self,
+        id: i64,
+        reported_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE ota_deliveries SET reported_at_ms = ?1 \
+                 WHERE id = ?2 AND reported_at_ms IS NULL",
+                (reported_at_ms, id),
+            )
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        Ok(updated > 0)
+    }
+
+    async fn query_ota_deliveries(&self, sql: &str) -> Result<Vec<OtaDeliveryRow>, StoreError> {
+        let mut rows = self
+            .conn
+            .query(sql, ())
+            .await
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|source| self.sqlite_error(source))?
+        {
+            out.push(decode_ota_delivery(&row, &self.path)?);
+        }
+        Ok(out)
+    }
+
     async fn query_records(&self, sql: &str) -> Result<Vec<RecordRow>, StoreError> {
         let mut rows = self
             .conn
@@ -1708,6 +2254,178 @@ async fn evict_oldest_acked_for_bytes(
     Ok((rows_trimmed, bytes))
 }
 
+async fn ota_package_meta_conn(
+    conn: &Connection,
+    path: &Path,
+    sha256: &str,
+) -> Result<Option<OtaPackageMeta>, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT sha256, kind, target, version, label, size, stored_at_ms \
+             FROM ota_packages WHERE sha256 = ?1",
+            (sha256.to_string(),),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|source| sqlite_error(path, source))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_ota_package_meta(&row, path)?))
+}
+
+async fn ota_total_bytes_conn(conn: &Connection, path: &Path) -> Result<i64, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(SUM(length(package)), 0) FROM ota_packages",
+            (),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let Some(row) = row else {
+        return Err(StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column: "ota_bytes",
+        });
+    };
+    integer(&row, 0, path, "ota_bytes")
+}
+
+async fn ota_evictable_packages_conn(
+    conn: &Connection,
+    path: &Path,
+) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT sha256, length(package) FROM ota_packages \
+             WHERE sha256 NOT IN (SELECT sha256 FROM ota_deliveries WHERE state = 'pending') \
+             ORDER BY stored_at_ms, sha256",
+            (),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|source| sqlite_error(path, source))?
+    {
+        out.push((
+            text(&row, 0, path, "sha256")?,
+            integer(&row, 1, path, "size")?,
+        ));
+    }
+    Ok(out)
+}
+
+async fn ota_delivery_by_id_conn(
+    conn: &Connection,
+    path: &Path,
+    id: i64,
+) -> Result<Option<OtaDeliveryRow>, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+             created_at_ms, updated_at_ms, reported_at_ms \
+             FROM ota_deliveries WHERE id = ?1",
+            (id,),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|source| sqlite_error(path, source))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_ota_delivery(&row, path)?))
+}
+
+async fn ota_delivery_by_pair_conn(
+    conn: &Connection,
+    path: &Path,
+    device_id: &str,
+    sha256: &str,
+) -> Result<Option<OtaDeliveryRow>, StoreError> {
+    let mut rows = conn
+        .query(
+            "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+             created_at_ms, updated_at_ms, reported_at_ms \
+             FROM ota_deliveries WHERE device_id = ?1 AND sha256 = ?2",
+            (device_id.to_string(), sha256.to_string()),
+        )
+        .await
+        .map_err(|source| sqlite_error(path, source))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|source| sqlite_error(path, source))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_ota_delivery(&row, path)?))
+}
+
+fn decode_ota_package_meta(row: &turso::Row, path: &Path) -> Result<OtaPackageMeta, StoreError> {
+    let version = integer(row, 3, path, "version")?;
+    let size = integer(row, 5, path, "size")?;
+    Ok(OtaPackageMeta {
+        sha256: text(row, 0, path, "sha256")?,
+        kind: text(row, 1, path, "kind")?,
+        target: text(row, 2, path, "target")?,
+        version: u32::try_from(version).map_err(|_| StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column: "version",
+        })?,
+        label: text(row, 4, path, "label")?,
+        size: u64::try_from(size).map_err(|_| StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column: "size",
+        })?,
+        stored_at_ms: integer(row, 6, path, "stored_at_ms")?,
+    })
+}
+
+fn decode_ota_delivery(row: &turso::Row, path: &Path) -> Result<OtaDeliveryRow, StoreError> {
+    let state_text = text(row, 4, path, "state")?;
+    let state = OtaDeliveryState::parse(&state_text).ok_or_else(|| StoreError::CorruptRow {
+        path: path.to_path_buf(),
+        column: "state",
+    })?;
+    let version = integer(row, 3, path, "version")?;
+    let active_version = match optional_integer(row, 6, path, "active_version")? {
+        Some(value) => Some(u32::try_from(value).map_err(|_| StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column: "active_version",
+        })?),
+        None => None,
+    };
+    Ok(OtaDeliveryRow {
+        id: integer(row, 0, path, "id")?,
+        device_id: text(row, 1, path, "device_id")?,
+        sha256: text(row, 2, path, "sha256")?,
+        version: u32::try_from(version).map_err(|_| StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column: "version",
+        })?,
+        state,
+        detail: text(row, 5, path, "detail")?,
+        active_version,
+        active_sha256: optional_text(row, 7, path, "active_sha256")?,
+        created_at_ms: integer(row, 8, path, "created_at_ms")?,
+        updated_at_ms: integer(row, 9, path, "updated_at_ms")?,
+        reported_at_ms: optional_integer(row, 10, path, "reported_at_ms")?,
+    })
+}
+
 fn decode_record_row(row: &turso::Row, path: &Path) -> Result<RecordRow, StoreError> {
     let temperature = integer(row, 4, path, "temperature_centi_c")?;
     Ok(RecordRow {
@@ -1791,6 +2509,28 @@ fn blob(
     value
         .as_blob()
         .cloned()
+        .ok_or_else(|| StoreError::CorruptRow {
+            path: path.to_path_buf(),
+            column,
+        })
+}
+
+fn optional_text(
+    row: &turso::Row,
+    index: usize,
+    path: &Path,
+    column: &'static str,
+) -> Result<Option<String>, StoreError> {
+    let value = row
+        .get_value(index)
+        .map_err(|source| sqlite_error(path, source))?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_text()
+        .cloned()
+        .map(Some)
         .ok_or_else(|| StoreError::CorruptRow {
             path: path.to_path_buf(),
             column,
@@ -1929,11 +2669,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_creates_schema_version_one_and_rejects_newer_schema() {
+    async fn open_creates_schema_version_two_and_rejects_newer_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.db");
         let store = open_store(&path, StoreCaps::default()).await;
-        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(SCHEMA_VERSION, 2);
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
         assert_eq!(store.path(), path.as_path());
         assert_eq!(store.caps(), StoreCaps::default());
@@ -1954,7 +2694,7 @@ mod tests {
                 .await
                 .unwrap();
             let conn = db.connect().unwrap();
-            conn.execute("PRAGMA user_version = 2", ()).await.unwrap();
+            conn.execute("PRAGMA user_version = 3", ()).await.unwrap();
         }
         let error = Store::open(&path, StoreCaps::default(), silent_logger())
             .await
@@ -1962,7 +2702,7 @@ mod tests {
             .expect("newer schema rejected");
         let message = error.to_string();
         assert!(
-            message.contains("schema version 2") && message.contains("supported version 1"),
+            message.contains("schema version 3") && message.contains("supported version 2"),
             "error was: {message}"
         );
         assert!(
@@ -3194,5 +3934,341 @@ mod tests {
         lines.lock().unwrap().clear();
         assert_eq!(store.trim_history().await.unwrap(), (0, 0));
         assert!(lines.lock().unwrap().is_empty());
+    }
+
+    fn ota_sha(byte: char) -> String {
+        std::iter::repeat_n(byte, 64).collect()
+    }
+
+    fn ota_upload<'a>(sha: &'a str, package: &'a [u8], stored_at_ms: i64) -> OtaPackageUpload<'a> {
+        OtaPackageUpload {
+            sha256: sha,
+            kind: "pi-os",
+            target: "pi-gateway",
+            version: 1,
+            label: "0.3.0",
+            package,
+            stored_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_store_to_v2_preserving_records_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        {
+            let db = Builder::new_local(path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute_batch(CREATE_SCHEMA_SQL).await.unwrap();
+            conn.execute("PRAGMA user_version = 1", ()).await.unwrap();
+            conn.execute(
+                "INSERT INTO records (node_id, record_id, payload, temperature_centi_c, received_at_ms, committed_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    NODE.to_vec(),
+                    record(1).to_vec(),
+                    b"v1-frame".to_vec(),
+                    2100,
+                    1_000,
+                    1_100,
+                ),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO config_requests (node_id, base_revision, revision, interval_ms, state, detail, created_at_ms, updated_at_ms) \
+                 VALUES (?1, 1, 2, 500, 'accepted', 'applied', 1_200, 1_300)",
+                (NODE.to_vec(),),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO config_state (node_id, desired_revision, desired_interval_ms, applied_revision, applied_interval_ms, updated_at_ms) \
+                 VALUES (?1, 2, 500, 2, 500, 1_400)",
+                (NODE.to_vec(),),
+            )
+            .await
+            .unwrap();
+        }
+
+        let store = open_store(&path, StoreCaps::default()).await;
+        assert_eq!(store.schema_version().await.unwrap(), 2);
+        let pending = store.pending_rows().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].payload, b"v1-frame");
+        assert_eq!(pending[0].temperature_centi_c, 2100);
+        let requests = store.config_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].revision, 2);
+        assert_eq!(requests[0].state, ConfigRequestState::Accepted);
+        let state = store.config_state().await.unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].desired_revision, Some(2));
+        assert_eq!(state[0].applied_interval_ms, Some(500));
+        assert!(store.ota_packages().await.unwrap().is_empty());
+        assert!(store.ota_deliveries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ota_package_store_cap_eviction_duplicate_and_store_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let (logger, lines) = recording_logger();
+        let mut store = Store::open(&path, StoreCaps::default(), logger)
+            .await
+            .unwrap();
+        let sha1 = ota_sha('1');
+        let sha2 = ota_sha('2');
+        let sha3 = ota_sha('3');
+        let sha4 = ota_sha('4');
+        let payload = [7u8; 100];
+        let max_bytes = 200;
+
+        assert_eq!(
+            store
+                .store_ota_package(&ota_upload(&sha1, &payload, 100), max_bytes)
+                .await
+                .unwrap(),
+            OtaPackageOutcome::Stored { evicted: vec![] }
+        );
+        assert_eq!(
+            store
+                .store_ota_package(&ota_upload(&sha2, &payload, 200), max_bytes)
+                .await
+                .unwrap(),
+            OtaPackageOutcome::Stored { evicted: vec![] }
+        );
+        // Duplicate keeps the original row and its stored_at_ms.
+        let duplicate = store
+            .store_ota_package(&ota_upload(&sha1, &payload, 999), max_bytes)
+            .await
+            .unwrap();
+        match duplicate {
+            OtaPackageOutcome::Duplicate { meta } => {
+                assert_eq!(meta.sha256, sha1);
+                assert_eq!(meta.stored_at_ms, 100);
+            }
+            other => panic!("expected duplicate, got {other:?}"),
+        }
+        assert_eq!(store.ota_packages().await.unwrap().len(), 2);
+
+        // A pending delivery protects sha1; storing sha3 evicts unreferenced
+        // sha2 (the oldest unreferenced package).
+        let (delivery, created) = store
+            .insert_ota_delivery("pi-gateway-01", &sha1, 1, 1_000)
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(delivery.state, OtaDeliveryState::Pending);
+        lines.lock().unwrap().clear();
+        assert_eq!(
+            store
+                .store_ota_package(&ota_upload(&sha3, &payload, 300), max_bytes)
+                .await
+                .unwrap(),
+            OtaPackageOutcome::Stored {
+                evicted: vec![sha2.clone()]
+            }
+        );
+        assert_eq!(
+            lines.lock().unwrap().clone(),
+            vec![format!(
+                "Evicted cached OTA package sha256={sha2} (ota max_bytes={max_bytes})"
+            )]
+        );
+        let metas = store.ota_packages().await.unwrap();
+        assert_eq!(
+            metas
+                .iter()
+                .map(|meta| meta.sha256.clone())
+                .collect::<Vec<_>>(),
+            vec![sha1.clone(), sha3.clone()]
+        );
+        assert_eq!(metas[0].version, 1);
+        assert_eq!(metas[0].size, 100);
+        assert_eq!(metas[0].kind, "pi-os");
+        assert_eq!(metas[0].target, "pi-gateway");
+        assert_eq!(metas[0].label, "0.3.0");
+
+        // Both cached packages now have pending deliveries: nothing is
+        // evictable, so a fourth package is rejected and nothing changes.
+        store
+            .insert_ota_delivery("pi-gateway-01", &sha3, 1, 1_001)
+            .await
+            .unwrap();
+        lines.lock().unwrap().clear();
+        assert_eq!(
+            store
+                .store_ota_package(&ota_upload(&sha4, &payload, 400), max_bytes)
+                .await
+                .unwrap(),
+            OtaPackageOutcome::StoreFull {
+                size: 100,
+                max_bytes
+            }
+        );
+        assert!(lines.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .ota_packages()
+                .await
+                .unwrap()
+                .iter()
+                .map(|meta| meta.sha256.clone())
+                .collect::<Vec<_>>(),
+            vec![sha1.clone(), sha3]
+        );
+        assert!(store.ota_package(&sha4).await.unwrap().is_none());
+        assert_eq!(store.ota_package(&sha2).await.unwrap(), None);
+        let row = store.ota_package(&sha1).await.unwrap().unwrap();
+        assert_eq!(row.package, payload);
+    }
+
+    #[tokio::test]
+    async fn ota_delivery_insert_idempotent_terminal_and_report_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let sha1 = ota_sha('a');
+        let sha2 = ota_sha('b');
+        let (first_id, second_id);
+        {
+            let mut store = open_store(&path, StoreCaps::default()).await;
+            let (first, created) = store
+                .insert_ota_delivery("pi-gateway-01", &sha1, 2, 1_000)
+                .await
+                .unwrap();
+            assert!(created);
+            assert_eq!(first.state, OtaDeliveryState::Pending);
+            assert_eq!(first.detail, "");
+            assert_eq!(first.active_version, None);
+            assert_eq!(first.active_sha256, None);
+            assert_eq!(first.created_at_ms, 1_000);
+            assert_eq!(first.updated_at_ms, 1_000);
+            assert_eq!(first.reported_at_ms, None);
+            first_id = first.id;
+
+            // Same (device_id, sha256) returns the existing row unchanged.
+            let (again, created) = store
+                .insert_ota_delivery("pi-gateway-01", &sha1, 2, 2_000)
+                .await
+                .unwrap();
+            assert!(!created);
+            assert_eq!(again, first);
+            // A different device gets its own row.
+            let (other, created) = store
+                .insert_ota_delivery("pi-gateway-02", &sha1, 2, 2_100)
+                .await
+                .unwrap();
+            assert!(created);
+            assert_ne!(other.id, first.id);
+            assert_eq!(store.ota_deliveries().await.unwrap().len(), 2);
+
+            // Finish the first row from the Pi commit reply.
+            let finished = store
+                .finish_ota_delivery(
+                    first.id,
+                    &OtaDeliveryUpdate {
+                        state: OtaDeliveryState::Installed,
+                        detail: "health check passed",
+                        active_version: Some(2),
+                        active_sha256: Some(&sha1),
+                        updated_at_ms: 3_000,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(finished.state, OtaDeliveryState::Installed);
+            assert_eq!(finished.detail, "health check passed");
+            assert_eq!(finished.active_version, Some(2));
+            assert_eq!(finished.active_sha256, Some(sha1.clone()));
+            assert_eq!(finished.updated_at_ms, 3_000);
+            assert_eq!(finished.reported_at_ms, None);
+
+            // Terminal states are immutable: a second finish is a no-op.
+            let unchanged = store
+                .finish_ota_delivery(
+                    first.id,
+                    &OtaDeliveryUpdate {
+                        state: OtaDeliveryState::Failed,
+                        detail: "late",
+                        active_version: None,
+                        active_sha256: None,
+                        updated_at_ms: 9_000,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(unchanged, finished);
+
+            assert_eq!(
+                store
+                    .unreported_ota_deliveries()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                vec![first.id]
+            );
+            assert!(
+                store
+                    .mark_ota_delivery_reported(first.id, 4_000)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .mark_ota_delivery_reported(first.id, 4_500)
+                    .await
+                    .unwrap()
+            );
+            assert!(store.unreported_ota_deliveries().await.unwrap().is_empty());
+
+            // A second terminal delivery stays unreported for the reopen test.
+            let (second, created) = store
+                .insert_ota_delivery("pi-gateway-01", &sha2, 3, 5_000)
+                .await
+                .unwrap();
+            assert!(created);
+            second_id = second.id;
+            store
+                .finish_ota_delivery(
+                    second.id,
+                    &OtaDeliveryUpdate {
+                        state: OtaDeliveryState::RolledBack,
+                        detail: "health check exited 1",
+                        active_version: Some(2),
+                        active_sha256: Some(&sha1),
+                        updated_at_ms: 6_000,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Reopen: reported and unreported rows both survive, and the
+        // unreported terminal row is still pending fleet reporting.
+        let mut store = open_store(&path, StoreCaps::default()).await;
+        let rows = store.ota_deliveries().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        let first = rows.iter().find(|row| row.id == first_id).unwrap();
+        assert_eq!(first.reported_at_ms, Some(4_000));
+        assert_eq!(first.state, OtaDeliveryState::Installed);
+        let unreported = store.unreported_ota_deliveries().await.unwrap();
+        assert_eq!(unreported.len(), 1);
+        assert_eq!(unreported[0].id, second_id);
+        assert_eq!(unreported[0].state, OtaDeliveryState::RolledBack);
+        assert_eq!(unreported[0].active_version, Some(2));
+        assert_eq!(unreported[0].detail, "health check exited 1");
+        assert!(
+            store
+                .mark_ota_delivery_reported(second_id, 7_000)
+                .await
+                .unwrap()
+        );
+        assert!(store.unreported_ota_deliveries().await.unwrap().is_empty());
     }
 }
