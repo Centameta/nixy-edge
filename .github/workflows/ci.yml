@@ -84,6 +84,7 @@ jobs:
         run: find third_party/labwired -exec touch -h -d 2020-01-01T00:00:00Z {} +
       - run: cargo xtask circuit-check
       - run: cargo xtask firmware-check
+      - run: bash bench/check-swap-part.sh
 
   circuit-web:
     needs: changes
