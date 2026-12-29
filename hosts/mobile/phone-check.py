@@ -128,12 +128,13 @@ class Device:
 class Bench:
     """The programs on this computer."""
 
-    def __init__(self, run_dir, listen):
+    def __init__(self, run_dir, listen, router=None):
         self.dir = run_dir
         self.running = {}
         endpoints = [f"tcp/{host}:{ROUTER_PORT}" for host in listen]
         self.router = self.config("router", "listen", endpoints)
-        self.client = self.config("client", "connect", endpoints[:1])
+        connect = [f"tcp/{router}:{ROUTER_PORT}"] if router else endpoints[:1]
+        self.client = self.config("client", "connect", connect)
         self.fleet = None
 
     def config(self, mode, role, endpoints):
@@ -208,7 +209,7 @@ class Check:
         device.adb("push", str(ROOT / "hosts/mobile/agent.sh"), f"{INBOX}/agent.sh")
         config = self.bench.dir / "client.json5"
         text = json.loads(config.read_text())
-        text["connect"]["endpoints"] = [f"tcp/{self.options.computer}:{ROUTER_PORT}"]
+        text["connect"]["endpoints"] = [f"tcp/{self.options.pi or self.options.computer}:{ROUTER_PORT}"]
         phone_config = self.bench.dir / "phone.json5"
         phone_config.write_text(json.dumps(text, indent=2) + "\n")
         device.adb("push", str(phone_config), f"{INBOX}/client.json5")
@@ -219,6 +220,8 @@ class Check:
         device.start_agent()
         device.must("install")
         device.must("start")
+        if self.options.wake_lock:
+            device.must("wake-lock")
         phone_status("answer from the gateway", 60, lambda now: True)
         return device.must("usage")
 
@@ -384,9 +387,37 @@ class Check:
         self.one_row_each()
         return note
 
-    ORDER = (
-        install, readings, web_app, restart, airplane_mode, config_conflict, background,
-    )
+    def battery(self):
+        """Battery used with the gateway running and the screen off (measured)"""
+        device = self.device
+
+        def reading():
+            pairs = (line.split(":", 1) for line in
+                     device.shell("dumpsys battery").splitlines() if ":" in line)
+            return {name.strip(): value.strip() for name, value in pairs}
+
+        before = reading()
+        if any(before.get(f"{source} powered") == "true" for source in ("AC", "USB", "Wireless")):
+            raise Failed("the phone is charging: unplug it and connect adb over Wi-Fi")
+        device.shell("input keyevent KEYCODE_SLEEP")
+        time.sleep(self.options.battery_min * 60)
+        after = reading()
+        alive, usage = device.ask("usage", 120)
+        used = (int(before["Charge counter"]) - int(after["Charge counter"])) / 1000
+        return (
+            f"{self.options.battery_min} min: {before['level']} % to {after['level']} %, "
+            f"{used:.0f} mAh, {int(after['temperature']) / 10} °C, "
+            f"gateway {usage if alive else 'killed'}"
+        )
+
+    def order(self):
+        steps = [self.install, self.readings, self.web_app, self.restart,
+                 self.airplane_mode, self.config_conflict, self.background]
+        if self.options.battery_min:
+            # adb runs over Wi-Fi then, and would not survive airplane mode.
+            steps.remove(self.airplane_mode)
+            steps.append(self.battery)
+        return steps
 
 
 def describe(device):
@@ -418,6 +449,14 @@ def options():
                         help="this computer's address on the phone's network\n"
                              "(default: how an emulator reaches its host)")
     parser.add_argument("--termux", type=Path, help="Termux APK to install first")
+    parser.add_argument("--pi",
+                        help="address of a Raspberry Pi that runs the gateway, instead of\n"
+                             "starting one here")
+    parser.add_argument("--wake-lock", action="store_true",
+                        help="have Termux ask Android to keep the processor awake")
+    parser.add_argument("--battery-min", type=int, default=0,
+                        help="also measure the battery for this many minutes; the phone\n"
+                             "must be unplugged, with adb over Wi-Fi. Skips airplane mode")
     parser.add_argument("--background-s", type=int, default=60,
                         help="seconds to spend in Doze (default 60)")
     return parser.parse_args()
@@ -425,38 +464,45 @@ def options():
 
 def main():
     given = options()
-    emulator = given.emulator = given.computer == "10.0.2.2"
+    if not (ROOT / "apps/dashboard/dist/index.html").is_file():
+        sys.exit("Build the dashboard first: (cd apps/dashboard && trunk build --locked)")
+    device = Device()
+    emulator = given.emulator = "1" in (
+        device.shell("getprop ro.kernel.qemu"), device.shell("getprop ro.boot.qemu"))
     run_dir = ROOT / "target/phone-runs" / time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     run_dir.mkdir(parents=True)
     subprocess.run(["cargo", "build", "--locked", "--bins"], cwd=ROOT, check=True)
 
-    device = Device()
     listen = ["127.0.0.1"]
     if given.computer not in ("10.0.2.2", "127.0.0.1"):
         listen.append(given.computer)
-    bench = Bench(run_dir, listen)
+    bench = Bench(run_dir, listen, given.pi)
     if given.termux:
         device.adb("install", "-r", "-g", str(given.termux), timeout=180)
-    facts = [*describe(device), *(given.package / "BUILD").read_text().splitlines()]
+    settings = f"Wake lock: {'on' if given.wake_lock else 'off'}, gateway on: " + (
+        "the Pi" if given.pi else "this computer")
+    facts = [*describe(device), settings, *(given.package / "BUILD").read_text().splitlines()]
     print("\n".join(facts), flush=True)
 
     results = []
     check = Check(device, bench, given)
+    steps = check.order()
     try:
-        bench.start("edge-gateway", bench.router, "--spool", run_dir / "pi.db")
-        time.sleep(1)
+        if not given.pi:
+            bench.start("edge-gateway", bench.router, "--spool", run_dir / "pi.db")
+            time.sleep(1)
         bench.start_fleet()
-        for step in Check.ORDER:
+        for step in steps:
             name = step.__doc__
             try:
-                details, result = step(check), "pass"
+                details, result = step(), "pass"
             except (Failed, subprocess.SubprocessError) as error:
                 details, result = str(error), "FAIL"
                 check.screenshot("failure")
             results.append((name, result, details))
             print(f"[{result}] {name}: {details}", flush=True)
             # Nothing else can work without these. The others are independent.
-            if result == "FAIL" and step in (Check.install, Check.readings):
+            if result == "FAIL" and step in (check.install, check.readings):
                 break
     finally:
         bench.stop_all()
@@ -465,7 +511,7 @@ def main():
         device.quit_agent()
         report(run_dir, facts, results, emulator)
     print(f"Report: {run_dir / 'report.md'}")
-    if len(results) < len(Check.ORDER) or any(result == "FAIL" for _, result, _ in results):
+    if len(results) < len(steps) or any(result == "FAIL" for _, result, _ in results):
         sys.exit("Phone check failed")
     print(f"Phone check passed: {len(results)} checks")
 
