@@ -79,6 +79,9 @@ struct Check {
     steps: &'static [&'static str],
 }
 
+/// Directory in a run with what the firmware did on its buses.
+pub const BUS_TRACE: &str = "bus-trace";
+
 /// Checks 1 to 6 of the milestone, in order. Checks 7 and 8 are about the run
 /// itself.
 const CHECKS: [Check; 6] = [
@@ -88,7 +91,7 @@ const CHECKS: [Check; 6] = [
     },
     Check {
         name: "The node runs in simulation and produces readings",
-        steps: &["check-sim-link"],
+        steps: &[BUS_TRACE, "check-sim-link"],
     },
     Check {
         name: "The gateway receives node data over the simulated link",
@@ -370,6 +373,7 @@ pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
     };
     let result = dir.join("result.json");
     fs::write(&result, serde_json::to_string_pretty(&report)? + "\n")?;
+    fs::write(dir.join("junit.xml"), junit(&report))?;
     for check in &report.checks {
         println!(
             "check {}: {:?} - {} ({})",
@@ -406,6 +410,13 @@ fn run_steps(
         &["xtask", "device-build", device, "--out", &build],
     )?;
     runner.program("build", ".", "cargo", &["build", "--locked", "--bins"])?;
+    let trace = format!("{}/{BUS_TRACE}", runner.dir.display());
+    runner.program(
+        BUS_TRACE,
+        ".",
+        "target/debug/labwired-node",
+        &["--build", &build, "--trace", &trace],
+    )?;
     runner.program(
         "dashboard-build",
         "apps/dashboard",
@@ -571,6 +582,43 @@ fn evaluate(
     results
 }
 
+/// The checks in the JUnit format, which CI services and editors can show.
+fn junit(report: &Report<'_>) -> String {
+    let count = |status| report.checks.iter().filter(|c| c.status == status).count();
+    let mut cases = String::new();
+    for check in &report.checks {
+        let evidence = xml(&check.evidence);
+        let outcome = match check.status {
+            Status::Pass => format!("<system-out>{evidence}</system-out>"),
+            Status::Fail => format!("<failure message=\"{evidence}\"/>"),
+            Status::NotRun => format!("<skipped message=\"{evidence}\"/>"),
+        };
+        cases += &format!(
+            "    <testcase classname=\"slice\" name=\"{} {}\">{outcome}</testcase>\n",
+            check.check,
+            xml(check.name)
+        );
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n  \
+         <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\">\n\
+         {cases}  </testsuite>\n</testsuites>\n",
+        xml(report.device),
+        report.checks.len(),
+        count(Status::Fail),
+        count(Status::NotRun)
+    )
+}
+
+/// `text` as it may stand in an XML attribute.
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace(|c: char| c.is_control(), " ")
+}
+
 /// Fail when a process still listens on one of the chain's ports.
 fn check_ports() -> Result<(), Box<dyn Error>> {
     for port in CHAIN_PORTS {
@@ -615,9 +663,10 @@ fn unix_time() -> Result<std::time::Duration, Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    const ALL_STEPS: [&str; 5] = [
+    const ALL_STEPS: [&str; 6] = [
         "device-check",
         "device-build",
+        BUS_TRACE,
         "check-dashboard",
         "check-sim-link",
         "check-faults",
@@ -664,9 +713,38 @@ mod tests {
     fn a_failed_step_fails_its_checks_and_leaves_later_ones_unrun() {
         use Status::{Fail, NotRun, Pass};
         assert_eq!(
-            statuses(&ALL_STEPS[..4], "check-sim-link", true),
+            statuses(&ALL_STEPS[..5], "check-sim-link", true),
             [Pass, Fail, Fail, Fail, NotRun, NotRun, Fail, Pass]
         );
+    }
+
+    #[test]
+    fn the_junit_file_has_every_outcome() {
+        let check = |check, status, evidence: &str| CheckResult {
+            check,
+            name: "a < b",
+            status,
+            evidence: evidence.into(),
+        };
+        let text = junit(&Report {
+            run_id: "1-1",
+            device: "d.yaml",
+            commit: "c".into(),
+            passed: false,
+            checks: vec![
+                check(1, Status::Pass, "x && y"),
+                check(2, Status::Fail, "a \"b\"\n"),
+                check(3, Status::NotRun, ""),
+            ],
+        });
+        for wanted in [
+            "tests=\"3\" failures=\"1\" skipped=\"1\"",
+            "name=\"1 a &lt; b\"><system-out>x &amp;&amp; y</system-out>",
+            "<failure message=\"a &quot;b&quot; \"/>",
+            "<skipped message=\"\"/>",
+        ] {
+            assert!(text.contains(wanted), "{wanted} is missing from:\n{text}");
+        }
     }
 
     #[test]
