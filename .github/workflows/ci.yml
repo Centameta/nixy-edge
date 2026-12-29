@@ -132,6 +132,7 @@ jobs:
       - run: bash bench/check-mobile-dedupe.sh
       - run: bash bench/check-mobile-config.sh
       - run: bash bench/check-ota-agent.sh
+      - run: bash bench/check-ota-rollout.sh
 
   # The phone gateway on the phone's processor type. Uses the runner's own
   # packages, because the Nix shell has no ARM compiler or emulator.

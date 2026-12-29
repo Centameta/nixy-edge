@@ -42,6 +42,7 @@ bash bench/check-mobile-gateway.sh
 bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
 bash bench/check-ota-agent.sh
+bash bench/check-ota-rollout.sh
 bash bench/check-mobile-arm.sh
 ```
 
@@ -299,6 +300,26 @@ ota-query`), because the fleet never offers a version at or below the
 device's reported version. It prints `OTA agent bench passed: v1-v7 lifecycle,
 tamper/wrong-target/downgrade/version-conflict rejected, bad-health rolled
 back, kill -9 activation recovered, restart durable, 0 bypasses`.
+
+`bash bench/check-ota-rollout.sh` exercises canary-gated rollouts end to end
+with `edge-gateway` hosting the bench router, `fleet-server --db <path>
+--ota-trusted-keys bench/fixtures/ota/test-trusted-keys.json --chunk-size 1024
+--heartbeat-timeout-ms 2000 --heartbeat-sweep-ms 200`, and two `ota-agent`
+devices on the same router (`pi-gateway-01` canary and `pi-gateway-02`, each
+with its own `--root`/`--state` and `--heartbeat-interval-ms 100`). A rollout of
+`pi-os-v1.nixyota` for both devices must offer the canary first and must not
+offer `pi-gateway-02` until the canary reports active; the follower then
+installs and the rollout completes. A rollout of `pi-os-v4-bad-health.nixyota`
+for both devices offers the canary, fails its health check, rolls back to v1,
+and pauses the rollout without ever offering v4 to `pi-gateway-02`. Stopping
+`pi-gateway-02` and creating a rollout for it with `pi-os-v5.nixyota` must log
+`OTA heartbeat stale device=pi-gateway-02 age_ms=<n>` and pause the rollout
+with `reason=heartbeat_stale`; restarting the agent with the same root and
+state must log `OTA heartbeat recovered device=pi-gateway-02` while the
+rollout stays paused. A fleet-server restart with the same `--db` must keep the
+packages, rollouts, and devices, with both agents still heartbeating. It prints
+`OTA rollout bench passed: canary gated, rollout completed, failed health
+paused, stale heartbeat alerted and paused, fleet restart durable, 0 bypasses`.
 
 `bash bench/check-faults.sh [device.yaml]` runs the same chain with the four
 faults in `bench/faults.yaml` injected. Each injected fault ID must appear once
