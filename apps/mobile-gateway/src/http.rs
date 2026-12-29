@@ -17,7 +17,11 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, State,
+        rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
+    },
     http::{StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,7 +30,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
-use crate::store::{ConfigRequestRow, StoreCaps, StoreError};
+use crate::ota::{OtaState, PackageUploadError, verify_package};
+use crate::store::{
+    ConfigRequestRow, OtaDeliveryRow, OtaPackageMeta, OtaPackageOutcome, OtaPackageUpload,
+    StoreCaps, StoreError,
+};
 use crate::uplink::UplinkStatus;
 use crate::{SharedStore, hex, now_unix_ms};
 
@@ -38,6 +46,8 @@ pub(crate) const READINGS_LIMIT: usize = 128;
 pub(crate) const LOCAL_STALE_AFTER: Duration = Duration::from_secs(5);
 /// Cache-Control value applied to every API response.
 const NO_STORE: &str = "no-store";
+/// Detail returned by OTA endpoints when `--ota-trusted-keys` is unset.
+const OTA_DISABLED_DETAIL: &str = "OTA requires --ota-trusted-keys";
 
 /// Freshness of the last new local telemetry commit.
 ///
@@ -90,10 +100,13 @@ pub(crate) struct ApiState {
     caps: StoreCaps,
     /// Wake signal for the config request queue after a request is queued.
     config_wake: Arc<Notify>,
+    /// OTA trust store, caps, and delivery-task wake signal.
+    ota: Arc<OtaState>,
 }
 
 impl ApiState {
-    /// Builds API state over the shared store and freshness trackers.
+    /// Builds API state over the shared store and freshness trackers with OTA
+    /// disabled.
     pub fn new(
         store: SharedStore,
         uplink: Arc<UplinkStatus>,
@@ -106,7 +119,14 @@ impl ApiState {
             local,
             caps,
             config_wake: Arc::new(Notify::new()),
+            ota: Arc::new(OtaState::disabled()),
         }
+    }
+
+    /// Attaches the configured OTA state.
+    pub fn with_ota(mut self, ota: Arc<OtaState>) -> Self {
+        self.ota = ota;
+        self
     }
 
     /// Returns the wake signal the config request queue awaits when idle.
@@ -250,13 +270,138 @@ struct ConfigRequestPayload {
     base_revision: Option<u32>,
 }
 
+/// `GET /api/ota` package entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaPackageView {
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+    stored_at_ms: i64,
+}
+
+impl From<OtaPackageMeta> for OtaPackageView {
+    fn from(meta: OtaPackageMeta) -> Self {
+        Self {
+            sha256: meta.sha256,
+            kind: meta.kind,
+            target: meta.target,
+            version: meta.version,
+            label: meta.label,
+            size: meta.size,
+            stored_at_ms: meta.stored_at_ms,
+        }
+    }
+}
+
+/// `GET /api/ota` delivery entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaDeliveryView {
+    id: i64,
+    device_id: String,
+    sha256: String,
+    version: u32,
+    state: String,
+    detail: String,
+    active_version: Option<u32>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    reported: bool,
+}
+
+impl From<&OtaDeliveryRow> for OtaDeliveryView {
+    fn from(row: &OtaDeliveryRow) -> Self {
+        Self {
+            id: row.id,
+            device_id: row.device_id.clone(),
+            sha256: row.sha256.clone(),
+            version: row.version,
+            state: row.state.as_str().to_string(),
+            detail: row.detail.clone(),
+            active_version: row.active_version,
+            created_at_ms: row.created_at_ms,
+            updated_at_ms: row.updated_at_ms,
+            reported: row.reported_at_ms.is_some(),
+        }
+    }
+}
+
+/// `GET /api/ota` response (schema 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaResponse {
+    schema: u32,
+    enabled: bool,
+    packages: Vec<OtaPackageView>,
+    deliveries: Vec<OtaDeliveryView>,
+}
+
+/// `POST /api/ota/packages` 201/200 body: cached package metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaPackageUploadView {
+    schema: u32,
+    sha256: String,
+    kind: String,
+    target: String,
+    version: u32,
+    label: String,
+    size: u64,
+    stored_at_ms: i64,
+}
+
+impl From<OtaPackageMeta> for OtaPackageUploadView {
+    fn from(meta: OtaPackageMeta) -> Self {
+        Self {
+            schema: API_SCHEMA,
+            sha256: meta.sha256,
+            kind: meta.kind,
+            target: meta.target,
+            version: meta.version,
+            label: meta.label,
+            size: meta.size,
+            stored_at_ms: meta.stored_at_ms,
+        }
+    }
+}
+
+/// Body of `POST /api/ota/deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct OtaDeliverRequest {
+    device_id: String,
+    sha256: String,
+}
+
+/// `POST /api/ota/deliver` 202/200 body: the delivery row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaDeliverResponse {
+    schema: u32,
+    #[serde(flatten)]
+    delivery: OtaDeliveryView,
+}
+
+/// Error body shared by the OTA HTTP endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OtaErrorBody {
+    schema: u32,
+    error: String,
+    detail: String,
+}
+
 /// Builds the API router with [`ServeDir`] fallback for `ui_dir`.
 pub(crate) fn router(state: ApiState, ui_dir: impl AsRef<Path>) -> Router {
+    let ota_max_bytes = state.ota.max_bytes();
     Router::new()
         .route("/api/status", get(status))
         .route("/api/readings", get(readings))
         .route("/api/config", get(config))
         .route("/api/config/request", post(request_config))
+        .route("/api/ota", get(ota_status))
+        .route(
+            "/api/ota/packages",
+            post(upload_ota_package).layer(DefaultBodyLimit::max(ota_max_bytes)),
+        )
+        .route("/api/ota/deliver", post(deliver_ota_package))
         .with_state(state)
         .fallback_service(ServeDir::new(ui_dir))
 }
@@ -453,6 +598,261 @@ async fn request_config(
         StatusCode::ACCEPTED,
         [(CACHE_CONTROL.as_str(), NO_STORE)],
         Json(RequestRowView::from(row)),
+    )
+        .into_response()
+}
+
+async fn ota_status(State(state): State<ApiState>) -> Response {
+    if !state.ota.enabled() {
+        let body = OtaResponse {
+            schema: API_SCHEMA,
+            enabled: false,
+            packages: Vec::new(),
+            deliveries: Vec::new(),
+        };
+        return ([(CACHE_CONTROL.as_str(), NO_STORE)], Json(body)).into_response();
+    }
+    let (packages, deliveries) = {
+        let store = state.store.lock().await;
+        let packages = match store.ota_packages().await {
+            Ok(packages) => packages,
+            Err(error) => return store_failure(error),
+        };
+        let deliveries = match store.ota_deliveries().await {
+            Ok(deliveries) => deliveries,
+            Err(error) => return store_failure(error),
+        };
+        (packages, deliveries)
+    };
+    let body = OtaResponse {
+        schema: API_SCHEMA,
+        enabled: true,
+        packages: packages.into_iter().map(OtaPackageView::from).collect(),
+        deliveries: deliveries.iter().map(OtaDeliveryView::from).collect(),
+    };
+    ([(CACHE_CONTROL.as_str(), NO_STORE)], Json(body)).into_response()
+}
+
+async fn upload_ota_package(
+    State(state): State<ApiState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if !state.ota.enabled() {
+        return ota_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    let max_bytes = state.ota.max_bytes();
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            return ota_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                format!("package exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(other) => return ota_error(StatusCode::BAD_REQUEST, "invalid", other.to_string()),
+    };
+    let Some(trust_store) = state.ota.trust_store() else {
+        return ota_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    };
+    let verified = match verify_package(&bytes, max_bytes, trust_store) {
+        Ok(verified) => verified,
+        Err(PackageUploadError::TooLarge(detail)) => {
+            return ota_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", detail);
+        }
+        Err(PackageUploadError::Invalid(detail)) => {
+            return ota_error(StatusCode::BAD_REQUEST, "invalid", detail);
+        }
+    };
+    let now_ms = now_unix_ms();
+    let outcome = {
+        let mut store = state.store.lock().await;
+        store
+            .store_ota_package(
+                &OtaPackageUpload {
+                    sha256: &verified.sha256,
+                    kind: &verified.kind,
+                    target: &verified.target,
+                    version: verified.version,
+                    label: &verified.label,
+                    package: &bytes,
+                    stored_at_ms: now_ms,
+                },
+                max_bytes,
+            )
+            .await
+    };
+    match outcome {
+        Ok(OtaPackageOutcome::Stored { .. }) => {
+            let body = OtaPackageUploadView {
+                schema: API_SCHEMA,
+                sha256: verified.sha256,
+                kind: verified.kind,
+                target: verified.target,
+                version: verified.version,
+                label: verified.label,
+                size: verified.size,
+                stored_at_ms: now_ms,
+            };
+            (
+                StatusCode::CREATED,
+                [(CACHE_CONTROL.as_str(), NO_STORE)],
+                Json(body),
+            )
+                .into_response()
+        }
+        Ok(OtaPackageOutcome::Duplicate { meta }) => (
+            StatusCode::OK,
+            [(CACHE_CONTROL.as_str(), NO_STORE)],
+            Json(OtaPackageUploadView::from(meta)),
+        )
+            .into_response(),
+        Ok(OtaPackageOutcome::StoreFull { max_bytes, .. }) => ota_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "store_full",
+            format!("OTA package cache is full (ota max_bytes={max_bytes})"),
+        ),
+        Err(error) => ota_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            error.to_string(),
+        ),
+    }
+}
+
+async fn deliver_ota_package(
+    State(state): State<ApiState>,
+    payload: Result<Json<OtaDeliverRequest>, JsonRejection>,
+) -> Response {
+    if !state.ota.enabled() {
+        return ota_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return ota_error(StatusCode::BAD_REQUEST, "invalid", rejection.body_text());
+        }
+    };
+    if let Err(detail) = validate_device_id(&request.device_id) {
+        return ota_error(StatusCode::BAD_REQUEST, "invalid", detail);
+    }
+    if !is_lower_hex_64(&request.sha256) {
+        return ota_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "sha256 must be 64 lowercase hex characters",
+        );
+    }
+    let package = {
+        let store = state.store.lock().await;
+        match store.ota_package(&request.sha256).await {
+            Ok(Some(package)) => package,
+            Ok(None) => {
+                return ota_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("unknown package {}", request.sha256),
+                );
+            }
+            Err(error) => {
+                return ota_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage",
+                    error.to_string(),
+                );
+            }
+        }
+    };
+    if package.meta.kind != "pi-os" {
+        return ota_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!(
+                "only pi-os packages can be delivered, got {}",
+                package.meta.kind
+            ),
+        );
+    }
+    let now = now_unix_ms();
+    let result = {
+        let mut store = state.store.lock().await;
+        store
+            .insert_ota_delivery(
+                &request.device_id,
+                &request.sha256,
+                package.meta.version,
+                now,
+            )
+            .await
+    };
+    match result {
+        Ok((row, created)) => {
+            if created {
+                state.ota.notify();
+            }
+            let status = if created {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            let body = OtaDeliverResponse {
+                schema: API_SCHEMA,
+                delivery: OtaDeliveryView::from(&row),
+            };
+            (status, [(CACHE_CONTROL.as_str(), NO_STORE)], Json(body)).into_response()
+        }
+        Err(error) => ota_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            error.to_string(),
+        ),
+    }
+}
+
+fn validate_device_id(device_id: &str) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("device_id must not be empty".to_string());
+    }
+    if device_id.len() > 64 {
+        return Err("device_id must be at most 64 characters".to_string());
+    }
+    if device_id
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("device_id must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ota_error(status: StatusCode, error: &'static str, detail: impl Into<String>) -> Response {
+    (
+        status,
+        [(CACHE_CONTROL.as_str(), NO_STORE)],
+        Json(OtaErrorBody {
+            schema: API_SCHEMA,
+            error: error.to_string(),
+            detail: detail.into(),
+        }),
     )
         .into_response()
 }
@@ -1182,6 +1582,428 @@ mod tests {
         assert_eq!(row["base_revision"], 0);
         assert_eq!(row["revision"], 1);
 
+        handle.abort();
+    }
+
+    fn ota_trust_store() -> ota::TrustStore {
+        ota::TrustStore::from_json_bytes(include_bytes!(
+            "../../../bench/fixtures/ota/test-trusted-keys.json"
+        ))
+        .unwrap()
+    }
+
+    fn ota_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("../../bench/fixtures/ota/{name}")).unwrap()
+    }
+
+    fn ota_api_state(store: Store, ota: Arc<OtaState>) -> ApiState {
+        api_state(store, StoreCaps::default()).with_ota(ota)
+    }
+
+    fn ota_enabled_state(max_bytes: usize) -> Arc<OtaState> {
+        Arc::new(OtaState::new(Some(ota_trust_store()), max_bytes, 16_384))
+    }
+
+    async fn http_raw_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(content_type) = content_type {
+            head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body);
+        stream.write_all(&request).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response header separator");
+        let head = String::from_utf8(response[..split].to_vec()).unwrap();
+        let body = response[split + 4..].to_vec();
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn ota_disabled_returns_503_and_status_enabled_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui_dir = dir.path().join("dist");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html></html>").unwrap();
+        let state = api_state(
+            open_store(&dir, StoreCaps::default()).await,
+            StoreCaps::default(),
+        );
+        let (addr, handle) = spawn_app(state, &ui_dir).await;
+
+        let (status, headers, body) = http_request(addr, "GET", "/api/ota", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let parsed: OtaResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            parsed,
+            OtaResponse {
+                schema: 1,
+                enabled: false,
+                packages: Vec::new(),
+                deliveries: Vec::new(),
+            }
+        );
+
+        let package = ota_fixture("pi-os-v1.nixyota");
+        let (status, headers, body) = http_raw_request(
+            addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &package,
+        )
+        .await;
+        assert_eq!(status, 503);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let error: OtaErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.schema, 1);
+        assert_eq!(error.error, "ota_disabled");
+
+        let deliver =
+            serde_json::json!({"device_id": "pi-gateway-01", "sha256": "a".repeat(64)}).to_string();
+        let (status, _, body) =
+            http_request(addr, "POST", "/api/ota/deliver", Some(&deliver)).await;
+        assert_eq!(status, 503);
+        let error: OtaErrorBody = serde_json::from_slice(body.as_bytes()).unwrap();
+        assert_eq!(error.error, "ota_disabled");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ota_package_and_delivery_http_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui_dir = dir.path().join("dist");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html></html>").unwrap();
+        let v1 = ota_fixture("pi-os-v1.nixyota");
+        let mcu = ota_fixture("mcu-v1.nixyota");
+        let max_bytes = 1_000_000;
+        let ota = ota_enabled_state(max_bytes);
+        let state = ota_api_state(open_store(&dir, StoreCaps::default()).await, ota);
+        let (addr, handle) = spawn_app(state.clone(), &ui_dir).await;
+
+        // 201 new package.
+        let (status, headers, body) = http_raw_request(
+            addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &v1,
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let uploaded: OtaPackageUploadView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(uploaded.schema, 1);
+        assert_eq!(uploaded.kind, "pi-os");
+        assert_eq!(uploaded.target, "pi-gateway");
+        assert_eq!(uploaded.version, 1);
+        assert_eq!(uploaded.size, v1.len() as u64);
+        assert_eq!(uploaded.sha256.len(), 64);
+        assert!(uploaded.stored_at_ms > 0);
+        let sha1 = uploaded.sha256.clone();
+
+        // 200 duplicate keeps the original stored_at_ms.
+        let (status, _, body) = http_raw_request(
+            addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &v1,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let duplicate: OtaPackageUploadView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(duplicate.sha256, sha1);
+        assert_eq!(duplicate.stored_at_ms, uploaded.stored_at_ms);
+
+        // 400 tampered and garbage bodies.
+        for bad in [
+            ota_fixture("pi-os-v2-tampered.nixyota"),
+            b"garbage".to_vec(),
+        ] {
+            let (status, headers, body) = http_raw_request(
+                addr,
+                "POST",
+                "/api/ota/packages",
+                Some("application/octet-stream"),
+                &bad,
+            )
+            .await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                headers.get("cache-control").map(String::as_str),
+                Some("no-store")
+            );
+            let error: OtaErrorBody = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.error, "invalid");
+        }
+
+        // 413 body limit from DefaultBodyLimit.
+        let small_dir = tempfile::tempdir().unwrap();
+        let small_state = ota_api_state(
+            open_store(&small_dir, StoreCaps::default()).await,
+            ota_enabled_state(v1.len() - 1),
+        );
+        let (small_addr, small_handle) = spawn_app(small_state, &ui_dir).await;
+        let (status, headers, body) = http_raw_request(
+            small_addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &v1,
+        )
+        .await;
+        assert_eq!(status, 413);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let error: OtaErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.error, "too_large");
+        small_handle.abort();
+
+        // GET /api/ota shows the cached package and no deliveries yet.
+        let (status, headers, body) = http_request(addr, "GET", "/api/ota", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let status_body: OtaResponse = serde_json::from_str(&body).unwrap();
+        assert!(status_body.enabled);
+        assert_eq!(status_body.packages.len(), 1);
+        assert_eq!(status_body.packages[0].sha256, sha1);
+        assert_eq!(status_body.packages[0].version, 1);
+        assert!(status_body.deliveries.is_empty());
+
+        // 202 new pending delivery.
+        let deliver = serde_json::json!({"device_id": "pi-gateway-01", "sha256": sha1}).to_string();
+        let (status, headers, body) =
+            http_request(addr, "POST", "/api/ota/deliver", Some(&deliver)).await;
+        assert_eq!(status, 202);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let delivered: OtaDeliverResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(delivered.schema, 1);
+        assert_eq!(delivered.delivery.device_id, "pi-gateway-01");
+        assert_eq!(delivered.delivery.sha256, sha1);
+        assert_eq!(delivered.delivery.version, 1);
+        assert_eq!(delivered.delivery.state, "pending");
+        assert_eq!(delivered.delivery.detail, "");
+        assert_eq!(delivered.delivery.active_version, None);
+        assert!(!delivered.delivery.reported);
+        let delivery_id = delivered.delivery.id;
+
+        // 200 existing delivery for the same (device_id, sha256).
+        let (status, _, body) =
+            http_request(addr, "POST", "/api/ota/deliver", Some(&deliver)).await;
+        assert_eq!(status, 200);
+        let again: OtaDeliverResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.delivery.id, delivery_id);
+
+        // 404 unknown package.
+        let unknown =
+            serde_json::json!({"device_id": "pi-gateway-01", "sha256": "0".repeat(64)}).to_string();
+        let (status, _, body) =
+            http_request(addr, "POST", "/api/ota/deliver", Some(&unknown)).await;
+        assert_eq!(status, 404);
+        let error: OtaErrorBody = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.error, "not_found");
+
+        // 400 invalid device_id, sha256, and malformed JSON.
+        for bad in [
+            serde_json::json!({"device_id": "", "sha256": sha1}).to_string(),
+            serde_json::json!({"device_id": "pi gateway", "sha256": sha1}).to_string(),
+            serde_json::json!({"device_id": "pi-gateway-01", "sha256": "abc"}).to_string(),
+            serde_json::json!({"device_id": "pi-gateway-01", "sha256": "A".repeat(64)}).to_string(),
+            "{\"device_id\":".to_string(),
+        ] {
+            let (status, headers, _) =
+                http_request(addr, "POST", "/api/ota/deliver", Some(&bad)).await;
+            assert_eq!(status, 400, "payload: {bad}");
+            assert_eq!(
+                headers.get("cache-control").map(String::as_str),
+                Some("no-store")
+            );
+        }
+
+        // MCU packages cache but cannot be delivered (400 non-pi-os).
+        let (status, _, body) = http_raw_request(
+            addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &mcu,
+        )
+        .await;
+        assert_eq!(status, 201);
+        let mcu_upload: OtaPackageUploadView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mcu_upload.kind, "stm32-node");
+        let deliver_mcu =
+            serde_json::json!({"device_id": "pi-gateway-01", "sha256": mcu_upload.sha256})
+                .to_string();
+        let (status, _, body) =
+            http_request(addr, "POST", "/api/ota/deliver", Some(&deliver_mcu)).await;
+        assert_eq!(status, 400);
+        let error: OtaErrorBody = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.error, "invalid");
+
+        // A finished delivery shows active_version and reported=false until the
+        // fleet server accepts delivery_ack.
+        {
+            let mut store = state.store.lock().await;
+            store
+                .finish_ota_delivery(
+                    delivery_id,
+                    &crate::store::OtaDeliveryUpdate {
+                        state: crate::store::OtaDeliveryState::Installed,
+                        detail: "health check passed",
+                        active_version: Some(1),
+                        active_sha256: Some(&sha1),
+                        updated_at_ms: 5_000,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let (status, _, body) = http_request(addr, "GET", "/api/ota", None).await;
+        assert_eq!(status, 200);
+        let status_body: OtaResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(status_body.deliveries.len(), 1);
+        let view = &status_body.deliveries[0];
+        assert_eq!(view.id, delivery_id);
+        assert_eq!(view.state, "installed");
+        assert_eq!(view.detail, "health check passed");
+        assert_eq!(view.active_version, Some(1));
+        assert!(!view.reported);
+        {
+            let mut store = state.store.lock().await;
+            assert!(
+                store
+                    .mark_ota_delivery_reported(delivery_id, 6_000)
+                    .await
+                    .unwrap()
+            );
+        }
+        let (_, _, body) = http_request(addr, "GET", "/api/ota", None).await;
+        let status_body: OtaResponse = serde_json::from_str(&body).unwrap();
+        assert!(status_body.deliveries[0].reported);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ota_store_full_returns_413_store_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui_dir = dir.path().join("dist");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html></html>").unwrap();
+        let v1 = ota_fixture("pi-os-v1.nixyota");
+        let v2 = ota_fixture("pi-os-v2.nixyota");
+        let v3 = ota_fixture("pi-os-v3-wrong-target.nixyota");
+        // Body limit is v1+v2+1 so each upload passes the body limit, but two
+        // protected packages plus a third cannot fit the total cap.
+        let max_bytes = v1.len() + v2.len() + 1;
+        assert!(v3.len() <= max_bytes);
+        assert!(v1.len() + v2.len() + v3.len() > max_bytes);
+        let state = ota_api_state(
+            open_store(&dir, StoreCaps::default()).await,
+            ota_enabled_state(max_bytes),
+        );
+        let (addr, handle) = spawn_app(state, &ui_dir).await;
+
+        let mut shas = Vec::new();
+        for (index, bytes) in [&v1, &v2].iter().enumerate() {
+            let (status, _, body) = http_raw_request(
+                addr,
+                "POST",
+                "/api/ota/packages",
+                Some("application/octet-stream"),
+                bytes,
+            )
+            .await;
+            assert_eq!(status, 201);
+            let uploaded: OtaPackageUploadView = serde_json::from_slice(&body).unwrap();
+            let device = format!("pi-gateway-0{}", index + 1);
+            let deliver =
+                serde_json::json!({"device_id": device, "sha256": uploaded.sha256}).to_string();
+            let (status, _, _) =
+                http_request(addr, "POST", "/api/ota/deliver", Some(&deliver)).await;
+            assert_eq!(status, 202);
+            shas.push(uploaded.sha256);
+        }
+
+        let (status, headers, body) = http_raw_request(
+            addr,
+            "POST",
+            "/api/ota/packages",
+            Some("application/octet-stream"),
+            &v3,
+        )
+        .await;
+        assert_eq!(status, 413);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let error: OtaErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.schema, 1);
+        assert_eq!(error.error, "store_full");
+
+        let (_, _, body) = http_request(addr, "GET", "/api/ota", None).await;
+        let status_body: OtaResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status_body
+                .packages
+                .iter()
+                .map(|package| package.sha256.clone())
+                .collect::<Vec<_>>(),
+            shas
+        );
+        assert_eq!(status_body.deliveries.len(), 2);
         handle.abort();
     }
 }

@@ -1,11 +1,14 @@
 # Mobile gateway
 
-Phone-side gateway for roadmap Phase 4 (`docs/architecture.md` M3, plan
-`docs/m3-mobile-gateway.md`): a durable local store, a Zenoh subscriber that
-spools node telemetry, an uplink that sends oldest-first batches to the
-fleet server and marks rows acked only after a matching v2 `Ack`, and a
-config request queue that reconciles pending requests against the fleet
-server's compare-and-swap config queryable.
+Phone-side gateway for roadmap Phase 4 (`docs/architecture.md` M3 and M4,
+plans `docs/m3-mobile-gateway.md` and `docs/m4-signed-ota.md`): a durable
+local store, a Zenoh subscriber that spools node telemetry, an uplink that
+sends oldest-first batches to the fleet server and marks rows acked only
+after a matching v2 `Ack`, a config request queue that reconciles pending
+requests against the fleet server's compare-and-swap config queryable, and
+the M4-9 OTA package cache, mobile-assisted delivery queue, and delivery task
+that pushes a cached signed package to the Pi's `bench/device/ota` queryable
+and reports the Pi's commit reply to the fleet server.
 
 ## CLI (`src/main.rs`)
 
@@ -24,7 +27,19 @@ unset so the default applies.
 | `--history-max-bytes <n>` | `NIXY_MOBILE_HISTORY_MAX_BYTES` | `4194304` (acked payload bytes) |
 | `--batch-max <n>` | `NIXY_MOBILE_BATCH_MAX` | `1` (allowed `1..=16`) |
 | `--ui-dir <path>` | `NIXY_MOBILE_UI_DIR` | `apps/mobile-ui/dist` |
+| `--ota-trusted-keys <path>` | `NIXY_MOBILE_OTA_TRUSTED_KEYS` | unset: OTA disabled |
+| `--ota-max-bytes <n>` | `NIXY_MOBILE_OTA_MAX_BYTES` | `67108864` (total cached package bytes and upload body cap) |
+| `--ota-chunk-size <n>` | `NIXY_MOBILE_OTA_CHUNK_SIZE` | `16384` (allowed `1..=65536`) |
 | positional `host:port` | — | `127.0.0.1:8083` (loopback only) |
+
+When `--ota-trusted-keys` is unset (and `NIXY_MOBILE_OTA_TRUSTED_KEYS` is
+unset/empty), OTA is disabled: the OTA HTTP endpoints return
+`503 {"schema":1,"error":"ota_disabled",...}`, `GET /api/ota` reports
+`enabled:false` with empty arrays, and the delivery task does not run. When
+the flag is set, the JSON trusted-key file (`1..=4` entries) is loaded at
+startup and a missing or invalid file fails startup with a message naming the
+path. `--ota-chunk-size` must be `1..=65536`; `--ota-max-bytes` must be
+positive.
 
 Startup logs:
 
@@ -65,6 +80,25 @@ All JSON API responses carry `Cache-Control: no-store` and the API `schema` is
   (400 on u32 overflow). Stores a `pending` request row and returns `202` with
   the request row (`id`, `node`, `base_revision`, `revision`, `interval_ms`,
   `state`, `detail`, `created_at_ms`, `updated_at_ms`).
+- `GET /api/ota` → `{"schema":1,"enabled":true|false,"packages":[{"sha256","kind","target","version","label","size","stored_at_ms"}],"deliveries":[{"id","device_id","sha256","version","state":"pending|installed|rolled_back|failed","detail","active_version":1|null,"created_at_ms","updated_at_ms","reported":true|false}]}`.
+  When OTA is disabled, `enabled` is `false` and both arrays are empty.
+- `POST /api/ota/packages` → raw `NIXYOTA1` package bytes
+  (`application/octet-stream`, body capped by `DefaultBodyLimit::max(--ota-max-bytes)`).
+  Verifies the signature, manifest schema/fields, and payload hashes with the
+  trusted keys; stores the exact bytes in `ota_packages`. Returns `201` with
+  the cached metadata (`schema`, `sha256`, `kind`, `target`, `version`,
+  `label`, `size`, `stored_at_ms`), `200` for a duplicate sha256 (original row
+  kept), `400 {"schema":1,"error":"invalid",...}` for an invalid package,
+  `413 {"error":"too_large",...}` over the body cap,
+  `413 {"error":"store_full",...}` when the cache cannot fit the package after
+  evicting unreferenced rows, or `503 {"error":"ota_disabled",...}`.
+- `POST /api/ota/deliver` → body `{"device_id":"pi-gateway-01","sha256":"<64 hex>"}`.
+  Validates a non-empty device id (at most 64 chars, no whitespace/control
+  characters) and lowercase 64-hex sha256, requires a cached `pi-os` package,
+  and inserts a `pending` delivery row (or returns the existing row for the
+  same `(device_id, sha256)`). Returns `202` with the new delivery row, `200`
+  with the existing row, `400` for invalid fields or a non-`pi-os` package,
+  `404` for an unknown package, or `503` when OTA is disabled.
 - `GET /` and static assets → `ServeDir` over `--ui-dir` (the PWA dist).
 
 ## Config cache subscriptions
@@ -148,9 +182,64 @@ Log lines:
 A parsed config reply also refreshes the shared uplink freshness state read by
 `GET /api/status`, and a terminal outcome resets the retry backoff.
 
+## OTA package cache and mobile-assisted delivery (`src/ota.rs`)
+
+The phone is a courier that caches a signed package and delivers it to the
+Pi's `ota-agent` over `bench/device/ota` when the Pi cannot reach the fleet
+server. It never signs, re-signs, or bypasses Pi verification.
+
+- **Package verification:** `POST /api/ota/packages` parses the `NIXYOTA1`
+  container with `--ota-max-bytes` and verifies it against the trusted keys
+  (`crates/ota`) before caching the exact bytes by SHA-256 of the full package.
+  Invalid containers/signatures/manifests/payloads return `400`; packages over
+  the cap return `413`.
+- **Cache cap and eviction:** total cached package bytes are capped by
+  `--ota-max-bytes`. When an insert would exceed the cap, the oldest packages
+  by `stored_at_ms` that have no `pending` delivery are deleted in the same
+  transaction, each logging `Evicted cached OTA package sha256=<hex> (ota
+  max_bytes=<n>)`; if the package still does not fit, the transaction rolls
+  back and the upload returns `413 store_full`. A duplicate sha256 keeps the
+  original row and returns `200`.
+- **Deliveries:** `POST /api/ota/deliver` inserts one `pending` row per
+  `(device_id, sha256)`; repeated requests return the existing row. Pending
+  rows survive restarts.
+- **Delivery task:** wakes on a new pending row and on startup, then processes
+  pending rows oldest-first:
+  1. `begin` on `bench/device/ota` with the cached metadata. `have` marks the
+     delivery `installed` with the reply's `active_version`/`active_sha256`;
+     `rejected` marks it `failed` with `detail = reason`; `ready` proceeds to
+     chunks; a timeout or malformed reply leaves it `pending`.
+  2. `chunk` queries for offsets `0..size` in `--ota-chunk-size` steps with
+     base64 `data`, requiring `chunk_ok` with `received == offset + len`. A
+     chunk error restarts the delivery from `begin`; timeouts leave it
+     `pending`.
+  3. `commit`. Only a reply with `installed`, `rolled_back`, `failed`, or
+     `rejected` (mapped to `failed`) moves the row out of `pending`; it records
+     `detail`, `active_version`, and `active_sha256` from the reply. This is
+     the **ack-after-commit** contract: a timeout or malformed reply leaves
+     the delivery `pending`, so the phone never reports `installed` without the
+     Pi's commit reply.
+  4. **Fleet report:** terminal rows with `reported_at_ms IS NULL` send
+     `op:"delivery_ack"` on `bench/gateway/ota` with the stored
+     `active_version`/`active_sha256`. Only `{"outcome":"accepted"}` sets
+     `reported_at_ms`; timeouts/errors keep the row unreported and retry.
+     Unreported rows survive a phone restart and are re-reported on startup.
+
+Retries use the M3 backoff `500 ms -> 1 s -> 2 s -> 4 s -> 5 s` capped. Log
+lines:
+
+- `OTA delivery device=<id> version=<v> outcome=installed|rolled_back|failed`
+- `OTA delivery pending device=<id> version=<v>; retrying in <n> ms` (at most
+  once per second)
+- `OTA report pending device=<id> version=<v>` (at most once per second)
+- `OTA report accepted device=<id> version=<v>`
+
 ## Store (`src/store.rs`)
 
-- **Schema version 1** (`PRAGMA user_version = 1`):
+- **Schema version 2** (`PRAGMA user_version = 2`): opening a v1 store creates
+  the two OTA tables in place (`CREATE TABLE IF NOT EXISTS`) and preserves
+  every v1 row and config cache entry. Files with `user_version > 2` are
+  rejected at startup.
   - `records` — pending rows plus acked history, keyed by 16-byte
     `node_id`/`record_id` blobs with `UNIQUE (node_id, record_id)`, holding
     the exact v1 frame `payload`, `temperature_centi_c`,
@@ -160,6 +249,13 @@ A parsed config reply also refreshes the shared uplink freshness state read by
     `updated_at_ms`).
   - `config_state` — latest known desired and applied revision/interval per
     node, plus `updated_at_ms`.
+  - `ota_packages` — cached verified packages keyed by 64-hex `sha256`
+    (`kind`, `target`, `version`, `label`, `size`, raw `package` bytes,
+    `stored_at_ms`).
+  - `ota_deliveries` — `id`, `device_id`, `sha256`, `version`,
+    `state` (`pending|installed|rolled_back|failed`), `detail`,
+    `active_version`, `active_sha256`, `created_at_ms`, `updated_at_ms`,
+    nullable `reported_at_ms`, and `UNIQUE (device_id, sha256)`.
 - **Commit:** `Store::commit` inserts payload, temperature, and timestamps in
   one transaction. `INSERT OR IGNORE` on `UNIQUE (node_id, record_id)` makes a
   duplicate keep the original row, payload, value, and timestamps and evict
