@@ -92,7 +92,7 @@ behaviour, and physical evidence is recorded only in
 | OS and disk | Debian GNU/Linux 13 (trixie), x86_64 container; 47 GB free on `/workspace`. |
 | Rust | `rustc`/`cargo` 1.98.1 (1.95.0 also installed). Installed targets: `wasm32-unknown-unknown`, `thumbv7em-none-eabi`, `thumbv7em-none-eabihf`, `thumbv7m-none-eabi`, `riscv32*`, `x86_64-unknown-linux-gnu`. **No** `aarch64-linux-android`, `x86_64-linux-android`, `aarch64-apple-ios`, or other mobile target is installed. |
 | WASM/browser toolchain | `trunk` 0.22.2, `wasm-bindgen` 0.2.130, `wasm-pack` 0.13.1, `node` 26.15.1 and `npm` are on `PATH`. `cd apps/dashboard && trunk build --locked` succeeded in this container (1m01s). |
-| Headless browser | Google Chrome for Testing 158.0.8127.88 at `/opt/hermes/tools/chromium-1254/chrome-linux64/chrome` (not on `PATH`; set `CHROME` to it). `--headless --no-sandbox --disable-gpu --dump-dom` executed page JavaScript in a probe. |
+| Headless browser | Google Chrome for Testing 158.0.8127.88 at `/path/to/chrome-linux64/chrome` (not on `PATH`; set `CHROME` to it). `--headless --no-sandbox --disable-gpu --dump-dom` executed page JavaScript in a probe. |
 | Android/iOS tooling | No `java`, `javac`, `kotlinc`, `gradle`, `adb`, `emulator`, `sdkmanager`, or `avdmanager`; no `ANDROID_HOME`/`ANDROID_SDK_ROOT`/NDK; no `/opt/android*` or `~/Android` directory. Xcode/iOS is impossible (Linux container). |
 | Crate availability | `Cargo.lock` already pins `axum` 0.8.9, `leptos` 0.8.23, `gloo-net` 0.6, `gloo-timers` 0.3, `turso` 0.8.4, `rusqlite` 0.44.0, `zenoh` 1.10.2, `tokio` 1.54.1, `serde_json` 1.0.157, `tower-http` 0.6. No HTTP client crate (`reqwest`, `ureq`) is in the lockfile. |
 | Network | `index.crates.io`, `static.crates.io`, `registry.npmjs.org`, `static.rust-lang.org`, and `github.com` were reachable from this container, but the plan below depends on no new toolchain and no new external crate. |
@@ -624,7 +624,7 @@ loopback port.
 
 Container note: `CHROME` must point at an installed browser; in this
 container use
-`CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome`. CI's
+`CHROME=/path/to/chrome-linux64/chrome`. CI's
 `ubuntu-latest` runners already provide `google-chrome`, which `find_chrome`
 finds.
 
@@ -923,7 +923,7 @@ phone hardware.
   count, requested/desired/applied text, manifest link, or service-worker
   marker is missing; `bash bench/check-dashboard.sh` still passes.
 - Commands: `(cd apps/mobile-ui && trunk build --locked)`,
-  `CHROME=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome bash bench/check-mobile-ui.sh`,
+  `CHROME=/path/to/chrome-linux64/chrome bash bench/check-mobile-ui.sh`,
   `bash bench/check-dashboard.sh`.
 
 ### M3-10 — `bench/check-mobile-gateway.sh`: offline upload, retry, kill -9 restart (container-verifiable)
