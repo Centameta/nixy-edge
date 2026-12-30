@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rejected update offer no longer raises the lowest version a device accepts, so one bad message cannot block later updates ([#117](https://github.com/Centameta/nixy-edge/pull/117)).
 - Rollouts survive an agent restart, a download longer than the heartbeat timeout and an old failure that is reported again ([#118](https://github.com/Centameta/nixy-edge/pull/118)).
 - A phone delivery is retried when the device is busy, and one unreachable device no longer blocks the others ([#121](https://github.com/Centameta/nixy-edge/pull/121)).
-
 - A node gets its settings back after a restart, and a node that never reports is flagged ([#122](https://github.com/Centameta/nixy-edge/pull/122)).
 - The node firmware receives settings by interrupt and keeps its boot prefix through a power cut; tested in the simulator only ([#120](https://github.com/Centameta/nixy-edge/pull/120)).
 - The local web servers refuse requests from other sites, and the phone app shows the gateway's current page ([#124](https://github.com/Centameta/nixy-edge/pull/124)).
