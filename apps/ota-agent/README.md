@@ -34,7 +34,7 @@ migration `0004_ota` (M4-3).
 ota-agent [--root PATH] [--state PATH] [--device-id ID] [--target TARGET]
           [--trusted-keys PATH] [--max-package-bytes N]
           [--health-timeout-ms MS] [--heartbeat-interval-ms MS]
-          [ADDR]
+          [--restart-command PATH] [ADDR]
 ```
 
 | Flag | Env var | Default |
@@ -47,6 +47,7 @@ ota-agent [--root PATH] [--state PATH] [--device-id ID] [--target TARGET]
 | `--max-package-bytes` | `NIXY_OTA_MAX_PACKAGE_BYTES` | `67108864` (64 MiB) |
 | `--health-timeout-ms` | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
 | `--heartbeat-interval-ms` | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
+| `--restart-command` | `NIXY_OTA_RESTART_COMMAND` | none: nothing is restarted |
 | `ADDR` (positional) | — | `127.0.0.1:8084` |
 
 Precedence: flag > environment variable > default. `--trusted-keys` must
@@ -83,10 +84,11 @@ of the whole `NIXYOTA1` package bytes, matching the fleet's
 `payload_sha256` is still verified against the payload by `Package::verify`.
 
 Rejected packages never change `current` or `active_version`; they set
-`state = 'failed'` with `detail = "rejected:<reason>"`. `failed_version` is
-only replaced when the rejected version is newer than the floor
-`max(active, previous, failed)`, so a rejected downgrade never lowers the
-floor and the same rejected version is not retried in a loop.
+`state = 'failed'` with `detail = "rejected:<reason>"`. They never
+change `failed_version` either: only a failed activation, which starts after
+signature verification, raises the floor `max(active, previous, failed)`.
+Otherwise one unsigned offer with a high version number could block every later
+update.
 
 Starting an activation commits `state = 'activating'`, moves the current
 release to `previous_version`/`previous_sha256`, and clears
@@ -101,6 +103,15 @@ Health check: `argv[0]` executed directly (no shell) with `cwd` set to
 `current` symlink is restored to the previous release and the state becomes
 `rolled_back` with reason `health_check_failed`. On success the release is
 confirmed `active`.
+
+After an activation the agent deletes every release folder except the active one
+and the one before it, and runs the program given with `--restart-command`, so
+that the services start from the new `current`. The program gets no arguments,
+no shell and `NIXY_OTA_ROOT` in its environment, and is stopped after 30 s. If it
+fails, the release stays active and the state's `detail` is `restart_failed`,
+because the old program may still be running. Without the option nothing is
+restarted. The agent runs the program again at startup when it was interrupted,
+or when recovery points `current` at another release.
 
 Startup recovery rolls back any `activating` state: `current` is pointed at
 the previous release (removed when none exists), the attempted version is
@@ -128,7 +139,7 @@ Every `--heartbeat-interval-ms` the agent queries `bench/gateway/ota` with
 ```json
 {"schema":1,"op":"heartbeat","device_id":"pi-gateway-01","kind":"pi-os",
  "target":"pi-gateway","installed_version":1,"installed_sha256":"<64 hex>",
- "state":"active","detail":"activated"}
+ "state":"active","detail":"activated","attempt_sha256":null}
 ```
 
 `installed_version` is `0` and `installed_sha256` is `null` when no release is
@@ -157,7 +168,12 @@ is in progress. A `failed` or `rolled_back` attempt outcome is reported once
 affected rollout; later heartbeats report the steady state — `active` at the
 installed release, or `idle` — so a later rollout can still be offered. After
 a restart, a persisted `rolled_back`/`failed` state (e.g. interrupted-update
-recovery) is reported once on the first accepted heartbeat.
+recovery) is reported once on the first accepted heartbeat. `attempt_sha256`
+names the package such a state is about, so the fleet does not hold an old
+failure against a new rollout.
+
+While an offer is downloaded and installed, heartbeats go on with
+`state = "activating"` and `detail = "updating"`.
 
 **Update offer.** The offer metadata is checked first (kind/target, size cap,
 and the §4.2.4 version rules). `wrong_target`, `too_large`, `downgrade`,
@@ -183,7 +199,10 @@ SHA-256 equals the offered `sha256`, and installs through the M4-5 state
 machine. The next heartbeat reports the resulting state. Error replies
 (`invalid`, `not_found`, `error`), malformed replies, timeouts, and an
 assembled hash mismatch are retried: chunk errors retry the same offset,
-a hash mismatch restarts the download from offset 0.
+a hash mismatch restarts the download from offset 0. After 10 unanswered
+queries in a row the agent stops the download and returns to polling, and the
+fleet offers the package again. After 10 error replies in a row, or three hash
+mismatches, it reports `rejected:download_failed`.
 
 **Retry and backoff.** Failed heartbeat attempts (transport error, timeout,
 no reply, `invalid`/`error` reply) and failed chunk fetches retry with the
@@ -223,9 +242,14 @@ Reply:
   `detail = "already_installed"`.
 - `rejected` with `reason` `wrong_target`, `downgrade`, `version_conflict`,
   `failed_unchanged`, `too_large`, or `busy` (another install is in progress,
-  or a delivery session for a different sha256 is open). Metadata rejections
-  other than `busy` are recorded like package rejections (`state = 'failed'`,
-  `detail = "rejected:<reason>"`); `busy` leaves the device state unchanged.
+<<<<<<< HEAD
+  or a delivery session for a different sha256 is open; a session without a
+  `begin` or an accepted chunk for 30 s is abandoned and gives way). A refused
+=======
+  or a delivery session for a different sha256 is open). A refused
+>>>>>>> origin/main
+  `begin` is logged and answered; it never changes the device state, because
+  its metadata is unverified.
 - Malformed requests get `rejected` with `reason = "invalid"`; internal
   failures use `io_error` / `state_error`.
 

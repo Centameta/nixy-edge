@@ -26,7 +26,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       circuit: ${{ steps.filter.outputs.circuit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
       - id: filter
@@ -42,8 +42,8 @@ jobs:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cmd-format: nix develop --no-update-lock-file -c {0}
@@ -68,15 +68,15 @@ jobs:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       # The LabWired build depends only on the vendored tree and the toolchain,
       # so an exact key is enough and there is no fallback key. If xtask changes
       # the build flags, Cargo notices and rebuilds.
       - id: key
         shell: bash
         run: echo "tree=$(git rev-parse HEAD:third_party/labwired)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/labwired-build
           key: labwired-${{ runner.os }}-${{ steps.key.outputs.tree }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml') }}
@@ -96,8 +96,8 @@ jobs:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cmd-format: nix develop --no-update-lock-file -c {0}
@@ -113,8 +113,8 @@ jobs:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cmd-format: nix develop --no-update-lock-file -c {0}
@@ -124,6 +124,7 @@ jobs:
       - run: cd apps/mobile-ui && trunk build --locked
       - run: bash bench/check.sh --dashboard
       - run: bash bench/check-controller.sh
+      - run: bash bench/check-config.sh
       - run: bash bench/check-replay.sh
       - run: bash bench/check-field-link.sh
       - run: bash bench/check-capacity.sh
@@ -135,6 +136,7 @@ jobs:
       - run: bash bench/check-mobile-config.sh
       - run: bash bench/check-ota-agent.sh
       - run: bash bench/check-ota-rollout.sh
+      - run: bash bench/check-ota-recovery.sh
       - run: bash bench/check-mobile-ota.sh
       - run: bash bench/check-ota-mcu.sh
 
@@ -145,7 +147,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: |
           sudo apt-get update
           sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
@@ -153,7 +155,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: trunk@0.22.2
       # The fleet server does not start without the dashboard.
@@ -162,7 +164,7 @@ jobs:
       - run: bash bench/check-mobile-arm.sh
       # The runner has the Android NDK installed.
       - run: bash hosts/mobile/build.sh arm64-v8a
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nixy-phone-arm64-v8a
           path: target/phone/nixy-phone-arm64-v8a.tar.gz
@@ -176,13 +178,14 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TERMUX_VERSION: v0.118.3
+      TERMUX_SHA256: 3550e61f4d9eb49b712fd1bd9519dc37085a4d8eb597c57a340f0a64859b7144
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: trunk@0.22.2
       - run: bash hosts/mobile/build.sh x86_64
@@ -195,14 +198,14 @@ jobs:
         run: |
           gh release download "$TERMUX_VERSION" --repo termux/termux-app \
             --pattern "termux-app_*_x86_64.apk" --output termux.apk
-          sha256sum termux.apk
+          echo "$TERMUX_SHA256  termux.apk" | sha256sum --check --strict
       # Lets the emulator use hardware virtualization.
       - run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: reactivecircus/android-emulator-runner@v2
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 31
           target: google_apis
@@ -211,7 +214,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cat target/phone-runs/*/report.md >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: phone-run
           path: target/phone-runs
@@ -229,8 +232,8 @@ jobs:
       run:
         shell: nix develop --no-update-lock-file -c bash -e {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cmd-format: nix develop --no-update-lock-file -c {0}
@@ -256,7 +259,7 @@ jobs:
           cargo xtask slice-report ${baseline:+--baseline "$baseline"} > target/slice-runs/report.md
           cat target/slice-runs/report.md >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: slice-run
           path: |
@@ -279,7 +282,7 @@ jobs:
       pull-requests: write
     steps:
       # There is no artifact when the slice job failed before the slice ran.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: slice-run

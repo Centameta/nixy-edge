@@ -5,7 +5,7 @@
     "records": "docs/evidence/wire-protocol.rst",
     "id_prefix": "WP-",
     "builds": {
-      "no_std_thumbv7em": ["cargo", "build", "--locked", "-p", "wire-protocol", "--target", "thumbv7em-none-eabihf"]
+      "no_std_thumbv7m": ["cargo", "build", "--locked", "-p", "wire-protocol", "--target", "thumbv7m-none-eabi"]
     }
   }
 }

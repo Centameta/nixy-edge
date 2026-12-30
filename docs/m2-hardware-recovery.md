@@ -190,11 +190,11 @@ Embassy blocking HAL (no executor dependency):
 
 1. Initialise the board, SysTick delay (8 MHz HSI), USART2 full-duplex on
    PA3 (RX) and PA2 (TX) at 115200 8N1, and BME280 on I2C1 once.
-2. Read the two boot-prefix slots from the last 1 KiB flash page
-   (`0x0801_FC00`); choose this boot's prefix and persist the next one (§4.2.1).
+2. Read the two boot-prefix slots from their flash pages (`0x0801_FC00` and
+   `0x0801_F400`); choose this boot's prefix and persist the next one (§4.2.1).
 3. Loop:
-   - poll USART2 RX (`pac::USART2.sr().read().rxne()` then read one byte into
-     a line buffer until `\n`), decode a complete line with
+   - take the bytes that the USART2 receive interrupt has stored (Embassy's
+     `BufferedUart`) into a line buffer until `\n`, decode a complete line with
      `decode_uart_line`; a `DesiredConfig` for node `[2; 16]` with a revision
      strictly higher than the applied revision updates the interval, sets the
      applied revision, and emits `APPLIED <hex>\r\n`; stale revisions and
@@ -202,8 +202,11 @@ Embassy blocking HAL (no executor dependency):
    - when the interval has elapsed, sample the BME280, emit
      `TELEMETRY <hex>\r\n` with `record_id(prefix, sequence)`, and increment
      the sequence;
-   - sleep in 10 ms slices (`delay_ms(10)`) while polling RX so a `CONFIG`
-     line is applied promptly without blocking the sensor cadence.
+   - sleep in 10 ms slices with interrupts enabled, so a `CONFIG` line is
+     applied promptly without blocking the sensor cadence. Reading the receiver
+     only once per slice would lose most of the line: the F103 holds one byte,
+     and at 115200 baud the next one arrives after 87 us. LabWired queues
+     injected bytes, so only a board can show the difference (M2-14).
 4. Sensor errors skip that sample; invalid or overlong lines are discarded and
    the line buffer resets. The firmware never writes debug text on USART2 —
    the field link carries only protocol lines.
@@ -231,24 +234,25 @@ establish physical sensor accuracy or UART electricals.
 
 #### 4.2.1 Boot-prefix persistence (record identity across restarts)
 
-- **Flash layout:** last 1 KiB page `0x0801_FC00..0x0801_FFFF`. Two 32-byte
-  slots at `0x0801_FC00` (A) and `0x0801_FC20` (B), each holding a 20-byte
-  record: magic `NIXYBOOT` (8 bytes ASCII), prefix `u64` little-endian
+- **Flash layout:** two 32-byte slots, each at the start of a 1 KiB page of its
+  own: `0x0801_FC00` (A) and `0x0801_F400` (B). The page between them is the
+  bootloader's state in the M4 layout. Each slot holds a 20-byte record: magic `NIXYBOOT` (8 bytes ASCII), prefix `u64` little-endian
   (8 bytes), CRC-32 (IEEE, little-endian, 4 bytes) over the 16-byte
   magic+prefix.
 - **Boot algorithm:** read both slots; a slot is valid when the magic matches
   and the CRC checks. `current` is the highest valid prefix (blank or both
   invalid -> 0); this boot's record prefix is `current`; `next = current + 1`.
-  If exactly one slot is valid, program `next` into the invalid slot without
-  an erase. If both are valid, erase the page (`PER`/`AR`/`STRT`) and program
-  `next` into slot A. If neither is valid, program `1` into slot A. Unlock
+  Write `next` into the slot that does not hold `current`, erasing its page
+  (`PER`/`AR`/`STRT`) first unless the slot is blank. If neither is valid, write
+  `1` into slot A. Unlock
   `KEYR` (`0x4567_0123`, `0xCDEF_89AB`), clear status flags, program 16-bit
   halfwords with `PG`, wait for completion, lock.
 - **Fail closed:** after programming, read the slot back and verify magic and
   CRC. If the write or verification fails, do not emit telemetry (the node
-  must not reuse an old prefix and silently collide). A torn write leaves the
-  other slot valid, so the next boot recovers.
-- **Wear:** one page erase per two boots (1 KiB page, ~10k erase cycles is
+  must not reuse an old prefix and silently collide). An erase or write that
+  loses power leaves the other slot valid, because it is in another page, so the
+  next boot recovers. A host test cuts the power at every step.
+- **Wear:** each page is erased once per two boots (1 KiB page, ~10k erase cycles is
   the F1 datasheet order) — acceptable for a bench node, noted as a risk for
   long-lived deployments.
 - **Host tests:** pure slot logic lives in `firmware/stm32-node/src/identity.rs`

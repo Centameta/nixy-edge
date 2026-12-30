@@ -20,6 +20,17 @@ use sha2::{Digest, Sha256};
 use crate::store::{AgentState, ReleaseCandidate, ReleaseVersion, StateRow, Store, StoreError};
 use ota::{self, PackageKind, VersionDecision, VersionRecord};
 
+/// State detail of a release that is active and whose services run it.
+const ACTIVATED: &str = "activated";
+/// State detail between the activation and the end of the restart command, so
+/// that a restarted agent knows that the command may not have run.
+const RESTART_PENDING: &str = "restart_pending";
+/// State detail of an active release whose restart command failed: the services
+/// may still run the release before it.
+const RESTART_FAILED: &str = "restart_failed";
+/// How long the restart command may take.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `fn(&str)` logger used for all agent log lines (§4.4.4).
 pub(crate) type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -30,6 +41,8 @@ pub(crate) struct AgentConfig {
     pub target: String,
     pub max_package_bytes: usize,
     pub health_timeout_ms: u64,
+    /// Program that restarts the services which run from `current`.
+    pub restart_command: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +196,20 @@ impl Agent {
         self.install_package_with_sha(&package, &sha256, now_ms)
     }
 
-    /// Reject an offered package at metadata-check time (before chunks are
+    /// Log a refused phone `begin` without recording it: the metadata is
+    /// unverified and anyone who reaches the device key can send it, so it
+    /// must not change the state the fleet and `/api/status` report.
+    pub(crate) fn decline_offer(&self, version: u32, sha256: &str, reason: &str) {
+        self.log_rejected(version, sha256, reason);
+    }
+
+    fn log_rejected(&self, version: u32, sha256: &str, reason: &str) {
+        (self.log)(&format!(
+            "OTA package rejected version={version} sha256={sha256} reason={reason}"
+        ));
+    }
+
+    /// Reject a fleet offer at metadata-check time (before chunks are
     /// downloaded), logging and recording the rejection (§4.4.2).
     pub(crate) fn reject_offer(
         &mut self,
@@ -323,6 +349,9 @@ impl Agent {
                     "OTA staging failed version={}: {detail}",
                     record.version
                 ));
+                // Give the space back: a full disk is a common reason.
+                let staging = self.config.root.join("staging");
+                let _ = remove_path(&staging.join(format!("{}.tmp", record.version)));
                 Err(self.reject(record.version, sha256, "stage_failed", now_ms))
             }
         }
@@ -438,11 +467,16 @@ impl Agent {
                     "OTA health check passed version={}",
                     record.version
                 ));
+                let detail = match self.config.restart_command {
+                    Some(_) => RESTART_PENDING,
+                    None => ACTIVATED,
+                };
                 if let Err(error) = self.store.confirm_active(
                     &ReleaseVersion {
                         version: record.version,
                         sha256: sha256.to_string(),
                     },
+                    detail,
                     now_ms,
                 ) {
                     (self.log)(&format!("OTA state store error: {error}"));
@@ -459,12 +493,18 @@ impl Agent {
                     record.version,
                     version_or_none(previous_version)
                 ));
+                prune_releases(
+                    &self.config.root,
+                    &[Some(record.version), previous_version],
+                    &self.log,
+                );
+                let detail = restart_services(&self.config, &mut self.store, &self.log, now_ms);
                 self.outcome(
                     InstallOutcomeKind::Installed,
                     "",
                     record.version,
                     sha256,
-                    "activated",
+                    detail,
                 )
             }
             HealthOutcome::Failed { exit } => {
@@ -505,9 +545,7 @@ impl Agent {
     }
 
     fn reject(&mut self, version: u32, sha256: &str, reason: &str, now_ms: i64) -> InstallOutcome {
-        (self.log)(&format!(
-            "OTA package rejected version={version} sha256={sha256} reason={reason}"
-        ));
+        self.log_rejected(version, sha256, reason);
         if let Err(error) = self.store.record_rejection(version, sha256, reason, now_ms) {
             (self.log)(&format!("OTA state store error: {error}"));
         }
@@ -871,7 +909,28 @@ fn reconcile_current(root: &Path, state: &StateRow, log: &Logger) -> io::Result<
 /// Startup recovery for interrupted updates (§4.4.4): `Store::open` already
 /// rolled back any `activating` state; record the attempted (still `staged`)
 /// version as `failed` and point `current` at the previous release.
-pub(crate) fn recover_interrupted(
+///
+/// Services that already started from the interrupted release, or that an
+/// interrupted restart command left on the old one, are restarted.
+pub(crate) fn recover(
+    config: &AgentConfig,
+    store: &mut Store,
+    log: &Logger,
+    now_ms: i64,
+) -> io::Result<()> {
+    let current = config.root.join("current");
+    let before = fs::read_link(&current).ok();
+    recover_interrupted(&config.root, store, log, now_ms)?;
+    let state = store.state().map_err(store_error)?;
+    if state.active.is_some()
+        && (fs::read_link(&current).ok() != before || state.detail == RESTART_PENDING)
+    {
+        restart_services(config, store, log, now_ms);
+    }
+    Ok(())
+}
+
+fn recover_interrupted(
     root: &Path,
     store: &mut Store,
     log: &Logger,
@@ -905,6 +964,64 @@ pub(crate) fn recover_interrupted(
     prepare_directories(root)
 }
 
+/// Restart the services that run from `current` with the configured command.
+/// Returns the state detail to report.
+fn restart_services(
+    config: &AgentConfig,
+    store: &mut Store,
+    log: &Logger,
+    now_ms: i64,
+) -> &'static str {
+    let Some(program) = &config.restart_command else {
+        return ACTIVATED;
+    };
+    let mut command = std::process::Command::new(program);
+    command
+        .stdin(std::process::Stdio::null())
+        .env("NIXY_OTA_ROOT", &config.root);
+    let detail = match run_bounded(command, RESTART_TIMEOUT) {
+        HealthOutcome::Passed => {
+            log("OTA restart command finished");
+            ACTIVATED
+        }
+        HealthOutcome::Failed { exit } => {
+            log(&format!("OTA restart command failed exit={exit}"));
+            RESTART_FAILED
+        }
+    };
+    // After a rollback the detail says why: keep it.
+    let pending = store
+        .state()
+        .is_ok_and(|state| state.detail == RESTART_PENDING);
+    if pending && let Err(error) = store.set_detail(detail, now_ms) {
+        log(&format!("OTA state store error: {error}"));
+    }
+    detail
+}
+
+/// Delete release folders other than `keep`: only the active release and the
+/// one before it can be needed again.
+fn prune_releases(root: &Path, keep: &[Option<u32>], log: &Logger) {
+    let Ok(entries) = fs::read_dir(root.join("releases")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(version) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if keep.contains(&Some(version)) {
+            continue;
+        }
+        match remove_path(&entry.path()) {
+            Ok(()) => log(&format!("OTA removed old release version={version}")),
+            Err(error) => log(&format!(
+                "OTA removing old release failed version={version}: {error}"
+            )),
+        }
+    }
+}
+
 fn version_or_none(version: Option<u32>) -> String {
     match version {
         Some(version) => version.to_string(),
@@ -935,6 +1052,11 @@ pub(crate) fn run_health_check(
         .env("NIXY_OTA_RELEASE_DIR", release_dir)
         .env("NIXY_OTA_DEVICE_ID", &config.device_id)
         .env("NIXY_OTA_TARGET", &config.target);
+    run_bounded(command, Duration::from_millis(config.health_timeout_ms))
+}
+
+/// Run a program to its end, or kill it after `timeout`.
+fn run_bounded(mut command: std::process::Command, timeout: Duration) -> HealthOutcome {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -943,7 +1065,7 @@ pub(crate) fn run_health_check(
             };
         }
     };
-    let deadline = Instant::now() + Duration::from_millis(config.health_timeout_ms);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -995,6 +1117,7 @@ mod tests {
             target: "pi-gateway".into(),
             max_package_bytes: 67_108_864,
             health_timeout_ms: 5000,
+            restart_command: None,
         }
     }
 
@@ -1321,6 +1444,27 @@ mod tests {
     }
 
     #[test]
+    fn staging_failure_does_not_blacklist_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _) = make_agent(&dir);
+        // A file where the staging directory belongs makes every write fail,
+        // as a full disk would.
+        let staging = dir.path().join("staging");
+        let _ = fs::remove_dir_all(&staging);
+        fs::write(&staging, b"").unwrap();
+        let v1 = package_from_fixture("pi-os-v1.nixyota");
+        let outcome = agent.install_package(&v1, 1000);
+        assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
+        assert_eq!(outcome.reason, "stage_failed");
+
+        fs::remove_file(&staging).unwrap();
+        assert_eq!(
+            agent.install_package(&v1, 2000).outcome,
+            InstallOutcomeKind::Installed
+        );
+    }
+
+    #[test]
     fn rejected_downgrade_after_rollback_keeps_failed_floor() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, _) = make_agent(&dir);
@@ -1531,6 +1675,92 @@ mod tests {
         assert_eq!(releases[1].state, "active");
     }
 
+    /// A restart command that notes the release it was run for in `restarts`.
+    fn restart_command(dir: &tempfile::TempDir, exit: u8) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.path().join("restart.sh");
+        let script = format!(
+            "#!/bin/sh\nreadlink \"$NIXY_OTA_ROOT/current\" >>\"$NIXY_OTA_ROOT/restarts\"\nexit {exit}\n"
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn restarts(dir: &tempfile::TempDir) -> String {
+        fs::read_to_string(dir.path().join("restarts")).unwrap_or_default()
+    }
+
+    #[test]
+    fn services_restart_after_an_activation_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _logs) = make_agent(&dir);
+        agent.config.restart_command = Some(restart_command(&dir, 0));
+        let install = |agent: &mut Agent, name| {
+            agent
+                .install_package(&package_from_fixture(name), 2000)
+                .detail
+        };
+        assert_eq!(install(&mut agent, "pi-os-v1.nixyota"), "activated");
+        assert_eq!(
+            install(&mut agent, "pi-os-v4-bad-health.nixyota"),
+            "health_check_failed"
+        );
+        assert_eq!(restarts(&dir), "releases/1\n");
+        assert_eq!(install(&mut agent, "pi-os-v5.nixyota"), "activated");
+        assert_eq!(restarts(&dir), "releases/1\nreleases/5\n");
+
+        agent.config.restart_command = Some(restart_command(&dir, 3));
+        assert_eq!(install(&mut agent, "pi-os-v7.nixyota"), "restart_failed");
+        let state = agent.store.state().unwrap();
+        assert_eq!(state.detail, "restart_failed");
+        assert_eq!(state.active.unwrap().version, 7);
+    }
+
+    #[test]
+    fn an_interrupted_restart_runs_again_when_the_agent_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _logs) = make_agent(&dir);
+        agent.install_package(&package_from_fixture("pi-os-v1.nixyota"), 2000);
+        agent.config.restart_command = Some(restart_command(&dir, 0));
+        let log: Logger = Arc::new(|_: &str| {});
+
+        recover(&agent.config, &mut agent.store, &log, 3000).unwrap();
+        assert_eq!(restarts(&dir), "");
+
+        agent.store.set_detail(RESTART_PENDING, 4000).unwrap();
+        recover(&agent.config, &mut agent.store, &log, 5000).unwrap();
+        assert_eq!(restarts(&dir), "releases/1\n");
+        assert_eq!(agent.store.state().unwrap().detail, "activated");
+
+        // The services started from a release that is taken back.
+        set_current(dir.path(), Some(5)).unwrap();
+        recover(&agent.config, &mut agent.store, &log, 6000).unwrap();
+        assert_eq!(restarts(&dir), "releases/1\nreleases/1\n");
+    }
+
+    #[test]
+    fn only_the_active_and_the_previous_release_stay_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _logs) = make_agent(&dir);
+        fs::create_dir_all(dir.path().join("releases/notes")).unwrap();
+        for name in [
+            "pi-os-v1.nixyota",
+            "pi-os-v4-bad-health.nixyota",
+            "pi-os-v5.nixyota",
+            "pi-os-v7.nixyota",
+        ] {
+            agent.install_package(&package_from_fixture(name), 2000);
+        }
+        let mut left: Vec<String> = fs::read_dir(dir.path().join("releases"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["5", "7", "notes"]);
+    }
+
     #[test]
     fn recover_interrupted_without_previous_removes_current() {
         let dir = tempfile::tempdir().unwrap();
@@ -1594,6 +1824,7 @@ mod tests {
                     version: 1,
                     sha256: sha(1),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -1634,9 +1865,30 @@ mod tests {
             OfferDecision::Rejected("version_conflict")
         );
         let s9 = sha(9);
+        // A rejection leaves the floor alone; a failed activation raises it.
         agent
             .store
             .record_rejection(9, &s9, "wrong_target", 2000)
+            .unwrap();
+        assert_eq!(
+            agent
+                .check_offer(&OfferMeta {
+                    kind: PackageKind::PiOs,
+                    target,
+                    version: 2,
+                    sha256: &sha(2),
+                    size: 100,
+                })
+                .unwrap(),
+            OfferDecision::Ready
+        );
+        let release = ReleaseVersion {
+            version: 9,
+            sha256: s9.clone(),
+        };
+        agent
+            .store
+            .rollback_failed(&release, "health_check_failed", 2000)
             .unwrap();
         assert_eq!(
             agent

@@ -19,12 +19,12 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path as UrlPath, State,
         rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
     },
     http::{StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -402,8 +402,10 @@ pub(crate) fn router(state: ApiState, ui_dir: impl AsRef<Path>) -> Router {
             post(upload_ota_package).layer(DefaultBodyLimit::max(ota_max_bytes)),
         )
         .route("/api/ota/deliver", post(deliver_ota_package))
+        .route("/api/ota/deliveries/{id}", delete(cancel_ota_delivery))
         .with_state(state)
         .fallback_service(ServeDir::new(ui_dir))
+        .layer(axum::middleware::from_fn(local_web::require_local))
 }
 
 /// Rejects any HTTP bind address that is not loopback.
@@ -813,6 +815,31 @@ async fn deliver_ota_package(
             };
             (status, [(CACHE_CONTROL.as_str(), NO_STORE)], Json(body)).into_response()
         }
+        Err(error) => ota_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            error.to_string(),
+        ),
+    }
+}
+
+/// `DELETE /api/ota/deliveries/{id}`: drops a delivery that is still pending.
+async fn cancel_ota_delivery(State(state): State<ApiState>, UrlPath(id): UrlPath<i64>) -> Response {
+    let cancelled = state.store.lock().await.cancel_ota_delivery(id).await;
+    match cancelled {
+        Ok(Some(true)) => {
+            (StatusCode::NO_CONTENT, [(CACHE_CONTROL.as_str(), NO_STORE)]).into_response()
+        }
+        Ok(Some(false)) => ota_error(
+            StatusCode::CONFLICT,
+            "not_pending",
+            format!("delivery {id} is finished"),
+        ),
+        Ok(None) => ota_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown delivery {id}"),
+        ),
         Err(error) => ota_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage",
@@ -1931,6 +1958,18 @@ mod tests {
         let (_, _, body) = http_request(addr, "GET", "/api/ota", None).await;
         let status_body: OtaResponse = serde_json::from_str(&body).unwrap();
         assert!(status_body.deliveries[0].reported);
+
+        // Only a pending delivery can be cancelled, once.
+        let typo = serde_json::json!({"device_id": "pi-gatway-01", "sha256": sha1}).to_string();
+        let (status, _, body) = http_request(addr, "POST", "/api/ota/deliver", Some(&typo)).await;
+        assert_eq!(status, 202);
+        let queued: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let typo_path = format!("/api/ota/deliveries/{}", queued["id"]);
+        let finished_path = format!("/api/ota/deliveries/{delivery_id}");
+        for (path, expected) in [(&finished_path, 409), (&typo_path, 204), (&typo_path, 404)] {
+            let (status, _, _) = http_request(addr, "DELETE", path, None).await;
+            assert_eq!(status, expected, "{path}");
+        }
 
         handle.abort();
     }

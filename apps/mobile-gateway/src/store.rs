@@ -1642,10 +1642,12 @@ impl Store {
     }
 
     /// Inserts a `pending` delivery for `(device_id, sha256)`, or returns the
-    /// existing row unchanged.
+    /// existing row. A `failed` row goes back to `pending`: asking again is how
+    /// a person retries once the cause is gone, and the device decides anew.
+    /// Every other existing row is returned unchanged.
     ///
-    /// Returns `(row, created)` where `created` is `true` only when a new
-    /// `pending` row was inserted. The `UNIQUE (device_id, sha256)` constraint
+    /// Returns `(row, queued)` where `queued` is `true` only when a new
+    /// `pending` row was inserted or a `failed` one was queued again. The `UNIQUE (device_id, sha256)` constraint
     /// makes the insert idempotent across retries and restarts.
     ///
     /// # Errors
@@ -1680,6 +1682,16 @@ impl Store {
             )
             .await
             .map_err(|source| sqlite_error(path, source))?;
+        let requeued = tx
+            .execute(
+                "UPDATE ota_deliveries \
+                 SET state = 'pending', detail = '', active_version = NULL, active_sha256 = NULL, \
+                     updated_at_ms = ?1, reported_at_ms = NULL \
+                 WHERE device_id = ?2 AND sha256 = ?3 AND state = 'failed'",
+                (now_ms, device_id.to_string(), sha256.to_string()),
+            )
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
         let row = ota_delivery_by_pair_conn(&tx, path, device_id, sha256)
             .await?
             .ok_or_else(|| StoreError::CorruptRow {
@@ -1689,7 +1701,41 @@ impl Store {
         tx.commit()
             .await
             .map_err(|source| sqlite_error(path, source))?;
-        Ok((row, inserted > 0))
+        Ok((row, inserted + requeued > 0))
+    }
+
+    /// Deletes a `pending` delivery, for example one to a mistyped device.
+    ///
+    /// Returns `None` when no such delivery exists and `Some(false)` when it
+    /// already has a terminal state, which is kept for the fleet report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction fails or
+    /// [`StoreError::CorruptRow`] when the row cannot be read.
+    pub async fn cancel_ota_delivery(&mut self, id: i64) -> Result<Option<bool>, StoreError> {
+        let path = &self.path;
+        let tx = self
+            .conn
+            .transaction()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM ota_deliveries WHERE id = ?1 AND state = 'pending'",
+                (id,),
+            )
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        let kept = ota_delivery_by_id_conn(&tx, path, id).await?;
+        tx.commit()
+            .await
+            .map_err(|source| sqlite_error(path, source))?;
+        Ok(match (deleted > 0, kept) {
+            (true, _) => Some(true),
+            (false, Some(_)) => Some(false),
+            (false, None) => None,
+        })
     }
 
     /// Returns every delivery row ordered by `id`, oldest first.
@@ -1708,40 +1754,22 @@ impl Store {
         .await
     }
 
-    /// Returns the oldest `pending` delivery row, or `None` when none is
-    /// pending.
+    /// Returns the `pending` delivery rows, oldest first.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] when the query fails or
     /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
     /// or value.
-    pub async fn next_pending_ota_delivery(&self) -> Result<Option<OtaDeliveryRow>, StoreError> {
-        let mut rows = self
-            .conn
-            .query(
-                "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
-                 created_at_ms, updated_at_ms, reported_at_ms \
-                 FROM ota_deliveries WHERE state = 'pending' ORDER BY id LIMIT 1",
-                (),
-            )
-            .await
-            .map_err(|source| self.sqlite_error(source))?;
-        let Some(row) = rows
-            .next()
-            .await
-            .map_err(|source| self.sqlite_error(source))?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(decode_ota_delivery(&row, &self.path)?))
+    pub async fn pending_ota_deliveries(&self) -> Result<Vec<OtaDeliveryRow>, StoreError> {
+        self.query_ota_deliveries(
+            "SELECT id, device_id, sha256, version, state, detail, active_version, active_sha256, \
+             created_at_ms, updated_at_ms, reported_at_ms \
+             FROM ota_deliveries WHERE state = 'pending' ORDER BY id",
+        )
+        .await
     }
 
-    /// Returns terminal deliveries not yet accepted by the fleet server,
-    /// ordered by `id`, oldest first.
-    ///
-    /// # Errors
-    ///
     /// Returns [`StoreError::Sqlite`] when the query fails or
     /// [`StoreError::CorruptRow`] when a stored column has an unexpected type
     /// or value.
@@ -1759,7 +1787,8 @@ impl Store {
     /// `begin`) reply on a `pending` delivery row.
     ///
     /// Only rows still `pending` are updated: a terminal state is immutable,
-    /// so a repeated call returns the existing row unchanged.
+    /// so a repeated call returns the existing row unchanged. Returns `None`
+    /// when the delivery was cancelled.
     ///
     /// # Errors
     ///
@@ -1769,7 +1798,7 @@ impl Store {
         &mut self,
         id: i64,
         update: &OtaDeliveryUpdate<'_>,
-    ) -> Result<OtaDeliveryRow, StoreError> {
+    ) -> Result<Option<OtaDeliveryRow>, StoreError> {
         let path = &self.path;
         let tx = self
             .conn
@@ -1791,12 +1820,7 @@ impl Store {
         )
         .await
         .map_err(|source| sqlite_error(path, source))?;
-        let row = ota_delivery_by_id_conn(&tx, path, id)
-            .await?
-            .ok_or_else(|| StoreError::CorruptRow {
-                path: path.clone(),
-                column: "ota_deliveries",
-            })?;
+        let row = ota_delivery_by_id_conn(&tx, path, id).await?;
         tx.commit()
             .await
             .map_err(|source| sqlite_error(path, source))?;
@@ -4179,6 +4203,7 @@ mod tests {
                     },
                 )
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(finished.state, OtaDeliveryState::Installed);
             assert_eq!(finished.detail, "health check passed");
@@ -4200,6 +4225,7 @@ mod tests {
                     },
                 )
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(unchanged, finished);
 
@@ -4270,5 +4296,76 @@ mod tests {
                 .unwrap()
         );
         assert!(store.unreported_ota_deliveries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ota_delivery_failed_is_queued_again_and_pending_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(&dir.path().join("store.db"), StoreCaps::default()).await;
+        let sha = ota_sha('a');
+        let finish = |state| OtaDeliveryUpdate {
+            state,
+            detail: "busy",
+            active_version: Some(1),
+            active_sha256: None,
+            updated_at_ms: 2_000,
+        };
+        let (row, _) = store
+            .insert_ota_delivery("pi-gateway-01", &sha, 2, 1_000)
+            .await
+            .unwrap();
+        store
+            .finish_ota_delivery(row.id, &finish(OtaDeliveryState::Failed))
+            .await
+            .unwrap();
+        store
+            .mark_ota_delivery_reported(row.id, 2_500)
+            .await
+            .unwrap();
+        // Asking again queues the failed delivery anew, with its own report.
+        let (again, queued) = store
+            .insert_ota_delivery("pi-gateway-01", &sha, 2, 3_000)
+            .await
+            .unwrap();
+        assert!(queued);
+        assert_eq!(
+            again,
+            OtaDeliveryRow {
+                updated_at_ms: 3_000,
+                ..row.clone()
+            }
+        );
+        // A rolled-back release stays as it is.
+        store
+            .finish_ota_delivery(row.id, &finish(OtaDeliveryState::RolledBack))
+            .await
+            .unwrap();
+        let (kept, queued) = store
+            .insert_ota_delivery("pi-gateway-01", &sha, 2, 4_000)
+            .await
+            .unwrap();
+        assert!(!queued);
+        assert_eq!(kept.state, OtaDeliveryState::RolledBack);
+        assert_eq!(
+            store.cancel_ota_delivery(row.id).await.unwrap(),
+            Some(false)
+        );
+
+        let (typo, _) = store
+            .insert_ota_delivery("pi-gatway-01", &sha, 2, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.cancel_ota_delivery(typo.id).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(store.cancel_ota_delivery(typo.id).await.unwrap(), None);
+        assert!(store.pending_ota_deliveries().await.unwrap().is_empty());
+        // A reply that arrives after the cancel changes nothing.
+        let late = store
+            .finish_ota_delivery(typo.id, &finish(OtaDeliveryState::Installed))
+            .await
+            .unwrap();
+        assert_eq!(late, None);
     }
 }

@@ -110,6 +110,7 @@ crates/
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   device-description/src/lib.rs  Device description parser and supported targets (implemented)
   node-faults/src/lib.rs     Fault IDs, scenarios, and the field-link injector (implemented)
+  local-web/src/lib.rs       Keeps web pages from other sites away from the local HTTP APIs (implemented)
   storage/src/lib.rs         SQLite reading, fault, config, and OTA state store with versioned migrations (implemented)
   ota/src/lib.rs             Signed NIXYOTA1 package format, manifest, Ed25519 verification, MCU image signature (implemented)
   features/src/lib.rs        Shared feature extraction
@@ -122,7 +123,7 @@ hosts/
   ubuntu/                    Server and database deployment
   mobile/                    Phone build, device check and runbook (M3-H1a, M3-H1b, M3-H2)
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config, fixtures, and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-swap-part.sh, check-debug.py, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh, check-ota-agent.sh, check-ota-rollout.sh, check-mobile-ota.sh, check-ota-mcu.sh)
+bench/                       Local Zenoh config, fixtures, and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-swap-part.sh, check-debug.py, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh, check-ota-agent.sh, check-ota-rollout.sh, check-ota-recovery.sh, check-mobile-ota.sh, check-ota-mcu.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```
@@ -141,3 +142,9 @@ xtask/                       Rust orchestration for cross-workspace checks
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
 - [Deployment profiles](docs/deployment-profiles.md): field environments, sensor workloads, and safety, security, and qualification evidence.
 - [Architecture decision log](docs/decisions.md): why the layout and bench work this way, what we learned, and what to prove next.
+
+## License
+
+nixy-edge is licensed under the [Apache License 2.0](LICENSE). LabWired in
+`third_party/labwired`, and the LabWired files copied into
+`examples/playground`, keep their own MIT license and copyright notices.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Renders the built dashboard in a headless browser from fixture API responses
-# and checks that it shows the latest reading, every fault ID once, and the OTA
-# status panel.
+# and checks that it shows the latest reading, every fault ID once, the OTA
+# status panel, and the advisory alerts panel.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -55,4 +55,5 @@ require_element() {
 }
 
 require_element ota-status div pi-gateway-01 'version 2' online pi-gateway-02 stale paused completed
-echo "Dashboard check passed: latest reading, $(count_lines <<<"$expected") fault IDs, and OTA status rendered"
+require_element advisory-alerts div temp-ewma-baseline 'version 1' 'all nodes' medium high low Advisory 'Needs Human Inspection'
+echo "Dashboard check passed: latest reading, $(count_lines <<<"$expected") fault IDs, OTA status, and advisory alerts rendered"

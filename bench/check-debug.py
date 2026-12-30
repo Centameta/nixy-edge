@@ -39,7 +39,7 @@ def main():
         text = result["content"][0]["text"]
         return text if result["isError"] else json.loads(text)
 
-    sending = line_of("write_line(&mut uart, &message);")
+    sending = line_of("write_line(&message);")
     report = debug(breakpoints=[f"main.rs:{sending}"], expressions=["sequence"], stops=2)
     stops = report["stops"] if isinstance(report, dict) else []
     if len(stops) != 2 or [stop["expressions"]["sequence"] for stop in stops] != ["1", "2"]:
@@ -50,11 +50,11 @@ def main():
         if EXPECTED not in stop["variables"]["message"]:
             sys.exit(f"The reading is not {EXPECTED}: {stop['variables']['message']}")
 
-    # The sensor works, so the firmware must not halt. Two seconds are many
+    # The sensor works, so the firmware must not start over. Two seconds are many
     # simulated ones.
-    report = debug(breakpoints=["stm32_node::halt"], seconds=2)
+    report = debug(breakpoints=["stm32_node::reset_later"], seconds=2)
     if not isinstance(report, dict) or report["status"] != "not_reached":
-        sys.exit(f"Expected the firmware not to halt: {report}")
+        sys.exit(f"Expected the firmware not to start over: {report}")
     if not report["stopped_at"]["backtrace"]:
         sys.exit(f"The report does not say where the firmware was: {report}")
 

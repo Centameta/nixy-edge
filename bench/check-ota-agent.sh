@@ -200,9 +200,9 @@ create_rollout() {
 
 # Builds a bench/device/ota begin request from package metadata.
 begin_payload() {
-    local sha="$1" version="$2" label="$3" size="$4"
+    local sha="$1" version="$2" label="$3" size="$4" offer_target="${5:-$target}"
     printf '{"schema":1,"op":"begin","device_id":"%s","sha256":"%s","kind":"pi-os","target":"%s","version":%s,"label":"%s","size":%s}' \
-        "$device_id" "$sha" "$target" "$version" "$label" "$size"
+        "$device_id" "$sha" "$offer_target" "$version" "$label" "$size"
 }
 
 # Sends one bench/device/ota query; stores the first reply in delivery_reply.
@@ -320,7 +320,7 @@ if grep -Eq '^OTA (package verified|staged) version=3' "$logs/agent1.log"; then
 fi
 require_current 1
 wait_until 10 "agent rejected v3 wrong_target" agent_status_is \
-    "doc['state'] == 'failed' and doc['active_version'] == 1 and doc['failed_version'] == 3 and doc['last_update']['detail'] == 'rejected:wrong_target'"
+    "doc['state'] == 'failed' and doc['active_version'] == 1 and doc['failed_version'] is None and doc['last_update']['version'] == 3 and doc['last_update']['detail'] == 'rejected:wrong_target'"
 wait_log server1 "OTA rollout paused id=$rollout3 device=$device_id reason=failed"
 wait_until 10 "fleet rollout $rollout3 paused" fleet_status_is \
     "[r for r in doc['rollouts'] if r['id'] == $rollout3][0]['state'] == 'paused' and [r for r in doc['rollouts'] if r['id'] == $rollout3][0]['devices'][0]['state'] == 'failed' and [r for r in doc['rollouts'] if r['id'] == $rollout3][0]['devices'][0]['detail'] == 'rejected:wrong_target'"
@@ -376,8 +376,8 @@ require_delivery_reply rejected version_conflict
 wait_log agent1 "OTA package rejected version=5 sha256=$sha5o reason=version_conflict"
 wait_log agent1 "OTA delivery begin device=$device_id version=5 sha256=$sha5o outcome=rejected reason=version_conflict"
 require_current 5
-wait_until 10 "agent rejected v5-other version_conflict" agent_status_is \
-    "doc['state'] == 'failed' and doc['active_version'] == 5 and doc['failed_version'] is None and doc['last_update']['detail'] == 'rejected:version_conflict'"
+wait_until 10 "refused v5-other begin left the state alone" agent_status_is \
+    "doc['state'] == 'active' and doc['active_version'] == 5 and doc['failed_version'] is None"
 
 # v6 slow-health: kill -9 after the activating log line, then restart with the
 # same root and state; startup recovery must restore releases/5.
@@ -424,8 +424,15 @@ require_delivery_reply rejected downgrade
 wait_log agent2 "OTA package rejected version=1 sha256=$sha1 reason=downgrade"
 wait_log agent2 "OTA delivery begin device=$device_id version=1 sha256=$sha1 outcome=rejected reason=downgrade"
 require_current 5
-wait_until 10 "agent rejected v1 downgrade" agent_status_is \
-    "doc['state'] == 'failed' and doc['active_version'] == 5 and doc['failed_version'] == 6 and doc['last_update']['detail'] == 'rejected:downgrade'"
+wait_until 10 "refused v1 begin left the state alone" agent_status_is \
+    "doc['state'] == 'rolled_back' and doc['active_version'] == 5 and doc['failed_version'] == 6 and doc['last_update']['version'] == 6"
+
+# An unsigned begin for another target with the highest version must not raise
+# the floor: v7 below still installs.
+delivery_query "$(begin_payload "$sha1" 4294967295 "$label1" "$size1" pi-gateway-02)"
+require_delivery_reply rejected wrong_target
+wait_until 10 "refused begin left the floor alone" agent_status_is \
+    "doc['state'] == 'rolled_back' and doc['failed_version'] == 6"
 
 # Re-deliver v5: already active with the same bytes -> already_installed.
 delivery_query "$(begin_payload "$sha5" 5 "$label5" "$size5")"

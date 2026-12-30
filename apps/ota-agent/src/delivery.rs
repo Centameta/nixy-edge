@@ -34,6 +34,11 @@ pub(crate) const SCHEMA: u32 = 1;
 /// Largest legal chunk payload (`1..=65536` bytes, §4.3).
 pub(crate) const MAX_CHUNK_BYTES: usize = 65_536;
 
+/// A session without a `begin` or an accepted chunk for this long is abandoned,
+/// for example by a phone that walked out of range, and gives way to another
+/// package. Longer than a phone's longest retry delay plus its query timeouts.
+pub(crate) const SESSION_IDLE_TIMEOUT_MS: i64 = 30_000;
+
 /// One in-progress phone delivery session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Incoming {
@@ -41,6 +46,15 @@ struct Incoming {
     version: u32,
     size: u64,
     bytes_received: u64,
+    last_activity_ms: i64,
+}
+
+impl Incoming {
+    /// A clock that jumped backwards counts as idle too: refusing every other
+    /// package until it catches up would be worse than one restarted delivery.
+    fn is_abandoned(&self, now_ms: i64) -> bool {
+        !(0..SESSION_IDLE_TIMEOUT_MS).contains(&now_ms.saturating_sub(self.last_activity_ms))
+    }
 }
 
 /// Shared state of the `bench/device/ota` queryable.
@@ -89,7 +103,7 @@ impl DeliveryState {
         }
     }
 
-    fn start_session(&mut self, req: &BeginRequest) -> Result<(), String> {
+    fn start_session(&mut self, req: &BeginRequest, now_ms: i64) -> Result<(), String> {
         fs::create_dir_all(&self.incoming_dir).map_err(|error| error.to_string())?;
         OpenOptions::new()
             .create(true)
@@ -102,6 +116,7 @@ impl DeliveryState {
             version: req.version,
             size: req.size,
             bytes_received: 0,
+            last_activity_ms: now_ms,
         });
         Ok(())
     }
@@ -148,7 +163,7 @@ impl DeliveryState {
                 device_reply("have", "", "", req.version, Some(&state_row))
             }
             OfferDecision::Rejected(reason) => {
-                let Some(mut guard) = agent.try_lock() else {
+                let Some(guard) = agent.try_lock() else {
                     self.log_begin(&req, "rejected", "busy");
                     return device_reply(
                         "rejected",
@@ -158,11 +173,11 @@ impl DeliveryState {
                         Some(&state_row),
                     );
                 };
-                guard.reject_offer(req.version, &req.sha256, reason, now_ms);
+                guard.decline_offer(req.version, &req.sha256, reason);
                 self.log_begin(&req, "rejected", reason);
                 device_reply("rejected", reason, "", req.version, Some(&state_row))
             }
-            OfferDecision::Ready => self.begin_ready(req, &state_row, &agent),
+            OfferDecision::Ready => self.begin_ready(req, &state_row, &agent, now_ms),
         }
     }
 
@@ -171,6 +186,7 @@ impl DeliveryState {
         req: BeginRequest,
         state_row: &StateRow,
         agent: &Arc<AgentHandle>,
+        now_ms: i64,
     ) -> Vec<u8> {
         if agent.try_lock().is_none() {
             self.log_begin(&req, "rejected", "busy");
@@ -184,6 +200,17 @@ impl DeliveryState {
         }
         if let Some(session) = &self.session
             && session.sha256 != req.sha256
+            && session.is_abandoned(now_ms)
+        {
+            let sha256 = session.sha256.clone();
+            (self.log)(&format!(
+                "OTA delivery abandoned device={} version={} sha256={sha256}",
+                self.config.device_id, session.version
+            ));
+            self.clear_session_for(&sha256);
+        }
+        if let Some(session) = &self.session
+            && session.sha256 != req.sha256
         {
             self.log_begin(&req, "rejected", "busy");
             return device_reply(
@@ -194,7 +221,7 @@ impl DeliveryState {
                 Some(state_row),
             );
         }
-        match self.start_session(&req) {
+        match self.start_session(&req, now_ms) {
             Ok(()) => {
                 self.log_begin(&req, "ready", "");
                 device_reply("ready", "", "", req.version, Some(state_row))
@@ -212,7 +239,7 @@ impl DeliveryState {
         }
     }
 
-    fn handle_chunk(&mut self, value: &Value) -> Vec<u8> {
+    fn handle_chunk(&mut self, value: &Value, now_ms: i64) -> Vec<u8> {
         let req = match parse_chunk(value) {
             Ok(req) => req,
             Err(detail) => return rejected_reply("invalid", &detail),
@@ -269,6 +296,7 @@ impl DeliveryState {
             return rejected_reply("io_error", &error.to_string());
         }
         session.bytes_received = end;
+        session.last_activity_ms = now_ms;
         to_bytes(&ChunkOkReply {
             schema: SCHEMA,
             outcome: "chunk_ok",
@@ -319,7 +347,7 @@ pub(crate) async fn process_query(
         }
         "chunk" => {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.handle_chunk(&value)
+            guard.handle_chunk(&value, now_ms)
         }
         "commit" => handle_commit(state, &value, now_ms).await,
         other => rejected_reply("invalid", &format!("unknown op {other:?}")),
@@ -394,7 +422,7 @@ async fn handle_commit(state: &Arc<Mutex<DeliveryState>>, value: &Value, now_ms:
         }
         InstallOutcomeKind::RolledBack => (
             "rolled_back",
-            "health_check_failed".to_string(),
+            outcome.reason.clone(),
             outcome.detail.clone(),
         ),
         InstallOutcomeKind::Rejected => {
@@ -761,6 +789,7 @@ mod tests {
             target: "pi-gateway".to_string(),
             max_package_bytes: 67_108_864,
             health_timeout_ms: 5_000,
+            restart_command: None,
         };
         let store = Store::open(root.join("ota.db"), &config.device_id, 1000).unwrap();
         let agent = Agent::new(config.clone(), store, test_trust_store(), Arc::clone(&log));
@@ -998,10 +1027,78 @@ mod tests {
         assert!(logs.contains("reason=downgrade"));
         assert!(logs.contains("reason=wrong_target"));
         assert!(logs.contains("reason=too_large"));
-        // Rejected begin never changes the active release.
+        // Rejected begin changes neither the active release nor the state.
         let state = device_state(&fx);
         assert_eq!(state.active.as_ref().unwrap().version, 5);
-        assert_eq!(state.state, AgentState::Failed);
+        assert_eq!(state.state, AgentState::Active);
+        assert_eq!(state.failed, None);
+    }
+
+    #[tokio::test]
+    async fn refused_begin_does_not_block_later_updates() {
+        let fx = fixture();
+        let v1 = fixture_bytes("pi-os-v1.nixyota");
+        let installed = deliver(&fx, &v1, 1, 1000).await;
+        assert_eq!(installed["outcome"], "installed");
+        let before = device_state(&fx);
+
+        // Unsigned metadata naming the highest version, for another target.
+        let refused = query(&fx, begin_json(&[1, 2, 3], u32::MAX, "pi-gateway-02"))
+            .await
+            .unwrap();
+        assert_eq!(refused["outcome"], "rejected");
+        assert_eq!(refused["reason"], "wrong_target");
+        assert_eq!(device_state(&fx), before);
+
+        // Bytes that fail verification on commit do not raise the floor either.
+        let mut tampered = fixture_bytes("pi-os-v5.nixyota");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let refused = deliver(&fx, &tampered, 5, 1000).await;
+        assert_eq!(refused["outcome"], "rejected");
+        assert_eq!(device_state(&fx).failed, None);
+
+        let v5 = fixture_bytes("pi-os-v5.nixyota");
+        let installed = deliver(&fx, &v5, 5, 1000).await;
+        assert_eq!(installed["outcome"], "installed");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_delivery_gives_way_to_another_package() {
+        let fx = fixture();
+        let v1 = fixture_bytes("pi-os-v1.nixyota");
+        let v5 = fixture_bytes("pi-os-v5.nixyota");
+        let begin = |bytes: &[u8], version, now_ms| {
+            let request = begin_json(bytes, version, "pi-gateway");
+            let mut state = fx.state.lock().unwrap();
+            reply_json(state.handle_begin(&request, now_ms))
+        };
+        assert_eq!(begin(&v1, 1, 0)["outcome"], "ready");
+        let chunk = chunk_json(&sha256_hex(&v1), 0, &v1[..100]);
+        let accepted = fx.state.lock().unwrap().handle_chunk(&chunk, 20_000);
+        assert_eq!(reply_json(accepted)["outcome"], "chunk_ok");
+
+        // The accepted chunk keeps the session alive.
+        let busy = begin(&v5, 5, 20_000 + SESSION_IDLE_TIMEOUT_MS - 1);
+        assert_eq!(busy["reason"], "busy");
+        let ready = begin(&v5, 5, 20_000 + SESSION_IDLE_TIMEOUT_MS);
+        assert_eq!(ready["outcome"], "ready");
+        let part = |bytes: &[u8]| {
+            fx.dir
+                .path()
+                .join("incoming")
+                .join(format!("{}.part", sha256_hex(bytes)))
+        };
+        assert!(!part(&v1).exists());
+        assert!(part(&v5).exists());
+        assert!(log_text(&fx.logs).contains("OTA delivery abandoned device=pi-gateway-01"));
+        // The first phone is told to start over.
+        let late = fx
+            .state
+            .lock()
+            .unwrap()
+            .handle_chunk(&chunk, 20_000 + SESSION_IDLE_TIMEOUT_MS);
+        assert_eq!(reply_json(late)["reason"], "no_begin");
     }
 
     #[tokio::test]

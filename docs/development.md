@@ -45,6 +45,7 @@ bash bench/check-mobile-dedupe.sh
 bash bench/check-mobile-config.sh
 bash bench/check-ota-agent.sh
 bash bench/check-ota-rollout.sh
+bash bench/check-ota-recovery.sh
 bash bench/check-mobile-ota.sh
 bash bench/check-ota-mcu.sh
 bash bench/check-mobile-arm.sh
@@ -126,7 +127,8 @@ repository root. Pass `--dashboard` after building the dashboard to check that
 its HTML is served. Run one bench per machine at a time; the Zenoh router uses
 TCP port `17447`.
 
-`bash bench/check-config.sh` exercises the remote reporting-interval path.
+`bash bench/check-config.sh` exercises the remote reporting-interval path,
+including a node restart, after which the server sends the settings again.
 The fleet server publishes desired configurations on the Zenoh key
 `bench/nodes/config`; `node-sim` applies higher revisions and confirms them on
 `bench/nodes/config-applied`. `POST /config` accepts
@@ -304,6 +306,13 @@ ota-query`), because the fleet never offers a version at or below the
 device's reported version. It prints `OTA agent bench passed: v1-v7 lifecycle,
 tamper/wrong-target/downgrade/version-conflict rejected, bad-health rolled
 back, kill -9 activation recovered, restart durable, 0 bypasses`.
+
+`bash bench/check-ota-recovery.sh` checks that a rollout survives what a healthy
+device can go through. The agent stores a failed v4, is killed, and restarts
+after a v8 rollout was created: its repeated v4 failure must not pause that
+rollout. It is killed again during the v8 download and must be offered the
+package again. The 4 MB download outlasts the 1 s heartbeat timeout and must not
+mark the device stale.
 
 `bash bench/check-ota-rollout.sh` exercises canary-gated rollouts end to end
 with `edge-gateway` hosting the bench router, `fleet-server --db <path>

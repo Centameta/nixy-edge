@@ -48,7 +48,7 @@ jobs:
     steps:
       # Same checkout as ci.yml: newer versions fail on the LabWired subtree's
       # gitlink that has no .gitmodules entry.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain && rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -62,7 +62,7 @@ jobs:
       - run: python3 -m unittest scripts/test_evidence_pack.py
       - run: python3 scripts/evidence_pack.py "${{ matrix.component }}" --check
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: evidence-${{ matrix.component }}
           path: target/evidence/*.tar.gz

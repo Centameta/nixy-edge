@@ -123,4 +123,61 @@ if ((delta < 3)); then
     exit 1
 fi
 
-echo "Config bench passed: desired config applied, stale revision rejected, cadence unchanged."
+# A node keeps its settings in memory, so a restart puts it back on its default
+# interval. The server must notice, stop reporting the settings as applied, and
+# send them again. Settings requested while the node is off must arrive too.
+node_pid="${pids[2]}"
+stop_node() {
+    kill "$node_pid"
+    wait "$node_pid" 2>/dev/null || true
+    unset 'pids[2]'
+}
+start_node() {
+    start node bench/client.json5 env NIXY_RECORD_PREFIX="$1" "$bin_dir/node-sim"
+    node_pid="$!"
+    pids=("${pids[0]}" "${pids[1]}" "$node_pid")
+}
+wait_applied_by_node() {
+    local line="Applied reporting config revision $1 with interval $2 ms"
+    local shown="\"node\":$node,\"revision\":$1,\"interval_ms\":$2"
+    local deadline=$((SECONDS + 30))
+    while ((SECONDS < deadline)); do
+        check_processes
+        if grep -Fq "$line" "$logs/node.log" &&
+            [[ "$(request "http://$addr/config")" == *"$shown"* ]]; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    echo "The restarted node did not get revision $1 back" >&2
+    exit 1
+}
+
+# Longer than the time in which a confirmation may belong to the next boot.
+sleep 10
+stop_node
+start_node 1
+wait_applied_by_node 2 200
+if ! grep -Fq 'Sent desired config again' "$logs/server.log"; then
+    echo "The server did not send the settings again" >&2
+    exit 1
+fi
+echo "Settings restored after a node restart."
+
+stop_node
+request -H 'Content-Type: application/json' \
+    --data "{\"node\":$node,\"revision\":3,\"interval_ms\":300}" "http://$addr/config" >/dev/null
+start_node 2
+wait_applied_by_node 3 300
+echo "Settings requested while the node was off were applied."
+
+for limits in '"revision":4,"interval_ms":4294967295' '"revision":4294967295,"interval_ms":200'; do
+    status="$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 2 \
+        -H 'Content-Type: application/json' --data "{\"node\":$node,$limits}" "http://$addr/config")"
+    if [[ "$status" != 400 ]]; then
+        echo "POST /config accepted $limits: HTTP $status" >&2
+        exit 1
+    fi
+done
+
+echo "Config bench passed: applied, stale revision rejected, restored after a restart."

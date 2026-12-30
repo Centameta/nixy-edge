@@ -15,6 +15,7 @@ members = [
     "crates/device-description",
     "crates/features",
     "crates/inference",
+    "crates/local-web",
     "crates/node-faults",
     "crates/ota",
     "crates/storage",
@@ -27,6 +28,7 @@ exclude = ["third_party/labwired"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+local-web = { path = "crates/local-web" }
 wire-protocol = { path = "crates/wire-protocol" }
 zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }
 
@@ -34,7 +36,7 @@ zenoh = { version = "1.10.2", default-features = false, features = ["transport_t
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/Centameta/nixy-edge"
 
 [workspace.lints.rust]

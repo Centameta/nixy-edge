@@ -4,12 +4,13 @@
 //! applied configs, and detects faults of the nodes given with `--device`.
 
 mod faults;
+mod settings;
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path as UrlPath, State,
         rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
     },
     http::{StatusCode, header::CACHE_CONTROL},
@@ -23,6 +24,7 @@ use inference::{Engine as InferenceEngine, EvaluationReport, ModelArtifact};
 use node_faults::Fault;
 use ota::{Manifest, Package, PackageKind, TrustStore};
 use serde::{Deserialize, Serialize};
+use settings::Settings;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -59,6 +61,8 @@ const DB_PATH_ENV: &str = "NIXY_DB_PATH";
 const DEVICE_FLAG: &str = "--device";
 /// How often to look for silent nodes.
 const SILENCE_CHECK: Duration = Duration::from_millis(100);
+/// How often to look for nodes that lost their settings.
+const SETTINGS_CHECK: Duration = Duration::from_secs(1);
 const DROP_FIRST_ACK_FLAG: &str = "--drop-first-ack";
 /// Environment variable that overrides the repository root for locating the dashboard.
 const NIXY_ROOT_ENV: &str = "NIXY_ROOT";
@@ -319,6 +323,8 @@ struct FleetState {
     backend: Backend,
     /// Nodes watched for faults; one writer at a time keeps their order.
     watches: Mutex<Vec<Watch>>,
+    /// Which nodes still run their settings; shared with [`ConfigState`].
+    settings: Arc<StdMutex<Settings>>,
     last_received: StdMutex<Option<Instant>>,
     drop_first_ack: bool,
     first_ack_dropped: AtomicBool,
@@ -408,6 +414,7 @@ impl FleetState {
         Self {
             backend,
             watches: Mutex::default(),
+            settings: Arc::default(),
             last_received: StdMutex::new(None),
             drop_first_ack,
             first_ack_dropped: AtomicBool::new(false),
@@ -448,7 +455,11 @@ impl FleetState {
     fn watch(mut self, mut nodes: Vec<Watch>, now_ms: i64) -> Result<Self, StorageError> {
         if let Backend::Sqlite(storage) = &self.backend {
             let storage = storage.lock().expect("storage mutex poisoned");
+            let applied = storage.applied_configs()?;
             for watch in &mut nodes {
+                if let Some(config) = applied.iter().find(|config| config.node == watch.node()) {
+                    watch.resume_interval(config.interval_ms);
+                }
                 if let Some((reading, received_at_ms)) = storage.last_reading(watch.node())? {
                     watch.resume(reading, received_at_ms, now_ms);
                 }
@@ -804,6 +815,13 @@ impl FleetState {
     }
 }
 
+/// Settings are plain records, so they stay usable if a holder panicked.
+fn lock_settings(settings: &StdMutex<Settings>) -> std::sync::MutexGuard<'_, Settings> {
+    settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -978,6 +996,7 @@ async fn handle_telemetry_query(
     };
     let received_at_ms = decode_received_at(received_at, readings.len());
     for (reading, received_at_ms) in readings.iter().zip(received_at_ms) {
+        lock_settings(&state.settings).heard(reading, received_at_ms, now_unix_ms());
         if let Err(error) = commit_and_log(state, *reading, received_at_ms, log).await {
             log(&format!("Storage ingest failed: {error}"));
             return QueryReply::StorageError;
@@ -1033,6 +1052,8 @@ struct ConfigState {
     desired: BTreeMap<[u8; 16], DesiredConfig>,
     /// Latest node-confirmed applied config per node, keyed by node ID.
     applied: BTreeMap<[u8; 16], AppliedConfig>,
+    /// Which nodes still run their applied config; shared with [`FleetState`].
+    settings: Arc<StdMutex<Settings>>,
     /// Test-only single-shot failure for the next desired config request.
     #[cfg(test)]
     request_fault: StdMutex<Option<StorageError>>,
@@ -1044,6 +1065,7 @@ impl ConfigState {
     fn load(
         publisher: ConfigPublisher,
         storage: Option<Arc<StdMutex<Storage>>>,
+        settings: Arc<StdMutex<Settings>>,
         log: Logger,
     ) -> Result<Self, StorageError> {
         let (desired, applied) = match &storage {
@@ -1065,6 +1087,7 @@ impl ConfigState {
                 .into_iter()
                 .map(|config| (config.node.0, config))
                 .collect(),
+            settings,
             #[cfg(test)]
             request_fault: StdMutex::new(None),
         })
@@ -1076,6 +1099,56 @@ impl ConfigState {
             applied.revision == config.revision.get()
                 && applied.interval_ms == config.interval_ms.get()
         })
+    }
+
+    /// Explains why a requested configuration is outside the accepted range.
+    fn check_limits(&self, config: &ReportingConfig) -> Result<(), String> {
+        let node = &config.node.0;
+        let desired = self.desired.get(node).map_or(0, |config| config.revision);
+        let applied = self.applied.get(node).map_or(0, |config| config.revision);
+        settings::check_limits(desired.max(applied), config.revision, config.interval_ms)
+    }
+
+    /// The newest settings of every node that must be sent them again now.
+    fn take_due(&self, now_ms: i64) -> Vec<ReportingConfig> {
+        let mut settings = lock_settings(&self.settings);
+        let desired = self
+            .desired
+            .values()
+            .filter(|desired| {
+                self.applied
+                    .get(&desired.node.0)
+                    .is_none_or(|applied| applied.revision <= desired.revision)
+            })
+            .map(|desired| {
+                let pending = self
+                    .applied
+                    .get(&desired.node.0)
+                    .is_none_or(|applied| applied.revision < desired.revision);
+                (
+                    ConfigPayload::from(desired),
+                    pending,
+                    desired.requested_at_ms,
+                )
+            });
+        let applied = self
+            .applied
+            .values()
+            .filter(|applied| {
+                self.desired
+                    .get(&applied.node.0)
+                    .is_none_or(|desired| desired.revision < applied.revision)
+            })
+            .map(|applied| (ConfigPayload::from(applied), false, applied.applied_at_ms));
+        desired
+            .chain(applied)
+            .filter_map(|(payload, pending, since_ms)| {
+                let config = payload.into_reporting_config().ok()?;
+                settings
+                    .take_due(&config, pending, since_ms, now_ms)
+                    .then_some(config)
+            })
+            .collect()
     }
 
     /// Requests a desired configuration with the §4.6 compare-and-swap rules.
@@ -1283,6 +1356,9 @@ async fn post_config(
         .into_reporting_config()
         .map_err(|message| (StatusCode::BAD_REQUEST, message.to_string()))?;
     let mut state = config.lock().await;
+    state
+        .check_limits(&desired)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let result = state
         .request_desired(
             desired.node,
@@ -1342,9 +1418,11 @@ async fn post_config(
 
 async fn configs(State(config): State<SharedConfig>) -> impl axum::response::IntoResponse {
     let state = config.lock().await;
+    let settings = lock_settings(&state.settings);
     let applied = state
         .applied
         .values()
+        .filter(|config| !settings.is_lost(&config.node.0))
         .map(ConfigPayload::from)
         .collect::<Vec<_>>();
     ([(CACHE_CONTROL.as_str(), "no-store")], Json(applied))
@@ -1383,6 +1461,7 @@ async fn handle_applied_config(
         if new { "new" } else { "duplicate" },
     ));
     if config.applied_matches(&applied) {
+        lock_settings(&config.settings).confirmed(applied.node, now_unix_ms());
         fleet.note_applied(&applied, now_unix_ms()).await;
     }
     Ok(new)
@@ -1410,6 +1489,33 @@ async fn ingest_applied(
                 sample.key_expr()
             ),
         }
+    }
+}
+
+/// Publishes the settings again to every node that lost or missed them.
+async fn send_due_settings(config: &ConfigState, now_ms: i64) {
+    for due in config.take_due(now_ms) {
+        let mut buffer = [0; 64];
+        let sent = match encode(&Message::DesiredConfig(due), &mut buffer) {
+            Ok(bytes) => config.publisher.put(bytes).await,
+            Err(error) => Err(error.to_string()),
+        };
+        let node = encode_hex(&due.node.0);
+        (config.log)(&match sent {
+            Ok(()) => format!(
+                "Sent desired config again node={node} revision={} interval_ms={}",
+                due.revision, due.interval_ms
+            ),
+            Err(error) => format!("Sending desired config again failed node={node}: {error}"),
+        });
+    }
+}
+
+async fn watch_settings(config: SharedConfig) {
+    let mut ticks = tokio::time::interval(SETTINGS_CHECK);
+    loop {
+        ticks.tick().await;
+        send_due_settings(&*config.lock().await, now_unix_ms()).await;
     }
 }
 
@@ -1558,8 +1664,17 @@ fn validate_gateway_config_request(
             "interval_ms must be greater than zero".to_string(),
         ));
     };
+    let node = NodeId(node_bytes);
+    let limits = state.check_limits(&ReportingConfig {
+        node,
+        revision,
+        interval_ms,
+    });
+    if let Err(detail) = limits {
+        return Err(gateway_config_invalid(state, Some(&request), detail));
+    }
     Ok(ValidatedGatewayConfig {
-        node: NodeId(node_bytes),
+        node,
         base_revision: request.base_revision,
         revision,
         interval_ms,
@@ -1930,6 +2045,9 @@ async fn advisories(
 struct OtaState {
     trust_store: Option<TrustStore>,
     storage: Option<Arc<StdMutex<Storage>>>,
+    /// The package that devices are downloading now, so that a chunk does not
+    /// read the whole package from the database.
+    sending: StdMutex<Option<Sending>>,
     max_package_bytes: usize,
     chunk_size: usize,
     heartbeat_timeout_ms: i64,
@@ -1940,7 +2058,64 @@ struct OtaState {
     storage_fault: StdMutex<Option<String>>,
 }
 
+/// How long a package stays in memory after the last chunk was read from it.
+const SENDING_IDLE: Duration = Duration::from_secs(60);
+
+/// A package held in memory while devices download it.
+struct Sending {
+    sha256: String,
+    bytes: Arc<Vec<u8>>,
+    used_at: Instant,
+}
+
 impl OtaState {
+    /// Returns the bytes of a stored package, from memory if it is the one that
+    /// was read last.
+    async fn package_bytes(&self, sha256: &str) -> Result<Option<Arc<Vec<u8>>>, String> {
+        {
+            let mut sending = self.lock_sending();
+            if let Some(sending) = sending.as_mut().filter(|held| held.sha256 == sha256) {
+                sending.used_at = Instant::now();
+                return Ok(Some(Arc::clone(&sending.bytes)));
+            }
+        }
+        let wanted = sha256.to_string();
+        let package = self
+            .storage_call(move |storage| {
+                storage
+                    .ota_package(&wanted)
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+        let Some(package) = package else {
+            return Ok(None);
+        };
+        let bytes = Arc::new(package.bytes);
+        *self.lock_sending() = Some(Sending {
+            sha256: sha256.to_string(),
+            bytes: Arc::clone(&bytes),
+            used_at: Instant::now(),
+        });
+        Ok(Some(bytes))
+    }
+
+    /// Frees the package in memory once no device has asked for it for a while.
+    fn drop_idle_package(&self, now: Instant) {
+        let mut sending = self.lock_sending();
+        if sending
+            .as_ref()
+            .is_some_and(|held| now.saturating_duration_since(held.used_at) >= SENDING_IDLE)
+        {
+            *sending = None;
+        }
+    }
+
+    fn lock_sending(&self) -> std::sync::MutexGuard<'_, Option<Sending>> {
+        self.sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// OTA is enabled only when both `--db` and `--ota-trusted-keys` are set.
     fn enabled(&self) -> bool {
         self.trust_store.is_some() && self.storage.is_some()
@@ -2496,6 +2671,15 @@ fn rollout_error_response(error: RolloutError) -> Response {
         RolloutError::DeviceBusy(_) => {
             ota_http_error(StatusCode::CONFLICT, "device_busy", error.to_string())
         }
+        RolloutError::DeviceOffline(_) => {
+            ota_http_error(StatusCode::CONFLICT, "device_offline", error.to_string())
+        }
+        RolloutError::WrongState(_) => {
+            ota_http_error(StatusCode::CONFLICT, "wrong_state", error.to_string())
+        }
+        RolloutError::UnknownRollout(_) => {
+            ota_http_error(StatusCode::NOT_FOUND, "unknown_rollout", error.to_string())
+        }
         RolloutError::Storage(_) => ota_http_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage",
@@ -2557,6 +2741,45 @@ async fn post_ota_rollout(
     }
 }
 
+/// `POST /ota/rollouts/{id}/resume`: continues a paused rollout.
+async fn resume_ota_rollout(State(ota): State<SharedOta>, UrlPath(id): UrlPath<i64>) -> Response {
+    change_ota_rollout(&ota, "resumed", move |storage| {
+        storage.resume_ota_rollout(id, now_unix_ms())
+    })
+    .await
+}
+
+/// `POST /ota/rollouts/{id}/cancel`: ends a rollout that has not completed.
+async fn cancel_ota_rollout(State(ota): State<SharedOta>, UrlPath(id): UrlPath<i64>) -> Response {
+    change_ota_rollout(&ota, "cancelled", move |storage| {
+        storage.cancel_ota_rollout(id, now_unix_ms())
+    })
+    .await
+}
+
+/// Runs one change to an existing rollout and returns the rollout.
+async fn change_ota_rollout(
+    ota: &OtaState,
+    done: &str,
+    change: impl FnOnce(&mut Storage) -> Result<Rollout, RolloutError> + Send + 'static,
+) -> Response {
+    if !ota.enabled() {
+        return ota_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    match ota.storage_call(move |storage| Ok(change(storage))).await {
+        Err(detail) => ota_http_error(StatusCode::INTERNAL_SERVER_ERROR, "storage", detail),
+        Ok(Ok(rollout)) => {
+            ota.log_line(&format!("OTA rollout {done} id={}", rollout.id));
+            ota_json_response(StatusCode::OK, OtaRolloutPayload::from(&rollout))
+        }
+        Ok(Err(error)) => rollout_error_response(error),
+    }
+}
+
 /// Builds the `/ota/status` snapshot for `now_ms` (or the disabled shape).
 async fn build_ota_status(ota: &OtaState, now_ms: i64) -> Result<OtaStatusPayload, String> {
     if !ota.enabled() {
@@ -2590,6 +2813,8 @@ fn ota_router(ota: SharedOta) -> Router {
             post(post_ota_package).layer(DefaultBodyLimit::max(max_package_bytes)),
         )
         .route("/ota/rollouts", post(post_ota_rollout))
+        .route("/ota/rollouts/{id}/resume", post(resume_ota_rollout))
+        .route("/ota/rollouts/{id}/cancel", post(cancel_ota_rollout))
         .route("/ota/status", get(get_ota_status))
         .with_state(ota)
 }
@@ -2687,22 +2912,14 @@ async fn handle_ota_chunk(ota: &OtaState, value: serde_json::Value) -> OtaQueryR
     if !is_lower_hex_64(&request.sha256) {
         return ota_query_error("invalid", "sha256 must be 64 lowercase hex characters");
     }
-    let sha256 = request.sha256.clone();
-    let fetched = ota
-        .storage_call(move |storage| {
-            storage
-                .ota_package(&sha256)
-                .map_err(|error| error.to_string())
-        })
-        .await;
-    let package = match fetched {
+    let package = match ota.package_bytes(&request.sha256).await {
         Ok(Some(package)) => package,
         Ok(None) => {
             return ota_query_error("not_found", format!("unknown package {}", request.sha256));
         }
         Err(detail) => return ota_query_error("error", detail),
     };
-    let Ok(total_size) = u64::try_from(package.bytes.len()) else {
+    let Ok(total_size) = u64::try_from(package.len()) else {
         return ota_query_error("error", "package size overflow");
     };
     if request.offset >= total_size {
@@ -2717,10 +2934,8 @@ async fn handle_ota_chunk(ota: &OtaState, value: serde_json::Value) -> OtaQueryR
     let Ok(start) = usize::try_from(request.offset) else {
         return ota_query_error("invalid", "offset is out of range");
     };
-    let end = start
-        .saturating_add(ota.chunk_size)
-        .min(package.bytes.len());
-    let Some(slice) = package.bytes.get(start..end) else {
+    let end = start.saturating_add(ota.chunk_size).min(package.len());
+    let Some(slice) = package.get(start..end) else {
         return ota_query_error("error", "chunk range is out of bounds");
     };
     OtaQueryReply::Chunk(OtaChunkReply {
@@ -2961,6 +3176,7 @@ async fn sweep_heartbeats(ota: SharedOta) {
     loop {
         ticks.tick().await;
         sweep_once(&ota, now_unix_ms()).await;
+        ota.drop_idle_package(Instant::now());
     }
 }
 
@@ -3439,6 +3655,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let ota = Arc::new(OtaState {
         trust_store: if ota_enabled { trust_store } else { None },
         storage: if ota_enabled { state.storage() } else { None },
+        sending: StdMutex::new(None),
         max_package_bytes: config.ota_max_package_bytes,
         chunk_size: config.chunk_size,
         heartbeat_timeout_ms: i64::try_from(config.heartbeat_timeout_ms).unwrap_or(i64::MAX),
@@ -3453,6 +3670,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let config = ConfigState::load(
         ConfigPublisher::Zenoh(config_publisher),
         state.storage(),
+        Arc::clone(&state.settings),
         Arc::clone(&log),
     )?;
     let config = Arc::new(Mutex::new(config));
@@ -3469,7 +3687,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .merge(readings_app)
         .merge(config_app)
         .merge(ota_router(Arc::clone(&ota)))
-        .fallback_service(ServeDir::new(dashboard_dir));
+        .fallback_service(ServeDir::new(dashboard_dir))
+        .layer(axum::middleware::from_fn(local_web::require_local));
     eprintln!("Fleet HTTP API listening on {}", listener.local_addr()?);
 
     tokio::select! {
@@ -3478,6 +3697,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         result = serve_config_queries(&session, Arc::clone(&config), &log) => result,
         result = serve_ota_queries(&session, Arc::clone(&ota)) => result,
         () = watch_silence(Arc::clone(&state), &log) => Ok(()),
+        () = watch_settings(Arc::clone(&config)) => Ok(()),
         () = sweep_heartbeats(Arc::clone(&ota)) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
@@ -3486,6 +3706,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_faults::RecordNumber;
     use wire_protocol::{RecordId, VERSION_V2, WireError, decode_v2};
 
     #[test]
@@ -4341,7 +4562,8 @@ mod tests {
 
     fn memory_config_state(log: Logger) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
         let (publisher, published) = recording_publisher();
-        let state = ConfigState::load(publisher, None, log).expect("memory config state loads");
+        let state = ConfigState::load(publisher, None, Arc::default(), log)
+            .expect("memory config state loads");
         (Arc::new(Mutex::new(state)), published)
     }
 
@@ -4351,8 +4573,8 @@ mod tests {
     ) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
         let storage = Arc::new(StdMutex::new(Storage::open(path).expect("storage opens")));
         let (publisher, published) = recording_publisher();
-        let state =
-            ConfigState::load(publisher, Some(storage), log).expect("sqlite config state loads");
+        let state = ConfigState::load(publisher, Some(storage), Arc::default(), log)
+            .expect("sqlite config state loads");
         (Arc::new(Mutex::new(state)), published)
     }
 
@@ -4706,10 +4928,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restarted_node_gets_its_settings_again() {
+        use axum::response::IntoResponse;
+
+        async fn listed(config: &SharedConfig) -> Vec<ConfigPayload> {
+            let response = configs(State(Arc::clone(config))).await.into_response();
+            serde_json::from_str(&response_body(response).await.1).unwrap()
+        }
+
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let mut fleet = FleetState::memory(false);
+        fleet.settings = Arc::clone(&config.lock().await.settings);
+        let settings = Arc::clone(&fleet.settings);
+        let boot = |prefix| Reading {
+            node: NodeId([1; 16]),
+            record: RecordNumber {
+                prefix,
+                sequence: 1,
+            }
+            .into(),
+            temperature_centi_c: 2250,
+        };
+
+        let _ = post_config(State(Arc::clone(&config)), Json(config_payload(1, 1, 200)))
+            .await
+            .expect("revision 1 is accepted");
+        handle_telemetry_query(&fleet, &telemetry_frame(boot(1)), None, &log).await;
+        handle_applied_config(
+            &mut *config.lock().await,
+            &fleet,
+            reporting(1, 1, 200),
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed(&config).await, [config_payload(1, 1, 200)]);
+
+        let later = now_unix_ms() + 60_000;
+        settings.lock().unwrap().heard(&boot(2), later, later);
+        assert!(listed(&config).await.is_empty());
+
+        send_due_settings(&*config.lock().await, later + 1).await;
+        send_due_settings(&*config.lock().await, later + 2).await;
+        {
+            let published = published.lock().unwrap();
+            assert_eq!(published.len(), 2);
+            assert_eq!(
+                decode(&published[1]).unwrap(),
+                Message::DesiredConfig(reporting(1, 1, 200))
+            );
+        }
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Sent desired config again node={} revision=1 interval_ms=200",
+                hex(1)
+            )
+        );
+
+        handle_applied_config(
+            &mut *config.lock().await,
+            &fleet,
+            reporting(1, 1, 200),
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed(&config).await, [config_payload(1, 1, 200)]);
+    }
+
+    #[tokio::test]
+    async fn settings_out_of_range_change_nothing() {
+        let (log, _lines) = recording_logger();
+        let (config, published) = memory_config_state(log);
+        for (revision, interval_ms) in [(1, 1), (1, u32::MAX), (u32::MAX, 1_000)] {
+            let (status, _) = post_config(
+                State(Arc::clone(&config)),
+                Json(config_payload(1, revision, interval_ms)),
+            )
+            .await
+            .expect_err("out of range");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let request = serde_json::json!({
+                "schema": 1, "node": vec![1; 16], "base_revision": 0,
+                "revision": revision, "interval_ms": interval_ms,
+            });
+            let reply =
+                process_gateway_config_request(&config, request.to_string().as_bytes()).await;
+            assert_eq!(reply.outcome, GatewayConfigOutcome::Invalid);
+        }
+        assert!(published.lock().unwrap().is_empty());
+        assert!(config.lock().await.desired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_server_judges_a_node_by_its_confirmed_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let mut storage = Storage::open(&path).unwrap();
+        storage
+            .record_applied(NodeId([2; 16]), 1, 5_000, 0)
+            .unwrap();
+        let (log, _lines) = recording_logger();
+        let fleet = FleetState::sqlite(storage, false)
+            .watch(read_watches(&[device_path()]).unwrap(), 0)
+            .unwrap();
+        send(&fleet, 1, 2250, &log).await;
+        send(&fleet, 6, 2250, &log).await;
+        assert_eq!(fault_kinds(&fleet).await, ["dropped"]);
+    }
+
+    #[tokio::test]
     async fn memory_config_state_matches_storage_request_rules() {
         let (log, _lines) = recording_logger();
         let (publisher, published) = recording_publisher();
-        let mut state = ConfigState::load(publisher, None, log).unwrap();
+        let mut state = ConfigState::load(publisher, None, Arc::default(), log).unwrap();
         let node = NodeId([1; 16]);
 
         let mismatch = state.request_desired(node, Some(1), 2, 200).await.unwrap();
@@ -5416,6 +5751,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store,
             storage: Some(storage),
+            sending: StdMutex::new(None),
             max_package_bytes,
             chunk_size,
             heartbeat_timeout_ms,
@@ -5443,6 +5779,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store,
             storage: None,
+            sending: StdMutex::new(None),
             max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
             chunk_size: DEFAULT_CHUNK_SIZE,
             heartbeat_timeout_ms: 15_000,
@@ -6187,6 +6524,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ota_rollout_can_be_resumed_and_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let sha = ota_fixture_sha("pi-os-v1.nixyota");
+        let request = rollout_request("pi-os", "pi-gateway", 1, &sha, &["pi-gateway-01"]);
+        let (status, _, _) = ota_response_json(create_rollout(&ota, request).await).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let resume = || resume_ota_rollout(State(Arc::clone(&ota)), UrlPath(1));
+        let (status, _, body) = ota_response_json(resume().await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "wrong_state");
+
+        let failed = serde_json::json!({
+            "schema": 1, "op": "heartbeat", "device_id": "pi-gateway-01",
+            "kind": "pi-os", "target": "pi-gateway", "installed_version": 0,
+            "installed_sha256": null, "state": "failed",
+            "detail": "rejected:download_failed", "attempt_sha256": sha,
+        });
+        ota_query(&ota, failed.clone()).await;
+        let (status, _, body) = ota_response_json(resume().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "in_progress");
+        assert_eq!(ota_query(&ota, failed).await["update"]["version"], 1);
+
+        let cancel = |id| cancel_ota_rollout(State(Arc::clone(&ota)), UrlPath(id));
+        let (status, _, body) = ota_response_json(cancel(1).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "cancelled");
+        let (status, _, body) = ota_response_json(cancel(2).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "unknown_rollout");
+
+        let lines = lines.lock().unwrap();
+        for line in ["OTA rollout resumed id=1", "OTA rollout cancelled id=1"] {
+            assert!(lines.iter().any(|logged| logged == line), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chunks_read_the_package_once_and_free_it_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let chunk = serde_json::json!({
+            "schema": 1, "op": "chunk", "offset": 0,
+            "sha256": ota_fixture_sha("pi-os-v1.nixyota"),
+        });
+        let first = ota_query(&ota, chunk.clone()).await;
+        assert_eq!(first["outcome"], "chunk");
+
+        // The second chunk does not touch the database.
+        *ota.storage_fault.lock().unwrap() = Some("database read".to_string());
+        assert_eq!(ota_query(&ota, chunk.clone()).await, first);
+
+        ota.drop_idle_package(Instant::now());
+        assert!(ota.sending.lock().unwrap().is_some());
+        ota.drop_idle_package(Instant::now() + SENDING_IDLE);
+        assert_eq!(ota_query(&ota, chunk).await["outcome"], "error");
+    }
+
+    #[tokio::test]
     async fn ota_query_chunk_serves_base64_slices_and_errors() {
         let dir = tempfile::tempdir().unwrap();
         let (ota, _lines) = ota_state_with(
@@ -6245,6 +6645,8 @@ mod tests {
         .await;
         assert_eq!(missing["outcome"], "not_found");
 
+        // The package is read from the database again once it left memory.
+        ota.drop_idle_package(Instant::now() + SENDING_IDLE);
         *ota.storage_fault.lock().unwrap() = Some("injected failure".to_string());
         let reply = ota_query(
             &ota,
@@ -6679,6 +7081,7 @@ mod tests {
             let ota = Arc::new(OtaState {
                 trust_store: Some(ota_trust_store()),
                 storage: Some(storage),
+                sending: StdMutex::new(None),
                 max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
                 chunk_size: DEFAULT_CHUNK_SIZE,
                 heartbeat_timeout_ms: 15_000,
@@ -6698,6 +7101,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store: Some(ota_trust_store()),
             storage: Some(storage),
+            sending: StdMutex::new(None),
             max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
             chunk_size: DEFAULT_CHUNK_SIZE,
             heartbeat_timeout_ms: 15_000,

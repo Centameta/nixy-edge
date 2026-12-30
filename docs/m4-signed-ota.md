@@ -77,7 +77,7 @@ physical evidence is recorded only in `hosts/rpi/README.md` and
 - **Firmware:** `firmware/stm32-node` is Embassy blocking firmware for the
   NUCLEO-F103RB (`thumbv7m-none-eabi`, 128 KiB flash, 20 KiB RAM) with a
   BME280 sensor loop, UART config protocol, and a two-slot boot-prefix record
-  in the last 1 KiB flash page (`0x0801_FC00..0x0801_FFFF`). It has no
+  in the last 1 KiB flash page (since moved to a page for each slot). It has no
   bootloader, DFU partition, signed-image verification, or update receiver.
 - **Bench checks in CI:** `check.sh --dashboard`, `check-controller.sh`,
   `check-replay.sh`, `check-field-link.sh`, `check-capacity.sh`,
@@ -343,6 +343,11 @@ staging):
 The device is the final authority on the version floor; fleet-server gating
 never bypasses device verification.
 
+Only an activation that failed raises `failed_version`. By then the package has
+passed the signature, kind, and target checks. A rejected offer never raises it:
+`begin` and fleet offers are checked before any signature is, so an unsigned
+message naming a high version could otherwise block every later update.
+
 ### 4.3 Transport and protocols
 
 All OTA control messages are JSON `schema: 1` on Zenoh (native-to-native,
@@ -361,8 +366,20 @@ Declared only when fleet-server has both `--db` and `--ota-trusted-keys`.
 ```json
 {"schema":1,"op":"heartbeat","device_id":"pi-gateway-01","kind":"pi-os",
  "target":"pi-gateway","installed_version":1,"installed_sha256":"<64 hex>",
- "state":"active","detail":"healthy"}
+ "state":"active","detail":"healthy","attempt_sha256":null}
 ```
+
+`attempt_sha256` names the package a `failed`, `rolled_back`, or `activating`
+state is about. The fleet ignores such a state for a rollout of another package,
+because an agent reports its last failure again after a restart. Without the
+field, the state counts for the device's current rollout.
+
+While the agent downloads and installs an offer it keeps sending heartbeats with
+`state = "activating"` and `detail = "updating"`, so a download longer than
+`--heartbeat-timeout-ms` does not look like a lost device. A failed chunk is
+retried from the last good offset. After 10 unanswered chunk queries in a row the
+agent returns to polling; after 10 error replies in a row it reports the offer
+as `rejected:download_failed`.
 
 Reply:
 
@@ -490,8 +507,11 @@ is back on the previous release).
   `201` with the rollout JSON, `200` for an identical existing in-progress or
   paused rollout, `400` invalid/package mismatch, `404` unknown package,
   `409` a device already has an `in_progress` rollout, `503` OTA disabled.
+- **`POST /ota/rollouts/<id>/resume`** and **`POST /ota/rollouts/<id>/cancel`** —
+  continue a `paused` rollout, or end one that has not completed. The rules are
+  in the [fleet server README](../apps/fleet-server/README.md#signed-ota).
 - **`GET /ota/status`** — returns
-  `{"schema":1,"enabled":true|false,"packages":[{"sha256","kind","target","version","label","size"}],"devices":[{"device_id","kind","target","installed_version","installed_sha256","state","detail","last_heartbeat_at_ms","heartbeat":"online"|"stale"}],"rollouts":[{"id","kind","target","version","sha256","state":"in_progress"|"paused"|"completed","canary","created_at_ms","updated_at_ms","devices":[{"device_id","position","state":"pending"|"in_progress"|"active"|"rolled_back"|"failed","detail","updated_at_ms"}]}]}`.
+  `{"schema":1,"enabled":true|false,"packages":[{"sha256","kind","target","version","label","size"}],"devices":[{"device_id","kind","target","installed_version","installed_sha256","state","detail","last_heartbeat_at_ms","heartbeat":"online"|"stale"}],"rollouts":[{"id","kind","target","version","sha256","state":"in_progress"|"paused"|"completed"|"cancelled","canary","created_at_ms","updated_at_ms","devices":[{"device_id","position","state":"pending"|"in_progress"|"active"|"rolled_back"|"failed","detail","updated_at_ms"}]}]}`.
   When OTA is disabled, `enabled` is `false` and the arrays are empty.
 
 #### 4.3.4 `ota-agent` HTTP API and CLI
@@ -512,6 +532,7 @@ default `127.0.0.1:8084`; non-loopback rejected; `Cache-Control: no-store`):
 | `--max-package-bytes <n>` | `NIXY_OTA_MAX_PACKAGE_BYTES` | `67108864` |
 | `--health-timeout-ms <n>` | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
 | `--heartbeat-interval-ms <n>` | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
+| `--restart-command <path>` | `NIXY_OTA_RESTART_COMMAND` | none: nothing is restarted after an activation |
 | positional `host:port` | — | `127.0.0.1:8084` (loopback only) |
 
 Flags win over environment; empty values, unknown flags, zero/overflow
@@ -539,9 +560,11 @@ are rejected. Startup logs:
   `400` invalid, `413` too large / store full, `503` ota disabled.
 - `POST /api/ota/deliver` — body
   `{"device_id":"pi-gateway-01","sha256":"<64 hex>"}`; `404` unknown package,
-  `400` non-`pi-os` package or invalid id, `202` new `pending` delivery,
-  `200` existing delivery for the same `(device_id, sha256)`; `503` ota
-  disabled.
+  `400` non-`pi-os` package or invalid id, `202` new `pending` delivery or a
+  `failed` one queued again, `200` other existing delivery for the same
+  `(device_id, sha256)`; `503` ota disabled.
+- `DELETE /api/ota/deliveries/<id>` — `204` drops a `pending` delivery, `409`
+  finished delivery, `404` unknown id.
 
 ### 4.4 Pi OS/host update agent design
 
@@ -561,7 +584,7 @@ are rejected. Startup logs:
 removes leftover `staging/*.tmp` and `incoming/*` files (uncommitted work) and
 then runs interrupted-update recovery (§4.4.3).
 
-State DB `ota.db` (`PRAGMA user_version = 1`, `journal_mode=WAL`,
+State DB `ota.db` (`PRAGMA user_version = 2`, `journal_mode=WAL`,
 `synchronous=FULL`, `busy_timeout=5000`):
 
 ```sql
@@ -574,6 +597,8 @@ CREATE TABLE ota_state (
     previous_sha256  TEXT,
     failed_version   INTEGER,
     failed_sha256    TEXT,
+    attempt_version  INTEGER,
+    attempt_sha256   TEXT,
     state            TEXT    NOT NULL CHECK (state IN ('idle','activating','active','rolled_back','failed')),
     detail           TEXT    NOT NULL,
     updated_at_ms    INTEGER NOT NULL
@@ -592,7 +617,10 @@ CREATE TABLE ota_releases (
 
 One row in `ota_state` holds the active/previous/failed versions and the
 current state; `ota_releases` keeps every extracted release for diagnostics
-and status.
+and status. `attempt_version`/`attempt_sha256` name the package behind the
+latest `activating`, `rolled_back`, or `failed` state and take no part in the
+version rules. Opening a version 1 database adds them and removes a floor that
+version 1 recorded for a rejected offer.
 
 #### 4.4.2 Activation state machine and health check
 
@@ -641,13 +669,16 @@ check pending), `active`, `rolled_back`, `failed`. An update attempt:
 Rejected packages (before staging) never change `current` or `active_version`:
 the agent sets `state = 'failed'` with `detail = "rejected:<reason>"`, logs
 `OTA package rejected version=<v> sha256=<hex> reason=<reason>`, and
-replies/reports the reason. `failed_version`/`failed_sha256` are set only
-when the rejected version is greater than the current floor, so a rejected
-downgrade never lowers the floor; the same rejected version stays recorded
-and is not retried in a loop. This includes `wrong_target`, `downgrade`,
-`version_conflict`, `failed_unchanged`, `invalid_signature`, `unknown_key`,
-`hash_mismatch`, `too_large`, and `bad_manifest`. A higher version is
-accepted normally.
+reports the reason. The refused package is recorded as the attempt, never as
+`failed_version`, so the version floor does not move (§4.2.4). Nothing retries it
+in a loop: the fleet pauses the rollout and a phone marks its delivery `failed`.
+This includes `wrong_target`, `downgrade`, `version_conflict`,
+`failed_unchanged`, `invalid_signature`, `unknown_key`, `hash_mismatch`,
+`too_large`, `bad_manifest`, and `stage_failed`. After a `stage_failed`, such as
+a full disk, the same package can be installed again.
+
+A phone `begin` that is refused is logged and answered only; it changes no
+state, because its metadata is unverified.
 
 Idempotent re-delivery: `already_installed` (active same version+hash) logs
 `OTA already installed version=<v> sha256=<hex>`, sets `state = 'active'`
@@ -772,11 +803,15 @@ Atomic storage methods (each one `IMMEDIATE` transaction):
   (`last_heartbeat_at_ms = now_ms`, `heartbeat_stale = 0`, state/version from
   report); update the device's newest `in_progress` rollout row:
   `active` at rollout version → `active`; `rolled_back` → `rolled_back`;
-  `failed` → `failed`; `activating` → `in_progress`; recompute rollout state
+  `failed` → `failed`; `activating` → `in_progress`; a report whose
+  `attempt_sha256` names another package changes nothing, and `active` at the
+  rollout version with another `installed_sha256` → `failed` with detail
+  `version_conflict`; recompute rollout state
   (any device `rolled_back`/`failed` → `paused`; all `active` → `completed`;
-  else `in_progress`). Offer `update` only when the device has a `pending`
-  rollout row in an `in_progress` rollout, `installed_version <
-  rollout.version`, and either the device is the canary or the canary device
+  else `in_progress`). Offer `update` only when the device is not
+  `activating`, has a `pending` or `in_progress` row in an `in_progress`
+  rollout (a device that polls while its row is `in_progress` lost the offer),
+  `installed_version < rollout.version`, and either the device is the canary or the canary device
   row is `active`; on offer mark the device row `in_progress`. If the device
   was previously `heartbeat_stale`, clear the flag and return
   `recovered: true`.
@@ -918,7 +953,9 @@ pending rows oldest-first (and unreported terminal rows for fleet reporting):
      `active_sha256` (stored on the delivery row) and log `OTA delivery
      device=<id> version=<v> outcome=installed`.
    - `rejected` → mark `failed` with `detail = reason` and log
-     `OTA delivery device=<id> version=<v> outcome=failed`.
+     `OTA delivery device=<id> version=<v> outcome=failed`. The reasons `busy`,
+     `io_error`, `state_error`, and `install_failed` say nothing about the
+     package and leave the row `pending`; the same holds on `commit`.
    - `ready` → proceed to chunks; timeout/no reply leaves `pending` and
      retries with backoff.
 2. **`chunk`** queries for offsets `0..size` in `--ota-chunk-size` steps with
@@ -1007,8 +1044,9 @@ Candidate STM32F103RB (128 KiB, 1 KiB pages, 2-byte program writes) layout:
 | Bootloader | `0x0800_0000..0x0800_4000` | 16 KiB | Embassy Boot base is ~8 KiB; 16 KiB target, measure on hardware. |
 | Active | `0x0800_4000..0x0800_F000` | 44 KiB | Current `stm32-node` text is 30,352 bytes; leaves headroom. |
 | DFU | `0x0800_F000..0x0801_A800` | 46 KiB | Must be at least Active + 1 page (45 KiB); 46 KiB satisfies it. |
+| Boot-prefix identity (B) | `0x0801_F400..0x0801_F800` | 1 KiB | Slot B of the `NIXYBOOT` record. |
 | State | `0x0801_F800..0x0801_FC00` | 1 KiB | Embassy Boot state words = `2 + 4 * (Active/1024) = 178` words × 2 bytes = 356 bytes ≤ 1 KiB. |
-| Boot-prefix identity | `0x0801_FC00..0x0802_0000` | 1 KiB | Existing `NIXYBOOT` identity page stays in place; disjoint from State. |
+| Boot-prefix identity (A) | `0x0801_FC00..0x0802_0000` | 1 KiB | Slot A of the `NIXYBOOT` record; disjoint from State. |
 
 - `BootLoaderConfig::from_linkerfile_blocking` requires the linker symbols
   `__bootloader_{active,dfu,state}_{start,end}`; the bootloader `memory.x`

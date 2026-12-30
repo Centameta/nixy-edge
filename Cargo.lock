@@ -1711,6 +1711,7 @@ dependencies = [
  "base64 0.22.1",
  "device-description",
  "inference",
+ "local-web",
  "node-faults",
  "ota",
  "serde",
@@ -3156,6 +3157,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
+name = "local-web"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3396,6 +3406,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "local-web",
  "ota",
  "serde",
  "serde_json",
@@ -3492,6 +3503,8 @@ dependencies = [
 name = "node-sim"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tokio",
  "wire-protocol",
  "zenoh",
@@ -3668,6 +3681,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
+ "local-web",
  "ota",
  "rusqlite",
  "serde",
@@ -5281,6 +5295,7 @@ dependencies = [
  "device-description",
  "embassy-stm32",
  "embedded-hal 1.0.0",
+ "embedded-io 0.7.1",
  "panic-halt",
  "wire-protocol",
 ]

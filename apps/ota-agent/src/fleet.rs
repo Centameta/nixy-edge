@@ -3,7 +3,8 @@
 //! Every `--heartbeat-interval-ms` the agent queries `bench/gateway/ota` with
 //! `op:"heartbeat"`. When the accepted reply offers an update, the package is
 //! fetched with `op:"chunk"` base64 chunks and installed through the M4-5
-//! state machine; the next heartbeat reports the resulting state. Failed
+//! state machine; the next heartbeat reports the resulting state. Heartbeats
+//! go on as `activating` while a package is downloaded and installed. Failed
 //! uplink attempts and chunk fetches retry with the 500 ms..5 s backoff,
 //! logging `OTA uplink unavailable; retrying in <n> ms` at most once per
 //! second.
@@ -35,6 +36,10 @@ pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Minimum interval between `OTA uplink unavailable` log lines.
 pub(crate) const UNAVAILABLE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// Fleet error replies in a row after which a download is given up.
+pub(crate) const MAX_CHUNK_REFUSALS: u32 = 10;
+/// Unanswered chunk queries in a row after which the agent returns to polling.
+pub(crate) const MAX_CHUNK_TIMEOUTS: u32 = 10;
 /// Largest legal chunk payload (`1..=65536` bytes, §4.3).
 pub(crate) const MAX_CHUNK_SIZE: usize = 65_536;
 
@@ -314,6 +319,9 @@ pub(crate) struct HeartbeatView {
     pub sha256: Option<String>,
     pub state: &'static str,
     pub detail: String,
+    /// Package the reported `failed`, `rolled_back`, or `activating` state is
+    /// about, so the fleet can tell it from the package it is rolling out.
+    pub attempt_sha256: Option<String>,
 }
 
 /// Builds the heartbeat state for `state`.
@@ -350,6 +358,9 @@ pub(crate) fn heartbeat_view(
         sha256,
         state: reported_state,
         detail: state.detail.clone(),
+        attempt_sha256: (report_outcome || state.state == AgentState::Activating)
+            .then(|| state.attempt.as_ref().map(|attempt| attempt.sha256.clone()))
+            .flatten(),
     };
     (view, report_outcome.then_some(key))
 }
@@ -365,8 +376,41 @@ fn build_heartbeat(config: &AgentConfig, view: &HeartbeatView) -> Option<Vec<u8>
         "installed_sha256": view.sha256,
         "state": view.state,
         "detail": view.detail,
+        "attempt_sha256": view.attempt_sha256,
     }))
     .ok()
+}
+
+/// Sends an `activating` heartbeat every `interval`, for as long as the caller
+/// works on the offer for `sha256`. A download or health check can outlast the
+/// fleet's heartbeat timeout, which would pause a healthy rollout.
+///
+/// Replies are ignored: the poller reports the outcome and handles offers.
+async fn keep_alive<T: FleetTransport>(
+    transport: &T,
+    config: &AgentConfig,
+    read_store: &Mutex<Store>,
+    sha256: &str,
+    interval: Duration,
+) -> std::convert::Infallible {
+    loop {
+        tokio::time::sleep(interval).await;
+        let state = read_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state();
+        let Ok(state) = state else { continue };
+        let (view, _) = heartbeat_view(&state, &None);
+        let view = HeartbeatView {
+            state: AgentState::Activating.as_str(),
+            detail: "updating".to_string(),
+            attempt_sha256: Some(sha256.to_string()),
+            ..view
+        };
+        if let Some(payload) = build_heartbeat(config, &view) {
+            transport.query(&payload).await;
+        }
+    }
 }
 
 /// Fleet heartbeat+poll loop state.
@@ -438,7 +482,15 @@ impl FleetPoller {
                 "OTA update offered version={} sha256={}",
                 offer.version, offer.sha256
             ));
-            self.handle_offer(transport, offer).await;
+            let config = self.config.clone();
+            let read_store = Arc::clone(&self.read_store);
+            let sha256 = offer.sha256.clone();
+            tokio::select! {
+                () = self.handle_offer(transport, offer) => {}
+                never = keep_alive(transport, &config, &read_store, &sha256, interval) => {
+                    match never {}
+                }
+            }
         }
         interval
     }
@@ -524,6 +576,34 @@ impl FleetPoller {
             &mut self.last_unavailable_log,
         )
         .await;
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(FetchError::Unreachable) => {
+                // Back to polling. The fleet offers the package again once it
+                // hears from this device.
+                (self.log)(&format!(
+                    "OTA download stopped version={} reason=unreachable",
+                    offer.version
+                ));
+                return;
+            }
+            Err(FetchError::Refused(detail)) => {
+                (self.log)(&format!(
+                    "OTA download failed version={}: {detail}",
+                    offer.version
+                ));
+                let handle = Arc::clone(&self.agent);
+                let now_ms = crate::now_unix_ms();
+                let recorded = tokio::task::spawn_blocking(move || {
+                    let mut agent = handle.lock();
+                    agent.reject_offer(offer.version, &offer.sha256, "download_failed", now_ms);
+                });
+                if recorded.await.is_err() {
+                    (self.log)("OTA rejection task failed");
+                }
+                return;
+            }
+        };
         let handle = Arc::clone(&self.agent);
         let now_ms = crate::now_unix_ms();
         let installed = tokio::task::spawn_blocking(move || {
@@ -537,70 +617,105 @@ impl FleetPoller {
     }
 }
 
-/// Downloads the offered package chunk by chunk, retrying chunk errors and
-/// timeouts with the 500 ms..5 s backoff (log throttled to once per second).
+/// Why a chunk or a whole download failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchError {
+    /// The fleet did not answer.
+    Unreachable,
+    /// The fleet answered, but not with the requested bytes.
+    Refused(String),
+}
+
+/// Downloads the offered package chunk by chunk, retrying failures with the
+/// 500 ms..5 s backoff (log throttled to once per second) from the last good
+/// offset. Gives up after [`MAX_CHUNK_TIMEOUTS`] or [`MAX_CHUNK_REFUSALS`]
+/// failures without progress.
 async fn fetch_package<T: FleetTransport>(
     transport: &T,
     offer: &UpdateOffer,
     log: &Logger,
     backoff: &mut Backoff,
     last_unavailable_log: &mut Option<Instant>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, FetchError> {
+    let mut out = Vec::new();
+    let mut timeouts = 0;
+    let mut refusals = 0;
+    // Ends the download even when each attempt makes progress and then fails.
+    let mut hash_mismatches = 0;
     loop {
-        match fetch_once(transport, offer).await {
-            Ok(bytes) => {
+        let before = out.len();
+        let error = match fetch_rest(transport, offer, &mut out).await {
+            Ok(()) if sha256_hex(&out) == offer.sha256 => {
                 backoff.reset();
                 *last_unavailable_log = None;
-                return bytes;
+                return Ok(out);
             }
-            Err(_detail) => {
-                let delay = backoff.current();
-                let now = Instant::now();
-                let should_log = last_unavailable_log.is_none_or(|last| {
-                    now.saturating_duration_since(last) >= UNAVAILABLE_LOG_INTERVAL
-                });
-                if should_log {
-                    (log)(&format!(
-                        "OTA uplink unavailable; retrying in {} ms",
-                        delay.as_millis()
-                    ));
-                    *last_unavailable_log = Some(now);
+            Ok(()) => {
+                out.clear();
+                hash_mismatches += 1;
+                FetchError::Refused("assembled package hash mismatch".to_string())
+            }
+            Err(error) => {
+                if out.len() > before {
+                    timeouts = 0;
+                    refusals = 0;
+                    backoff.reset();
                 }
-                backoff.advance();
-                tokio::time::sleep(delay).await;
+                error
             }
+        };
+        match &error {
+            FetchError::Unreachable => timeouts += 1,
+            FetchError::Refused(_) => refusals += 1,
         }
+        if timeouts >= MAX_CHUNK_TIMEOUTS || refusals >= MAX_CHUNK_REFUSALS || hash_mismatches >= 3
+        {
+            backoff.reset();
+            return Err(error);
+        }
+        let delay = backoff.current();
+        let now = Instant::now();
+        let should_log = last_unavailable_log
+            .is_none_or(|last| now.saturating_duration_since(last) >= UNAVAILABLE_LOG_INTERVAL);
+        if should_log {
+            (log)(&format!(
+                "OTA uplink unavailable; retrying in {} ms",
+                delay.as_millis()
+            ));
+            *last_unavailable_log = Some(now);
+        }
+        backoff.advance();
+        tokio::time::sleep(delay).await;
     }
 }
 
-/// Fetches all chunks for `offer` and verifies the assembled package sha256.
-async fn fetch_once<T: FleetTransport>(
+/// Appends the chunks after `out` until it holds the whole package.
+async fn fetch_rest<T: FleetTransport>(
     transport: &T,
     offer: &UpdateOffer,
-) -> Result<Vec<u8>, String> {
-    let total = offer.size;
-    let mut out = Vec::new();
-    let mut offset: u64 = 0;
-    while offset < total {
+    out: &mut Vec<u8>,
+) -> Result<(), FetchError> {
+    loop {
+        let offset = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        if offset >= offer.size {
+            return Ok(());
+        }
         let request = json!({
             "schema": SCHEMA,
             "op": "chunk",
             "sha256": offer.sha256,
             "offset": offset,
         });
-        let payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        let payload =
+            serde_json::to_vec(&request).map_err(|error| FetchError::Refused(error.to_string()))?;
         let replies = match transport.query(&payload).await {
-            QueryResult::Replies(replies) => replies,
-            QueryResult::Failed => return Err("chunk query failed".to_string()),
+            QueryResult::Replies(replies) if !replies.is_empty() => replies,
+            QueryResult::Replies(_) | QueryResult::Failed => return Err(FetchError::Unreachable),
         };
-        let chunk = parse_chunk_reply(&replies, &offer.sha256, offset, total)?;
-        offset += u64::try_from(chunk.len()).unwrap_or(0);
+        let chunk = parse_chunk_reply(&replies, &offer.sha256, offset, offer.size)
+            .map_err(FetchError::Refused)?;
         out.extend_from_slice(&chunk);
     }
-    if sha256_hex(&out) != offer.sha256 {
-        return Err("assembled package hash mismatch".to_string());
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -624,6 +739,10 @@ mod tests {
     struct FakeFleet {
         replies: StdMutex<VecDeque<QueryResult>>,
         queries: StdMutex<Vec<Vec<u8>>>,
+        /// Heartbeats sent while an offer was being handled.
+        beats: StdMutex<Vec<serde_json::Value>>,
+        /// How long each chunk query takes.
+        chunk_delay: Duration,
     }
 
     impl FakeFleet {
@@ -631,6 +750,8 @@ mod tests {
             Self {
                 replies: StdMutex::new(VecDeque::from(replies)),
                 queries: StdMutex::new(Vec::new()),
+                beats: StdMutex::new(Vec::new()),
+                chunk_delay: Duration::ZERO,
             }
         }
 
@@ -641,6 +762,16 @@ mod tests {
 
     impl FleetTransport for FakeFleet {
         fn query<'a>(&'a self, payload: &'a [u8]) -> BoxFuture<'a, QueryResult> {
+            let request: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            if request["detail"] == "updating" {
+                self.beats.lock().unwrap().push(request);
+                return Box::pin(async { accepted(None) });
+            }
+            let delay = if request["op"] == "chunk" {
+                self.chunk_delay
+            } else {
+                Duration::ZERO
+            };
             let result = {
                 self.queries.lock().unwrap().push(payload.to_vec());
                 self.replies
@@ -649,7 +780,12 @@ mod tests {
                     .pop_front()
                     .unwrap_or(QueryResult::Failed)
             };
-            Box::pin(async move { result })
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                result
+            })
         }
     }
 
@@ -726,6 +862,7 @@ mod tests {
             target: "pi-gateway".to_string(),
             max_package_bytes: 67_108_864,
             health_timeout_ms: 5_000,
+            restart_command: None,
         };
         let store = Store::open(root.join("ota.db"), &config.device_id, 1000).unwrap();
         let agent = Agent::new(config.clone(), store, test_trust_store(), Arc::clone(&log));
@@ -755,6 +892,7 @@ mod tests {
             }),
             previous: None,
             failed: None,
+            attempt: None,
             state,
             detail: detail.to_string(),
             updated_at_ms,
@@ -1030,6 +1168,75 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn heartbeats_go_on_during_a_long_download() {
+        let mut fx = fixture();
+        let bytes = fixture_bytes("pi-os-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+        let chunk_size = 64;
+        let mut replies = vec![accepted(Some(offer_json(&bytes, 1, chunk_size)))];
+        replies.extend(chunk_replies(&bytes, &sha, chunk_size));
+        let mut fake = FakeFleet::new(replies);
+        fake.chunk_delay = Duration::from_secs(2);
+        let started = Instant::now();
+        fx.poller.poll_once(&fake, Duration::from_secs(1)).await;
+        // Longer than the fleet's default 15 s heartbeat timeout.
+        let elapsed = started.elapsed().as_secs();
+        assert!(elapsed > 15, "download took {elapsed} s");
+        let beats = fake.beats.lock().unwrap();
+        assert!(beats.len() as u64 >= elapsed - 2, "{} beats", beats.len());
+        assert_eq!(beats[0]["state"], "activating");
+        assert_eq!(beats[0]["attempt_sha256"], sha);
+        assert_eq!(fx.poller.read_state().unwrap().state, AgentState::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_resumes_at_the_last_good_offset() {
+        let mut fx = fixture();
+        let bytes = fixture_bytes("pi-os-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+        let mut replies = vec![accepted(Some(offer_json(&bytes, 1, 256)))];
+        // Every chunk is lost once: restarting from 0 would never finish.
+        for chunk in chunk_replies(&bytes, &sha, 256) {
+            replies.push(QueryResult::Failed);
+            replies.push(chunk);
+        }
+        let fake = FakeFleet::new(replies);
+        fx.poller.poll_once(&fake, Duration::from_millis(100)).await;
+        assert_eq!(fx.poller.read_state().unwrap().state, AgentState::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_fleet_ends_the_download_without_a_rejection() {
+        let mut fx = fixture();
+        let bytes = fixture_bytes("pi-os-v1.nixyota");
+        let fake = FakeFleet::new(vec![accepted(Some(offer_json(&bytes, 1, 256)))]);
+        fx.poller.poll_once(&fake, Duration::from_millis(100)).await;
+        assert_eq!(fake.queries().len(), 1 + MAX_CHUNK_TIMEOUTS as usize);
+        assert_eq!(fx.poller.read_state().unwrap().state, AgentState::Idle);
+        assert!(log_text(&fx.logs).contains("OTA download stopped version=1 reason=unreachable"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_download_is_reported_as_failed() {
+        let mut fx = fixture();
+        let bytes = fixture_bytes("pi-os-v1.nixyota");
+        let sha = sha256_hex(&bytes);
+        let mut replies = vec![accepted(Some(offer_json(&bytes, 1, 256)))];
+        for _ in 0..MAX_CHUNK_REFUSALS {
+            replies.push(chunk_error("not_found", "unknown package"));
+        }
+        replies.push(accepted(None));
+        let fake = FakeFleet::new(replies);
+        fx.poller.poll_once(&fake, Duration::from_millis(100)).await;
+        fx.poller.poll_once(&fake, Duration::from_millis(100)).await;
+        let last = fake.queries().pop().unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&last).unwrap();
+        assert_eq!(sent["state"], "failed");
+        assert_eq!(sent["detail"], "rejected:download_failed");
+        assert_eq!(sent["attempt_sha256"], sha);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn heartbeat_failures_back_off_and_log_throttled() {
         let mut fx = fixture();
         let fake = FakeFleet::new(vec![
@@ -1086,7 +1293,8 @@ mod tests {
         let state = fx.poller.read_state().unwrap();
         assert_eq!(state.state, AgentState::Failed);
         assert_eq!(state.detail, "rejected:wrong_target");
-        assert_eq!(state.failed.as_ref().unwrap().version, 3);
+        assert_eq!(state.failed, None);
+        assert_eq!(state.attempt.as_ref().unwrap().version, 3);
         assert!(log_text(&fx.logs).contains(&format!(
             "OTA package rejected version=3 sha256={sha} reason=wrong_target"
         )));
@@ -1096,11 +1304,13 @@ mod tests {
         assert_eq!(sent["state"], "failed");
         assert_eq!(sent["detail"], "rejected:wrong_target");
         assert_eq!(sent["installed_version"], 0);
+        assert_eq!(sent["attempt_sha256"], sha);
         // Later heartbeats report the steady state (idle, nothing installed).
         fx.poller.poll_once(&fake, Duration::from_millis(100)).await;
         let sent: serde_json::Value = serde_json::from_slice(&fake.queries()[2]).unwrap();
         assert_eq!(sent["state"], "idle");
         assert_eq!(sent["detail"], "rejected:wrong_target");
+        assert_eq!(sent["attempt_sha256"], serde_json::Value::Null);
     }
 
     #[tokio::test]

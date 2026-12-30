@@ -38,6 +38,7 @@ mod env {
     pub(crate) const MAX_PACKAGE_BYTES: &str = "NIXY_OTA_MAX_PACKAGE_BYTES";
     pub(crate) const HEALTH_TIMEOUT_MS: &str = "NIXY_OTA_HEALTH_TIMEOUT_MS";
     pub(crate) const HEARTBEAT_INTERVAL_MS: &str = "NIXY_OTA_HEARTBEAT_INTERVAL_MS";
+    pub(crate) const RESTART_COMMAND: &str = "NIXY_OTA_RESTART_COMMAND";
 }
 
 mod flag {
@@ -49,6 +50,7 @@ mod flag {
     pub(crate) const MAX_PACKAGE_BYTES: &str = "max-package-bytes";
     pub(crate) const HEALTH_TIMEOUT_MS: &str = "health-timeout-ms";
     pub(crate) const HEARTBEAT_INTERVAL_MS: &str = "heartbeat-interval-ms";
+    pub(crate) const RESTART_COMMAND: &str = "restart-command";
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +63,7 @@ struct Pending {
     max_package_bytes: Option<usize>,
     health_timeout_ms: Option<u64>,
     heartbeat_interval_ms: Option<u64>,
+    restart_command: Option<String>,
     addr: Option<String>,
 }
 
@@ -74,6 +77,7 @@ pub(crate) struct Config {
     pub max_package_bytes: usize,
     pub health_timeout_ms: u64,
     pub heartbeat_interval_ms: u64,
+    pub restart_command: Option<PathBuf>,
     pub addr: std::net::SocketAddr,
 }
 
@@ -87,6 +91,7 @@ struct Env {
     max_package_bytes: Option<String>,
     health_timeout_ms: Option<String>,
     heartbeat_interval_ms: Option<String>,
+    restart_command: Option<String>,
 }
 
 impl Env {
@@ -100,6 +105,7 @@ impl Env {
             max_package_bytes: std::env::var(env::MAX_PACKAGE_BYTES).ok(),
             health_timeout_ms: std::env::var(env::HEALTH_TIMEOUT_MS).ok(),
             heartbeat_interval_ms: std::env::var(env::HEARTBEAT_INTERVAL_MS).ok(),
+            restart_command: std::env::var(env::RESTART_COMMAND).ok(),
         }
     }
 }
@@ -167,6 +173,7 @@ fn apply_flag(pending: &mut Pending, name: &str, value: String) -> Result<(), St
         flag::HEARTBEAT_INTERVAL_MS => {
             pending.heartbeat_interval_ms = Some(parse_positive_u64(name, &value)?);
         }
+        flag::RESTART_COMMAND => pending.restart_command = Some(value),
         other => return Err(format!("unknown option: --{other}")),
     }
     Ok(())
@@ -233,6 +240,22 @@ fn finish_config(pending: Pending, env: &Env) -> Result<Config, String> {
         env::HEARTBEAT_INTERVAL_MS,
         Some(DEFAULT_HEARTBEAT_INTERVAL_MS),
     )?;
+    let restart_command = resolve_string(
+        pending.restart_command,
+        env.restart_command.as_deref(),
+        env::RESTART_COMMAND,
+        None,
+    )?
+    .map(PathBuf::from);
+    // It runs without a shell, so a command line would only fail at the first
+    // update.
+    if let Some(program) = restart_command.as_ref().filter(|path| !path.is_file()) {
+        return Err(format!(
+            "--{} must be the path of a program: {}",
+            flag::RESTART_COMMAND,
+            program.display()
+        ));
+    }
     let addr =
         resolve_string(pending.addr, None, "", None)?.unwrap_or_else(|| DEFAULT_ADDR.to_string());
     let addr: std::net::SocketAddr = addr
@@ -248,6 +271,7 @@ fn finish_config(pending: Pending, env: &Env) -> Result<Config, String> {
         max_package_bytes,
         health_timeout_ms,
         heartbeat_interval_ms,
+        restart_command,
         addr,
     })
 }
@@ -393,7 +417,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     install::prepare_directories(&config.root)?;
     let now = now_unix_ms();
     let mut store = Store::open(&config.state, &config.device_id, now)?;
-    install::recover_interrupted(&config.root, &mut store, &log, now)?;
+    let agent_config = AgentConfig {
+        root: config.root.clone(),
+        device_id: config.device_id.clone(),
+        target: config.target.clone(),
+        max_package_bytes: config.max_package_bytes,
+        health_timeout_ms: config.health_timeout_ms,
+        restart_command: config.restart_command.clone(),
+    };
+    install::recover(&agent_config, &mut store, &log, now)?;
     let state = store.state()?;
     log(&format!(
         "OTA agent device={} target={} root={} state={} active_version={}",
@@ -414,13 +446,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &config.device_id,
         now,
     )?));
-    let agent_config = AgentConfig {
-        root: config.root.clone(),
-        device_id: config.device_id.clone(),
-        target: config.target.clone(),
-        max_package_bytes: config.max_package_bytes,
-        health_timeout_ms: config.health_timeout_ms,
-    };
     let agent = Agent::new(agent_config.clone(), store, trust_store, Arc::clone(&log));
     let agent = Arc::new(AgentHandle::new(agent));
 

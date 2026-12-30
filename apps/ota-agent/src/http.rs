@@ -74,6 +74,7 @@ pub(crate) fn router(state: Arc<StatusState>) -> Router {
     Router::new()
         .route("/api/status", get(status_handler))
         .with_state(state)
+        .layer(axum::middleware::from_fn(local_web::require_local))
 }
 
 async fn status_handler(State(state): State<Arc<StatusState>>) -> Response {
@@ -133,8 +134,13 @@ pub(crate) fn build_status(
             updated_at_ms: state.updated_at_ms,
         }),
         AgentState::RolledBack | AgentState::Failed => Some(LastUpdate {
-            version: state.failed.as_ref().map(|release| release.version),
-            sha256: state.failed.as_ref().map(|release| release.sha256.clone()),
+            // Version 0 stands for a package whose manifest could not be read.
+            version: state
+                .attempt
+                .as_ref()
+                .map(|release| release.version)
+                .filter(|version| *version != 0),
+            sha256: state.attempt.as_ref().map(|release| release.sha256.clone()),
             outcome: match state.state {
                 AgentState::RolledBack => "rolled_back".to_string(),
                 AgentState::Failed => "failed".to_string(),
@@ -197,6 +203,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -247,6 +254,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -254,6 +262,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -314,6 +323,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -342,6 +352,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -396,6 +407,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -414,6 +426,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -444,6 +457,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )

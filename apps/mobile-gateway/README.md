@@ -96,9 +96,11 @@ All JSON API responses carry `Cache-Control: no-store` and the API `schema` is
   Validates a non-empty device id (at most 64 chars, no whitespace/control
   characters) and lowercase 64-hex sha256, requires a cached `pi-os` package,
   and inserts a `pending` delivery row (or returns the existing row for the
-  same `(device_id, sha256)`). Returns `202` with the new delivery row, `200`
-  with the existing row, `400` for invalid fields or a non-`pi-os` package,
+  same `(device_id, sha256)`). A `failed` row is queued again. Returns `202` with
+  the queued delivery row, `200` with an existing row that is left as it is, `400` for invalid fields or a non-`pi-os` package,
   `404` for an unknown package, or `503` when OTA is disabled.
+- `DELETE /api/ota/deliveries/<id>` → `204` once a `pending` delivery is dropped,
+  `409 {"error":"not_pending",...}` for a finished one, or `404`.
 - `GET /` and static assets → `ServeDir` over `--ui-dir` (the PWA dist).
 
 ## Config cache subscriptions
@@ -201,20 +203,25 @@ server. It never signs, re-signs, or bypasses Pi verification.
   back and the upload returns `413 store_full`. A duplicate sha256 keeps the
   original row and returns `200`.
 - **Deliveries:** `POST /api/ota/deliver` inserts one `pending` row per
-  `(device_id, sha256)`; repeated requests return the existing row. Pending
-  rows survive restarts.
+  `(device_id, sha256)`; repeated requests return the existing row, and queue it
+  again when it is `failed`. Pending rows survive restarts.
 - **Delivery task:** wakes on a new pending row and on startup, then processes
-  pending rows oldest-first:
+  pending rows oldest-first. A device that does not take its delivery holds up
+  only its own rows; the others are served in the same pass:
   1. `begin` on `bench/device/ota` with the cached metadata. `have` marks the
      delivery `installed` with the reply's `active_version`/`active_sha256`;
      `rejected` marks it `failed` with `detail = reason`; `ready` proceeds to
-     chunks; a timeout or malformed reply leaves it `pending`.
+     chunks; a timeout or malformed reply leaves it `pending`. So does a reason
+     that says nothing about the package: `busy`, `io_error`, `state_error`, or
+     `install_failed`, here and on `commit`.
   2. `chunk` queries for offsets `0..size` in `--ota-chunk-size` steps with
      base64 `data`, requiring `chunk_ok` with `received == offset + len`. A
      chunk error restarts the delivery from `begin`; timeouts leave it
      `pending`.
   3. `commit`. Only a reply with `installed`, `rolled_back`, `failed`, or
-     `rejected` (mapped to `failed`) moves the row out of `pending`; it records
+     `rejected` (mapped to `failed`) moves the row out of `pending`, except for
+     the reasons above and for `no_begin`, `incomplete`, and `hash_mismatch`,
+     which restart the delivery from `begin`; it records
      `detail`, `active_version`, and `active_sha256` from the reply. This is
      the **ack-after-commit** contract: a timeout or malformed reply leaves
      the delivery `pending`, so the phone never reports `installed` without the

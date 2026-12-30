@@ -43,7 +43,7 @@ last confirmed, or else the one in the description:
 | Kind | Rule |
 | --- | --- |
 | `dropped` | Sequence numbers are missing. One fault covers a run of missing readings. |
-| `delayed` | A reading follows the previous one after more than 1.5 intervals. |
+| `delayed` | A reading follows the previous one after more than 1.95 intervals. |
 | `out_of_range` | The value is outside `sensor.valid_range`. |
 | `silent` | Nothing arrives for more than 3 intervals. It replaces `dropped` and `delayed` for the same gap. |
 
@@ -53,10 +53,22 @@ last confirmed, or else the one in the description:
 replayed reading never adds a second record. With `--db`, faults are stored
 next to the readings.
 
-Limits: a node that has never reported is not silent. An uplink outage longer
+A node that sends nothing in the first 60 s after the server started looking
+for it is reported as `silent` once, with sequence number 0.
+
+Limits: an uplink outage longer
 than 3 intervals also counts as silence, because the server cannot tell the
-two apart. A confirmed interval is held in memory, so after a server restart
-the description's interval applies until the node confirms a new one.
+two apart. With `--db`, the interval that the node confirmed is kept across a
+server restart. When a node restarts, it is judged by the description's
+interval until it confirms its settings again.
+
+## Who may use the HTTP API
+
+The API listens on a loopback address and has no login. It answers `403` to a
+request for any host name but `localhost` or a loopback address, and to a change
+that comes from another site's web page, so a page the user has open cannot
+reach it ([`local-web`](../../crates/local-web/README.md)). The mobile gateway
+and the update agent have the same check.
 
 ## Reporting configuration
 
@@ -71,8 +83,18 @@ the same state is kept in memory with the same rules.
   `{"node":[16 bytes],"revision":n,"interval_ms":m}` (the existing shape).
   `GET /config/desired` returns the desired configs in the same shape. Both
   send `Cache-Control: no-store`.
-- `POST /config` takes the same JSON object and rejects zero `revision` or
-  `interval_ms` with `400`. It is monotonic and durable: a post is accepted
+- A node keeps its settings in memory only. When the boot prefix in its record
+  IDs shows that it restarted, `GET /config` leaves it out until it confirms
+  its settings again. The server publishes the newest settings again when a
+  node restarted, when it never confirmed them, and up to three times for a
+  node that was already running when the server started. The first repeat waits
+  5 s after the request, each later wait doubles up to 5 minutes, and a node
+  that sends nothing gets none. Each repeat logs
+  `Sent desired config again node=<32 hex> revision=<n> interval_ms=<m>`.
+- `POST /config` takes the same JSON object and rejects with `400` a zero
+  `revision`, an `interval_ms` outside 10 to 86400000 (one day), and a
+  `revision` more than 1000000 above the current one, because a node refuses
+  every later revision that is not higher. It is monotonic and durable: a post is accepted
   only when `revision` is greater than both the stored desired and applied
   revisions. An accepted post persists the desired config, publishes a v1
   `DesiredConfig` on `bench/nodes/config`, and returns the submitted payload.
@@ -101,7 +123,8 @@ the same state is kept in memory with the same rules.
     Nothing is stored or published; the reply carries the current
     desired/applied snapshots.
   - `invalid`: unparseable JSON, an unsupported `schema`, a `node` that is
-    not 16 bytes, or zero `revision`/`interval_ms`. `desired` and `applied`
+    not 16 bytes, or a `revision` or `interval_ms` outside the limits of
+    `POST /config`. `desired` and `applied`
     are null.
   - `error`: storage or publish failure; `desired` and `applied` carry the
     last known snapshot and the phone leaves the request pending and retries.
@@ -139,20 +162,31 @@ All OTA HTTP responses send `Cache-Control: no-store`:
   identical `in_progress`/`paused` rollout, `400` invalid or package
   mismatch, `404` unknown package, `409` a listed device already has an
   `in_progress` rollout.
+- `POST /ota/rollouts/<id>/resume` — continues a `paused` rollout. Devices that
+  are not updated yet become `pending` again and are offered the package once
+  more. A device that rolled this package back refuses it, which pauses the
+  rollout again: it needs a package with a higher version. `409` with
+  `wrong_state` when the rollout is not paused, `device_offline` when a device
+  that is not updated yet sends no heartbeats, or `device_busy` when another
+  rollout has taken a device.
+- `POST /ota/rollouts/<id>/cancel` — ends an `in_progress` or `paused` rollout.
+  Nothing more is offered; a device that already has the package may still
+  install it. Both return `200` with the rollout, or `404` for an unknown id.
 - `GET /ota/status` —
   `{"schema":1,"enabled":true,"packages":[...],"devices":[...],"rollouts":[...]}`.
   Packages carry `sha256`, `kind`, `target`, `version`, `label`, and `size`;
   devices carry `installed_version`, `installed_sha256`, `state`, `detail`,
   `last_heartbeat_at_ms`, and `heartbeat:"online"|"stale"` computed from
-  `--heartbeat-timeout-ms`; rollouts carry `state:"in_progress"|"paused"|"completed"`,
-  `canary`, timestamps, and per-device rows in list order.
+  `--heartbeat-timeout-ms`; rollouts carry
+  `state:"in_progress"|"paused"|"completed"|"cancelled"`, `canary`, timestamps, and per-device rows in list order.
 
 `bench/gateway/ota` is a Zenoh queryable (declared only when OTA is enabled)
 using JSON `schema: 1` envelopes and the same `Storage` mutex as the HTTP
 routes:
 
 - `op:"heartbeat"` — device id, kind, target, installed version/sha256, state,
-  detail. Commits the heartbeat before replying with
+  detail, and optionally `attempt_sha256`, the package a `failed`,
+  `rolled_back`, or `activating` state is about. Commits the heartbeat before replying with
   `{"schema":1,"outcome":"accepted","heartbeat":"online","update":null|{...}}`;
   `update` is non-null only when a rollout is eligible (canary first, or the
   canary row is `active`) and includes `sha256`, `kind`, `target`, `version`,
@@ -170,10 +204,12 @@ The background sweep task runs every `--heartbeat-sweep-ms`, marks silent
 devices stale, pauses `in_progress` rollouts that include a stale device
 (`detail = heartbeat_stale`), and logs transitions only. Rollout rules: the
 first listed device is the canary and non-canary devices are offered the
-package only after the canary reports `active` at the rollout version; any
-`rolled_back`/`failed` report or stale heartbeat pauses the rollout; a
+package only after the canary reports `active` at the rollout version; a
+device that polls again without having installed the package is offered it again;
+any `rolled_back`/`failed` report about the rollout's package or stale heartbeat
+pauses the rollout; a
 rollout completes when every listed device reports `active` at the rollout
-version. Paused and completed rollouts do not block a new rollout.
+version. Only `in_progress` rollouts block a new rollout for their devices.
 
 Logs:
 
@@ -182,6 +218,7 @@ Logs:
 - `OTA rollout created id=<id> version=<v> sha256=<hex> devices=<n> canary=<id>`
 - `OTA rollout paused id=<id> device=<id> reason=<rolled_back|failed|heartbeat_stale>`
 - `OTA rollout completed id=<id> version=<v>`
+- `OTA rollout resumed id=<id>` and `OTA rollout cancelled id=<id>`
 - `OTA heartbeat device=<id> version=<v> state=<state>`
 - `OTA heartbeat stale device=<id> age_ms=<n>`
 - `OTA heartbeat recovered device=<id>`
