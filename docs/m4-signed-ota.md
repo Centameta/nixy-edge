@@ -556,9 +556,11 @@ are rejected. Startup logs:
   `400` invalid, `413` too large / store full, `503` ota disabled.
 - `POST /api/ota/deliver` — body
   `{"device_id":"pi-gateway-01","sha256":"<64 hex>"}`; `404` unknown package,
-  `400` non-`pi-os` package or invalid id, `202` new `pending` delivery,
-  `200` existing delivery for the same `(device_id, sha256)`; `503` ota
-  disabled.
+  `400` non-`pi-os` package or invalid id, `202` new `pending` delivery or a
+  `failed` one queued again, `200` other existing delivery for the same
+  `(device_id, sha256)`; `503` ota disabled.
+- `DELETE /api/ota/deliveries/<id>` — `204` drops a `pending` delivery, `409`
+  finished delivery, `404` unknown id.
 
 ### 4.4 Pi OS/host update agent design
 
@@ -947,7 +949,9 @@ pending rows oldest-first (and unreported terminal rows for fleet reporting):
      `active_sha256` (stored on the delivery row) and log `OTA delivery
      device=<id> version=<v> outcome=installed`.
    - `rejected` → mark `failed` with `detail = reason` and log
-     `OTA delivery device=<id> version=<v> outcome=failed`.
+     `OTA delivery device=<id> version=<v> outcome=failed`. The reasons `busy`,
+     `io_error`, `state_error`, and `install_failed` say nothing about the
+     package and leave the row `pending`; the same holds on `commit`.
    - `ready` → proceed to chunks; timeout/no reply leaves `pending` and
      retries with backoff.
 2. **`chunk`** queries for offsets `0..size` in `--ota-chunk-size` steps with
