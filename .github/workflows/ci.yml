@@ -139,6 +139,7 @@ jobs:
       - run: bash bench/check-ota-recovery.sh
       - run: bash bench/check-mobile-ota.sh
       - run: bash bench/check-ota-mcu.sh
+      - run: bash bench/check-advisory.sh
 
   # The phone gateway on the phone's processor type. Uses the runner's own
   # packages, because the Nix shell has no ARM compiler or emulator.
