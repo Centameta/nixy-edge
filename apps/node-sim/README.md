@@ -1,8 +1,31 @@
 # Node simulator
 
-Publishes one repeatable temperature sequence over Zenoh using `wire-protocol`.
-Multiple nodes and reporting revision confirmation are planned. See the
+Publishes one repeatable temperature sequence over Zenoh using `wire-protocol`,
+or replays a dataset JSONL file with `--replay`. Multiple nodes and reporting
+revision confirmation are planned. See the
 [local bench guide](../../docs/development.md#running-the-local-bench).
+
+## Replay mode
+
+`node-sim --replay <dataset.jsonl> [--interval-ms <n>]` publishes each row of
+a schema-1 dataset ([`docs/m5-scale-analytics.md`](../../docs/m5-scale-analytics.md)
+§4.2.1) once as an ordinary v1 `Telemetry` frame and then exits.
+`--interval-ms` sets the delay between frames in milliseconds (default 1000)
+and takes precedence over `NIXY_INTERVAL_MS`.
+
+Replay preserves each row's `node`, `record`, and `temperature_centi_c` on the
+wire and ignores `label`, `source`, and `received_at_ms`. Rows are still
+validated against the dataset schema (32 lowercase hex node and record IDs,
+`i16` temperature, `normal`/`anomaly`/`unlabeled` label, `synthetic`/`recorded`
+source, no unknown fields); the first invalid line is reported with its line
+number and a non-zero exit. Rows are published in file order. After the last
+frame node-sim closes the Zenoh session, logs `Replayed N readings`, and exits.
+Replay does not subscribe to reporting config and does not read
+`NIXY_RECORD_PREFIX` or `NIXY_NODE_ID`.
+
+`bench/fixtures/analytics/advisory-replay-v1.jsonl` is the advisory replay
+fixture: two nodes with a normal prefix, medium/high in-envelope drift, and a
+novel excursion.
 
 ## Record identity across restarts
 
@@ -24,5 +47,6 @@ prefix.
 `bench/check-restart.sh` verifies the reused-prefix duplicate path, a
 fresh-prefix restart, and a full gateway/server/node reboot.
 
-`NIXY_INTERVAL_MS` sets the publish interval in milliseconds (default 1000) and
-`NIXY_NODE_ID` overrides the 32-hex-character node ID.
+`NIXY_INTERVAL_MS` sets the publish interval in milliseconds (default 1000;
+`--interval-ms` overrides it) and `NIXY_NODE_ID` overrides the
+32-hex-character node ID.
