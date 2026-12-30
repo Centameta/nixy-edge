@@ -490,6 +490,13 @@ impl FleetState {
     }
 }
 
+/// Settings are plain records, so they stay usable if a holder panicked.
+fn lock_settings(settings: &StdMutex<Settings>) -> std::sync::MutexGuard<'_, Settings> {
+    settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -661,11 +668,7 @@ async fn handle_telemetry_query(
     };
     let received_at_ms = decode_received_at(received_at, readings.len());
     for (reading, received_at_ms) in readings.iter().zip(received_at_ms) {
-        state
-            .settings
-            .lock()
-            .expect("settings mutex poisoned")
-            .heard(reading, received_at_ms, now_unix_ms());
+        lock_settings(&state.settings).heard(reading, received_at_ms, now_unix_ms());
         if let Err(error) = commit_and_log(state, *reading, received_at_ms, log).await {
             log(&format!("Storage ingest failed: {error}"));
             return QueryReply::StorageError;
@@ -780,7 +783,7 @@ impl ConfigState {
 
     /// The newest settings of every node that must be sent them again now.
     fn take_due(&self, now_ms: i64) -> Vec<ReportingConfig> {
-        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        let mut settings = lock_settings(&self.settings);
         let desired = self
             .desired
             .values()
@@ -1087,7 +1090,7 @@ async fn post_config(
 
 async fn configs(State(config): State<SharedConfig>) -> impl axum::response::IntoResponse {
     let state = config.lock().await;
-    let settings = state.settings.lock().expect("settings mutex poisoned");
+    let settings = lock_settings(&state.settings);
     let applied = state
         .applied
         .values()
@@ -1130,11 +1133,7 @@ async fn handle_applied_config(
         if new { "new" } else { "duplicate" },
     ));
     if config.applied_matches(&applied) {
-        config
-            .settings
-            .lock()
-            .expect("settings mutex poisoned")
-            .confirmed(applied.node, now_unix_ms());
+        lock_settings(&config.settings).confirmed(applied.node, now_unix_ms());
         fleet.note_applied(&applied, now_unix_ms()).await;
     }
     Ok(new)
