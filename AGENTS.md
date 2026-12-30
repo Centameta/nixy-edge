@@ -11,9 +11,15 @@ reach the dashboard through a durable gateway spool (Turso) and fleet store
 (SQLite), and injected faults are detected. A phone can take the gateway's
 place (M3: `apps/mobile-gateway`, `apps/mobile-ui`), and signed updates roll out
 to gateways directly or through a phone (M4: `apps/ota-agent`, `crates/ota`).
-Scale and analytics (M5) are in progress. Nothing has run on a real sensor board
-or Pi yet. Start with `README.md`,
-`docs/sim-slice.md`, `docs/development.md`, and `docs/architecture.md`.
+The M5 container slice (M5-1..M5-11) has landed: `crates/features`,
+`crates/inference`, `apps/model-trainer`, signed `model` packages (`crates/ota`,
+`cargo xtask model-package`), fleet-server advisory scoring with
+`GET /advisories`, the dashboard advisory alerts panel, `node-sim --replay`,
+and `bench/check-advisory.sh` / `bench/check-scale.sh`. M5-H1..M5-H3 (Pi
+inference measurement, field telemetry capture, fleet canary rollout) remain
+hardware-gated. Nothing has run on a real sensor board or Pi yet. Start with
+`README.md`, `docs/sim-slice.md`, `docs/development.md`, and
+`docs/architecture.md`.
 
 The entry point is `cargo xtask slice --clean`: it builds the whole chain from
 a device description, runs it with injected faults, and checks it. Set
@@ -116,9 +122,12 @@ Never set `:reviewed_by:` to a person's name yourself. See
 - `devices/` — device descriptions, the input of `cargo xtask slice`
 - `firmware/` — `stm32-node` (Embassy firmware and LabWired smoke test) and
   `stm32-bootloader` (Embassy Boot layout, compiled only)
-- `hosts/` — `rpi/` and `ubuntu/` deployment definitions
+- `hosts/` — `rpi/` (deployment notes, OTA root/systemd, and M4/M5
+  hardware-gated evidence sections), `ubuntu/`, and `mobile/`
 - `bench/` — Zenoh configs, shared helpers (`lib.sh`), the bench checks
-  (`check*.sh`), and the fault scenario (`faults.yaml`)
+  (`check*.sh`, including M5 `check-advisory.sh` and `check-scale.sh`),
+  analytics fixtures (`fixtures/analytics/`), and the fault scenario
+  (`faults.yaml`)
 - `xtask/` — cross-workspace checks (`cargo xtask ...`)
 - `third_party/labwired/` — vendored LabWired subtree with its own lockfile
 - `docs/` — `development.md`, `architecture.md`, `decisions.md`,
