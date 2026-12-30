@@ -19,8 +19,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use device_description::Device;
 use faults::Watch;
+use inference::{Engine as InferenceEngine, EvaluationReport, ModelArtifact};
 use node_faults::Fault;
-use ota::{Package, PackageKind, TrustStore};
+use ota::{Manifest, Package, PackageKind, TrustStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -37,15 +38,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use storage::{
-    AppliedConfig, DeliveryAck, DeliveryOutcome, DesiredConfig, DesiredResult, DeviceState,
-    HeartbeatReport, IngestOutcome, OtaDeviceStatus, OtaKind, OtaPackageMeta, OtaStatus,
-    RejectReason, Rollout, RolloutDevice, RolloutError, RolloutEvent, RolloutState, Storage,
-    StorageError,
+    AdvisoryRecord, AdvisoryRouting, AppliedConfig, ConfidenceBand, DeliveryAck, DeliveryOutcome,
+    DesiredConfig, DesiredResult, DeviceState, HeartbeatReport, IngestOutcome, OtaDeviceStatus,
+    OtaKind, OtaPackageMeta, OtaStatus, RejectReason, Rollout, RolloutDevice, RolloutError,
+    RolloutEvent, RolloutState, Storage, StorageError,
 };
 use tokio::{net::TcpListener, sync::Mutex};
 use tower_http::services::ServeDir;
 use wire_protocol::{
-    Ack, AckRecords, MAX_ACK_RECORDS, Message, NodeId, Reading, ReportingConfig, decode,
+    Ack, AckRecords, MAX_ACK_RECORDS, Message, NodeId, Reading, RecordId, ReportingConfig, decode,
     decode_prefix, encode,
 };
 
@@ -101,6 +102,24 @@ const DEFAULT_HEARTBEAT_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_HEARTBEAT_SWEEP_MS: u64 = 1_000;
 /// Error detail returned by OTA endpoints when OTA is disabled.
 const OTA_DISABLED_DETAIL: &str = "OTA requires --db and --ota-trusted-keys";
+/// Schema version of the `GET /advisories` payload and the `model` manifest.
+const ADVISORY_SCHEMA: u32 = 1;
+/// Target string a `model` package must name to load in `fleet-server`.
+const ADVISORY_MODEL_TARGET: &str = "fleet-server";
+const ADVISORY_MODEL_PACKAGE_FLAG: &str = "--advisory-model-package";
+const ADVISORY_MODEL_PACKAGE_INLINE_FLAG: &str = "--advisory-model-package=";
+const ADVISORY_CANARY_NODE_FLAG: &str = "--advisory-canary-node";
+const ADVISORY_CANARY_NODE_INLINE_FLAG: &str = "--advisory-canary-node=";
+const READINGS_MAX_ROWS_FLAG: &str = "--readings-max-rows";
+const READINGS_MAX_ROWS_INLINE_FLAG: &str = "--readings-max-rows=";
+const READINGS_MAX_ROWS_ENV: &str = "NIXY_READINGS_MAX_ROWS";
+const ADVISORIES_MAX_ROWS_FLAG: &str = "--advisories-max-rows";
+const ADVISORIES_MAX_ROWS_INLINE_FLAG: &str = "--advisories-max-rows=";
+const ADVISORIES_MAX_ROWS_ENV: &str = "NIXY_ADVISORIES_MAX_ROWS";
+/// Default row cap for the SQLite `readings` table (§4.6.2).
+const DEFAULT_READINGS_MAX_ROWS: u64 = 10_000_000;
+/// Default row cap for the SQLite `advisories` table (§4.6.2).
+const DEFAULT_ADVISORIES_MAX_ROWS: u64 = 100_000;
 
 type SharedState = Arc<FleetState>;
 type SharedConfig = Arc<Mutex<ConfigState>>;
@@ -109,7 +128,7 @@ type SharedOta = Arc<OtaState>;
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Value-taking flags that also accept an inline `--flag=value` form.
-const INLINE_FLAGS: [(&str, &str); 6] = [
+const INLINE_FLAGS: [(&str, &str); 10] = [
     (DB_INLINE_FLAG, DB_FLAG),
     (OTA_TRUSTED_KEYS_INLINE_FLAG, OTA_TRUSTED_KEYS_FLAG),
     (
@@ -119,6 +138,13 @@ const INLINE_FLAGS: [(&str, &str); 6] = [
     (CHUNK_SIZE_INLINE_FLAG, CHUNK_SIZE_FLAG),
     (HEARTBEAT_TIMEOUT_MS_INLINE_FLAG, HEARTBEAT_TIMEOUT_MS_FLAG),
     (HEARTBEAT_SWEEP_MS_INLINE_FLAG, HEARTBEAT_SWEEP_MS_FLAG),
+    (
+        ADVISORY_MODEL_PACKAGE_INLINE_FLAG,
+        ADVISORY_MODEL_PACKAGE_FLAG,
+    ),
+    (ADVISORY_CANARY_NODE_INLINE_FLAG, ADVISORY_CANARY_NODE_FLAG),
+    (READINGS_MAX_ROWS_INLINE_FLAG, READINGS_MAX_ROWS_FLAG),
+    (ADVISORIES_MAX_ROWS_INLINE_FLAG, ADVISORIES_MAX_ROWS_FLAG),
 ];
 
 /// Relative components from the repository root to the built dashboard assets.
@@ -215,23 +241,54 @@ struct MemoryHistory {
     readings: VecDeque<Reading>,
     seen: BTreeSet<([u8; 16], [u8; 16])>,
     faults: VecDeque<Fault>,
+    advisories: VecDeque<AdvisoryRecord>,
+    advisory_seen: BTreeSet<String>,
 }
 
 impl MemoryHistory {
-    /// Inserts a deduplicated reading, returning whether it was accepted.
+    /// Inserts a deduplicated reading into the bounded window, returning
+    /// whether it was accepted.
+    #[cfg(test)]
     fn insert(&mut self, reading: Reading) -> bool {
+        self.insert_capped(reading, HISTORY_LIMIT).0
+    }
+
+    /// Inserts a deduplicated reading, evicting the oldest entries beyond
+    /// `max_rows`. Returns whether the reading was new and how many entries
+    /// were evicted.
+    fn insert_capped(&mut self, reading: Reading, max_rows: usize) -> (bool, u64) {
         let key = (reading.node.0, reading.record.0);
         if self.seen.contains(&key) {
-            return false;
-        }
-        if self.readings.len() == HISTORY_LIMIT
-            && let Some(evicted) = self.readings.pop_front()
-        {
-            self.seen.remove(&(evicted.node.0, evicted.record.0));
+            return (false, 0);
         }
         self.seen.insert(key);
         self.readings.push_back(reading);
-        true
+        let mut evicted = 0;
+        while self.readings.len() > max_rows.max(1) {
+            if let Some(oldest) = self.readings.pop_front() {
+                self.seen.remove(&(oldest.node.0, oldest.record.0));
+                evicted += 1;
+            }
+        }
+        (true, evicted)
+    }
+
+    /// Inserts an advisory into the bounded window, returning whether its ID
+    /// was new and how many entries were evicted.
+    fn insert_advisory(&mut self, advisory: &AdvisoryRecord, max_rows: usize) -> (bool, u64) {
+        if self.advisory_seen.contains(&advisory.advisory_id) {
+            return (false, 0);
+        }
+        self.advisory_seen.insert(advisory.advisory_id.clone());
+        self.advisories.push_back(advisory.clone());
+        let mut evicted = 0;
+        while self.advisories.len() > max_rows.max(1) {
+            if let Some(oldest) = self.advisories.pop_front() {
+                self.advisory_seen.remove(&oldest.advisory_id);
+                evicted += 1;
+            }
+        }
+        (true, evicted)
     }
 
     /// Inserts a fault, returning whether its ID is new.
@@ -267,9 +324,63 @@ struct FleetState {
     last_received: StdMutex<Option<Instant>>,
     drop_first_ack: bool,
     first_ack_dropped: AtomicBool,
+    /// Verified advisory model and per-node scoring engine; `None` when
+    /// `--advisory-model-package` is unset.
+    advisory: Option<AdvisoryState>,
+    /// Cap for the SQLite `readings` table (`--readings-max-rows`).
+    readings_max_rows: u64,
+    /// Cap for the SQLite `advisories` table (`--advisories-max-rows`).
+    advisories_max_rows: u64,
+    /// Last known SQLite row counts, kept in sync under the storage mutex so
+    /// eviction counts are exact without an extra `COUNT(*)` per insert.
+    row_counts: Arc<StdMutex<RowCounts>>,
     /// Test-only fault that fails one ingest after `ok_ingests` successes.
     #[cfg(test)]
     ingest_fault: StdMutex<Option<IngestFault>>,
+    /// Test-only single-shot advisory storage failure.
+    #[cfg(test)]
+    advisory_storage_fault: StdMutex<Option<String>>,
+}
+
+/// Last known SQLite row counts for the capped tables.
+#[derive(Debug, Default)]
+struct RowCounts {
+    readings: Option<u64>,
+    advisories: Option<u64>,
+}
+
+/// Verified advisory model, canary scope, and per-node EWMA scoring engine.
+struct AdvisoryState {
+    model_id: String,
+    model_version: u32,
+    model_sha256: String,
+    algorithm: String,
+    /// When set, only readings from this node are scored and emitted.
+    canary_node: Option<[u8; 16]>,
+    /// One `EwmaState` per node inside the shared inference [`InferenceEngine`].
+    engine: StdMutex<InferenceEngine>,
+}
+
+impl AdvisoryState {
+    fn new(model: LoadedAdvisory, canary_node: Option<[u8; 16]>) -> Self {
+        Self {
+            model_id: model.model_id,
+            model_version: model.model_version,
+            model_sha256: model.model_sha256,
+            algorithm: model.algorithm,
+            canary_node,
+            engine: StdMutex::new(model.engine),
+        }
+    }
+}
+
+/// Metadata and scoring engine returned by [`load_advisory_model`].
+struct LoadedAdvisory {
+    model_id: String,
+    model_version: u32,
+    model_sha256: String,
+    algorithm: String,
+    engine: InferenceEngine,
 }
 
 /// Test-only single-shot ingest failure injected into a [`FleetState`].
@@ -302,9 +413,28 @@ impl FleetState {
             last_received: StdMutex::new(None),
             drop_first_ack,
             first_ack_dropped: AtomicBool::new(false),
+            advisory: None,
+            readings_max_rows: DEFAULT_READINGS_MAX_ROWS,
+            advisories_max_rows: DEFAULT_ADVISORIES_MAX_ROWS,
+            row_counts: Arc::new(StdMutex::new(RowCounts::default())),
             #[cfg(test)]
             ingest_fault: StdMutex::new(None),
+            #[cfg(test)]
+            advisory_storage_fault: StdMutex::new(None),
         }
+    }
+
+    /// Applies the configured SQLite row caps.
+    fn with_caps(mut self, readings_max_rows: u64, advisories_max_rows: u64) -> Self {
+        self.readings_max_rows = readings_max_rows;
+        self.advisories_max_rows = advisories_max_rows;
+        self
+    }
+
+    /// Enables advisory inference with a verified model.
+    fn with_advisory(mut self, advisory: Option<AdvisoryState>) -> Self {
+        self.advisory = advisory;
+        self
     }
 
     /// Durable storage handle when `--db` is set, shared with the config
@@ -395,7 +525,8 @@ impl FleetState {
     }
 
     /// Commits `reading`, refreshing freshness only when a new row is stored.
-    async fn ingest(&self, reading: Reading) -> Result<IngestOutcome, StorageError> {
+    /// Returns the outcome and how many oldest readings the cap evicted.
+    async fn ingest(&self, reading: Reading, log: &Logger) -> Result<IngestOutcome, StorageError> {
         #[cfg(test)]
         {
             let mut fault = self
@@ -416,7 +547,7 @@ impl FleetState {
         let outcome = match &self.backend {
             Backend::Memory(history) => {
                 let mut history = history.lock().await;
-                if history.insert(reading) {
+                if history.insert_capped(reading, HISTORY_LIMIT).0 {
                     IngestOutcome::Inserted
                 } else {
                     IngestOutcome::Duplicate
@@ -424,21 +555,213 @@ impl FleetState {
             }
             Backend::Sqlite(storage) => {
                 let storage = Arc::clone(storage);
+                let counts = Arc::clone(&self.row_counts);
+                let max_rows = self.readings_max_rows;
                 let received_at_ms = now_unix_ms();
-                tokio::task::spawn_blocking(move || {
-                    storage
-                        .lock()
-                        .expect("storage mutex poisoned")
-                        .ingest(reading, received_at_ms)
-                })
+                let (outcome, evicted) = tokio::task::spawn_blocking(
+                    move || -> Result<(IngestOutcome, u64), StorageError> {
+                        let mut guard = storage.lock().expect("storage mutex poisoned");
+                        let mut counts = counts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let before = match counts.readings {
+                            Some(count) => count,
+                            None => guard.count()?,
+                        };
+                        let outcome =
+                            guard.ingest_capped(reading, received_at_ms, Some(max_rows))?;
+                        let evicted = if outcome == IngestOutcome::Inserted {
+                            let total = before.saturating_add(1);
+                            let evicted = total.saturating_sub(max_rows);
+                            counts.readings = Some(total.saturating_sub(evicted));
+                            evicted
+                        } else {
+                            counts.readings = Some(before);
+                            0
+                        };
+                        Ok((outcome, evicted))
+                    },
+                )
                 .await
-                .expect("storage task panicked")?
+                .expect("storage task panicked")?;
+                if evicted > 0 {
+                    log(&format!(
+                        "Evicted readings count={evicted} (readings max_rows={max_rows})"
+                    ));
+                }
+                outcome
             }
         };
         if outcome == IngestOutcome::Inserted {
             self.note_received(Instant::now());
         }
         Ok(outcome)
+    }
+
+    /// Scores `reading` with the loaded advisory model, logs the alert, and
+    /// stores the advisory best-effort. Advisory failures never fail ingest.
+    async fn observe_advisory(&self, reading: &Reading, log: &Logger) {
+        let Some(advisory) = self.advisory.as_ref() else {
+            return;
+        };
+        if let Some(canary) = advisory.canary_node
+            && canary != reading.node.0
+        {
+            return;
+        }
+        let emitted = advisory
+            .engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .score(
+                reading.node.0,
+                reading.record.0,
+                reading.temperature_centi_c,
+            );
+        let Some(emitted) = emitted else {
+            return;
+        };
+        let record = AdvisoryRecord {
+            advisory_id: emitted.advisory_id,
+            model_id: emitted.model_id,
+            model_version: emitted.model_version,
+            model_sha256: advisory.model_sha256.clone(),
+            node: NodeId(emitted.node),
+            record: RecordId(emitted.record),
+            detected_at_ms: now_unix_ms(),
+            score_milli_sigma: emitted.score_milli_sigma,
+            confidence: confidence_band(emitted.confidence),
+            routing: advisory_routing(emitted.routing),
+            detail: emitted.detail,
+        };
+        log(&format!(
+            "Advisory alert advisory_id={} node={} record={} confidence={} routing={} score_milli_sigma={}",
+            record.advisory_id,
+            encode_hex(&record.node.0),
+            encode_hex(&record.record.0),
+            record.confidence.as_str(),
+            record.routing.as_str(),
+            record.score_milli_sigma,
+        ));
+        match self.record_advisory(record.clone()).await {
+            Ok(evicted) if evicted > 0 => log(&format!(
+                "Evicted advisories count={evicted} (advisories max_rows={})",
+                self.advisories_max_rows
+            )),
+            Ok(_) => {}
+            Err(detail) => log(&format!(
+                "Advisory storage failed advisory_id={} detail={detail}",
+                record.advisory_id
+            )),
+        }
+    }
+
+    /// Stores an advisory through the configured backend and returns how many
+    /// oldest advisories the cap evicted.
+    async fn record_advisory(&self, advisory: AdvisoryRecord) -> Result<u64, String> {
+        #[cfg(test)]
+        {
+            let mut fault = self
+                .advisory_storage_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(detail) = fault.take() {
+                return Err(detail);
+            }
+        }
+        match &self.backend {
+            Backend::Memory(history) => Ok(history
+                .lock()
+                .await
+                .insert_advisory(&advisory, HISTORY_LIMIT)
+                .1),
+            Backend::Sqlite(storage) => {
+                let storage = Arc::clone(storage);
+                let counts = Arc::clone(&self.row_counts);
+                let max_rows = self.advisories_max_rows;
+                tokio::task::spawn_blocking(move || -> Result<u64, String> {
+                    let mut guard = storage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut counts = counts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let before = match counts.advisories {
+                        Some(count) => count,
+                        None => guard
+                            .count_advisories()
+                            .map_err(|error| error.to_string())?,
+                    };
+                    let new = guard
+                        .record_advisory_capped(&advisory, Some(max_rows))
+                        .map_err(|error| error.to_string())?;
+                    let evicted = if new {
+                        let total = before.saturating_add(1);
+                        let evicted = total.saturating_sub(max_rows);
+                        counts.advisories = Some(total.saturating_sub(evicted));
+                        evicted
+                    } else {
+                        counts.advisories = Some(before);
+                        0
+                    };
+                    Ok(evicted)
+                })
+                .await
+                .map_err(|error| format!("storage task failed: {error}"))?
+            }
+        }
+    }
+
+    /// Returns the most recent advisories, oldest first.
+    async fn recent_advisories(&self) -> Result<Vec<AdvisoryRecord>, String> {
+        match &self.backend {
+            Backend::Memory(history) => {
+                Ok(history.lock().await.advisories.iter().cloned().collect())
+            }
+            Backend::Sqlite(storage) => {
+                let storage = Arc::clone(storage);
+                tokio::task::spawn_blocking(move || {
+                    storage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recent_advisories(HISTORY_LIMIT)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| format!("storage task failed: {error}"))?
+            }
+        }
+    }
+
+    /// Builds the `GET /advisories` schema-1 payload.
+    async fn advisories_payload(&self) -> Result<AdvisoriesPayload, String> {
+        let Some(advisory) = self.advisory.as_ref() else {
+            return Ok(AdvisoriesPayload {
+                schema: ADVISORY_SCHEMA,
+                enabled: false,
+                model: None,
+                scope: None,
+                advisories: Vec::new(),
+            });
+        };
+        let advisories = self
+            .recent_advisories()
+            .await?
+            .iter()
+            .map(AdvisoryPayload::from)
+            .collect();
+        Ok(AdvisoriesPayload {
+            schema: ADVISORY_SCHEMA,
+            enabled: true,
+            model: Some(AdvisoryModelPayload {
+                model_id: advisory.model_id.clone(),
+                model_version: advisory.model_version,
+                model_sha256: advisory.model_sha256.clone(),
+                algorithm: advisory.algorithm.clone(),
+            }),
+            scope: Some(AdvisoryScopePayload::from(advisory.canary_node)),
+            advisories,
+        })
     }
 
     /// Returns the most recent readings in ascending insertion order.
@@ -582,7 +905,7 @@ async fn commit_and_log(
         let faults = next.reading(&reading, received_at_ms, now_unix_ms());
         state.record_faults(faults, log).await?;
     }
-    let outcome = state.ingest(reading).await?;
+    let outcome = state.ingest(reading, log).await?;
     if let (Some(watch), Some(next)) = (watch, next) {
         *watch = next;
     }
@@ -592,6 +915,9 @@ async fn commit_and_log(
         encode_hex(&reading.record.0),
         outcome_label(outcome),
     ));
+    if outcome == IngestOutcome::Inserted {
+        state.observe_advisory(&reading, log).await;
+    }
     Ok(outcome)
 }
 
@@ -1492,6 +1818,110 @@ async fn readings(
         ],
         Json(readings),
     ))
+}
+
+/// Maps an inference confidence band to the storage/HTTP band.
+fn confidence_band(confidence: inference::Confidence) -> ConfidenceBand {
+    match confidence {
+        inference::Confidence::High => ConfidenceBand::High,
+        inference::Confidence::Medium => ConfidenceBand::Medium,
+        inference::Confidence::Low => ConfidenceBand::Low,
+    }
+}
+
+/// Maps an inference routing decision to the storage/HTTP routing.
+fn advisory_routing(routing: inference::Routing) -> AdvisoryRouting {
+    match routing {
+        inference::Routing::Advisory => AdvisoryRouting::Advisory,
+        inference::Routing::NeedsHumanInspection => AdvisoryRouting::NeedsHumanInspection,
+    }
+}
+
+/// `GET /advisories` schema-1 body (§4.6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AdvisoriesPayload {
+    schema: u32,
+    enabled: bool,
+    model: Option<AdvisoryModelPayload>,
+    scope: Option<AdvisoryScopePayload>,
+    advisories: Vec<AdvisoryPayload>,
+}
+
+/// Model metadata in `GET /advisories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AdvisoryModelPayload {
+    model_id: String,
+    model_version: u32,
+    model_sha256: String,
+    algorithm: String,
+}
+
+/// Canary scope in `GET /advisories`: `kind` is `all` or `canary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AdvisoryScopePayload {
+    kind: String,
+    node: Option<[u8; 16]>,
+}
+
+impl From<Option<[u8; 16]>> for AdvisoryScopePayload {
+    fn from(canary_node: Option<[u8; 16]>) -> Self {
+        match canary_node {
+            Some(node) => Self {
+                kind: "canary".to_string(),
+                node: Some(node),
+            },
+            None => Self {
+                kind: "all".to_string(),
+                node: None,
+            },
+        }
+    }
+}
+
+/// One advisory entry in `GET /advisories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AdvisoryPayload {
+    advisory_id: String,
+    model_id: String,
+    model_version: u32,
+    model_sha256: String,
+    node: [u8; 16],
+    record: [u8; 16],
+    detected_at_ms: i64,
+    score_milli_sigma: u64,
+    confidence: String,
+    routing: String,
+    detail: String,
+}
+
+impl From<&AdvisoryRecord> for AdvisoryPayload {
+    fn from(record: &AdvisoryRecord) -> Self {
+        Self {
+            advisory_id: record.advisory_id.clone(),
+            model_id: record.model_id.clone(),
+            model_version: record.model_version,
+            model_sha256: record.model_sha256.clone(),
+            node: record.node.0,
+            record: record.record.0,
+            detected_at_ms: record.detected_at_ms,
+            score_milli_sigma: record.score_milli_sigma,
+            confidence: record.confidence.as_str().to_string(),
+            routing: record.routing.as_str().to_string(),
+            detail: record.detail.clone(),
+        }
+    }
+}
+
+async fn advisories(
+    State(state): State<SharedState>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
+    let payload = state.advisories_payload().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read advisories: {error}"),
+        )
+    })?;
+    Ok(([(CACHE_CONTROL.as_str(), "no-store")], Json(payload)))
 }
 
 /// Shared OTA state: trusted keys, storage handle, tuning flags, and logger.
@@ -2535,12 +2965,76 @@ struct Config {
     chunk_size: usize,
     heartbeat_timeout_ms: u64,
     heartbeat_sweep_ms: u64,
+    /// Signed `model` package path; `None` disables advisory inference.
+    advisory_model_package: Option<PathBuf>,
+    /// When set, only this node is scored and emitted (§4.6.2).
+    advisory_canary_node: Option<[u8; 16]>,
+    /// SQLite `readings` table cap (`--readings-max-rows`).
+    readings_max_rows: u64,
+    /// SQLite `advisories` table cap (`--advisories-max-rows`).
+    advisories_max_rows: u64,
 }
 
 impl Config {
     /// OTA requires both `--db` and `--ota-trusted-keys`.
     fn ota_enabled(&self) -> bool {
         self.db_path.is_some() && self.ota_trusted_keys.is_some()
+    }
+}
+
+/// Environment fallbacks read by [`parse_config_with_env`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ConfigEnv {
+    db_path: Option<String>,
+    readings_max_rows: Option<String>,
+    advisories_max_rows: Option<String>,
+}
+
+impl ConfigEnv {
+    /// Reads the `NIXY_*` environment variables from the process.
+    fn from_process() -> Self {
+        Self {
+            db_path: std::env::var(DB_PATH_ENV).ok(),
+            readings_max_rows: std::env::var(READINGS_MAX_ROWS_ENV).ok(),
+            advisories_max_rows: std::env::var(ADVISORIES_MAX_ROWS_ENV).ok(),
+        }
+    }
+}
+
+/// Flag values collected while walking the command line.
+struct ConfigBuilder {
+    addr: Option<SocketAddr>,
+    db_path: Option<PathBuf>,
+    drop_first_ack: bool,
+    devices: Vec<PathBuf>,
+    ota_trusted_keys: Option<PathBuf>,
+    ota_max_package_bytes: usize,
+    chunk_size: usize,
+    heartbeat_timeout_ms: u64,
+    heartbeat_sweep_ms: u64,
+    advisory_model_package: Option<PathBuf>,
+    advisory_canary_node: Option<[u8; 16]>,
+    readings_max_rows: Option<u64>,
+    advisories_max_rows: Option<u64>,
+}
+
+impl Default for ConfigBuilder {
+    fn default() -> Self {
+        Self {
+            addr: None,
+            db_path: None,
+            drop_first_ack: false,
+            devices: Vec::new(),
+            ota_trusted_keys: None,
+            ota_max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT_MS,
+            heartbeat_sweep_ms: DEFAULT_HEARTBEAT_SWEEP_MS,
+            advisory_model_package: None,
+            advisory_canary_node: None,
+            readings_max_rows: None,
+            advisories_max_rows: None,
+        }
     }
 }
 
@@ -2566,6 +3060,33 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 
 fn flag_value(flag: &str, value: Option<String>) -> Result<String, String> {
     value.ok_or_else(|| format!("{flag} requires a value"))
+}
+
+/// Reads a required non-empty path flag value.
+fn path_value(flag: &str, value: Option<String>, what: &str) -> Result<PathBuf, String> {
+    let value = value.ok_or_else(|| format!("{flag} requires {what}"))?;
+    if value.is_empty() {
+        return Err(format!("{flag} requires a non-empty {what}"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+/// Parses exactly 32 lowercase hex characters into a 16-byte node ID.
+fn parse_node_hex(flag: &str, value: &str) -> Result<[u8; 16], String> {
+    let valid = value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid {
+        return Err(format!("{flag} must be 32 lowercase hex characters"));
+    }
+    let mut node = [0u8; 16];
+    for (index, byte) in node.iter_mut().enumerate() {
+        let pair = &value[index * 2..index * 2 + 2];
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|error| format!("invalid {flag} value {value:?}: {error}"))?;
+    }
+    Ok(node)
 }
 
 fn positive_usize(flag: &str, value: &str) -> Result<usize, String> {
@@ -2600,94 +3121,241 @@ fn chunk_size_value(value: &str) -> Result<usize, String> {
     Ok(parsed)
 }
 
+/// Parses one command-line argument into `builder`.
+fn parse_flag(
+    builder: &mut ConfigBuilder,
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(), String> {
+    match arg {
+        DB_FLAG => {
+            builder.db_path = Some(path_value(DB_FLAG, args.next(), "database path")?);
+        }
+        DEVICE_FLAG => {
+            let value = args
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{DEVICE_FLAG} requires a device description path"))?;
+            builder.devices.push(PathBuf::from(value));
+        }
+        DROP_FIRST_ACK_FLAG => builder.drop_first_ack = true,
+        OTA_TRUSTED_KEYS_FLAG => {
+            builder.ota_trusted_keys =
+                Some(path_value(OTA_TRUSTED_KEYS_FLAG, args.next(), "path")?);
+        }
+        OTA_MAX_PACKAGE_BYTES_FLAG => {
+            let value = flag_value(OTA_MAX_PACKAGE_BYTES_FLAG, args.next())?;
+            builder.ota_max_package_bytes = positive_usize(OTA_MAX_PACKAGE_BYTES_FLAG, &value)?;
+        }
+        CHUNK_SIZE_FLAG => {
+            let value = flag_value(CHUNK_SIZE_FLAG, args.next())?;
+            builder.chunk_size = chunk_size_value(&value)?;
+        }
+        HEARTBEAT_TIMEOUT_MS_FLAG => {
+            let value = flag_value(HEARTBEAT_TIMEOUT_MS_FLAG, args.next())?;
+            builder.heartbeat_timeout_ms = positive_u64(HEARTBEAT_TIMEOUT_MS_FLAG, &value)?;
+        }
+        HEARTBEAT_SWEEP_MS_FLAG => {
+            let value = flag_value(HEARTBEAT_SWEEP_MS_FLAG, args.next())?;
+            builder.heartbeat_sweep_ms = positive_u64(HEARTBEAT_SWEEP_MS_FLAG, &value)?;
+        }
+        ADVISORY_MODEL_PACKAGE_FLAG => {
+            builder.advisory_model_package = Some(path_value(
+                ADVISORY_MODEL_PACKAGE_FLAG,
+                args.next(),
+                "path",
+            )?);
+        }
+        ADVISORY_CANARY_NODE_FLAG => {
+            let value = flag_value(ADVISORY_CANARY_NODE_FLAG, args.next())?;
+            builder.advisory_canary_node = Some(parse_node_hex(ADVISORY_CANARY_NODE_FLAG, &value)?);
+        }
+        READINGS_MAX_ROWS_FLAG => {
+            let value = flag_value(READINGS_MAX_ROWS_FLAG, args.next())?;
+            builder.readings_max_rows = Some(positive_u64(READINGS_MAX_ROWS_FLAG, &value)?);
+        }
+        ADVISORIES_MAX_ROWS_FLAG => {
+            let value = flag_value(ADVISORIES_MAX_ROWS_FLAG, args.next())?;
+            builder.advisories_max_rows = Some(positive_u64(ADVISORIES_MAX_ROWS_FLAG, &value)?);
+        }
+        _ if arg.starts_with('-') => {
+            return Err(format!("unknown fleet-server option: {arg}"));
+        }
+        _ if builder.addr.is_some() => {
+            return Err(format!("unexpected fleet-server argument: {arg}"));
+        }
+        _ => {
+            builder.addr = Some(
+                arg.parse::<SocketAddr>()
+                    .map_err(|error| format!("invalid bind address {arg:?}: {error}"))?,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Reads an optional numeric environment fallback, rejecting invalid or zero
+/// values and ignoring empty ones.
+fn env_value_u64(name: &str, value: Option<&str>, default: u64) -> Result<u64, String> {
+    match value.filter(|value| !value.is_empty()) {
+        Some(value) => positive_u64(name, value),
+        None => Ok(default),
+    }
+}
+
+/// Parses flags with explicit environment fallbacks (§4.6.2).
+fn parse_config_with_env(
+    args: impl IntoIterator<Item = String>,
+    env: &ConfigEnv,
+) -> Result<Config, String> {
+    let mut builder = ConfigBuilder::default();
+    let mut args = normalize_args(args).into_iter();
+    while let Some(arg) = args.next() {
+        parse_flag(&mut builder, &arg, &mut args)?;
+    }
+    if builder.advisory_canary_node.is_some() && builder.advisory_model_package.is_none() {
+        return Err(format!(
+            "{ADVISORY_CANARY_NODE_FLAG} requires {ADVISORY_MODEL_PACKAGE_FLAG}"
+        ));
+    }
+    let db_path = builder.db_path.or_else(|| {
+        env.db_path
+            .clone()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let readings_max_rows = match builder.readings_max_rows {
+        Some(value) => value,
+        None => env_value_u64(
+            READINGS_MAX_ROWS_ENV,
+            env.readings_max_rows.as_deref(),
+            DEFAULT_READINGS_MAX_ROWS,
+        )?,
+    };
+    let advisories_max_rows = match builder.advisories_max_rows {
+        Some(value) => value,
+        None => env_value_u64(
+            ADVISORIES_MAX_ROWS_ENV,
+            env.advisories_max_rows.as_deref(),
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        )?,
+    };
+    Ok(Config {
+        addr: builder
+            .addr
+            .unwrap_or_else(|| DEFAULT_ADDR.parse().expect("default bind address is valid")),
+        db_path,
+        drop_first_ack: builder.drop_first_ack,
+        devices: builder.devices,
+        ota_trusted_keys: builder.ota_trusted_keys,
+        ota_max_package_bytes: builder.ota_max_package_bytes,
+        chunk_size: builder.chunk_size,
+        heartbeat_timeout_ms: builder.heartbeat_timeout_ms,
+        heartbeat_sweep_ms: builder.heartbeat_sweep_ms,
+        advisory_model_package: builder.advisory_model_package,
+        advisory_canary_node: builder.advisory_canary_node,
+        readings_max_rows,
+        advisories_max_rows,
+    })
+}
+
+#[cfg(test)]
 fn parse_config(
     args: impl IntoIterator<Item = String>,
     env_db_path: Option<String>,
 ) -> Result<Config, String> {
-    let mut addr = None;
-    let mut db_path = None;
-    let mut drop_first_ack = false;
-    let mut devices = Vec::new();
-    let mut ota_trusted_keys = None;
-    let mut ota_max_package_bytes = DEFAULT_OTA_MAX_PACKAGE_BYTES;
-    let mut chunk_size = DEFAULT_CHUNK_SIZE;
-    let mut heartbeat_timeout_ms = DEFAULT_HEARTBEAT_TIMEOUT_MS;
-    let mut heartbeat_sweep_ms = DEFAULT_HEARTBEAT_SWEEP_MS;
-    let mut args = normalize_args(args).into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            DB_FLAG => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{DB_FLAG} requires a database path"))?;
-                if value.is_empty() {
-                    return Err(format!("{DB_FLAG} requires a non-empty database path"));
-                }
-                db_path = Some(PathBuf::from(value));
-            }
-            DEVICE_FLAG => {
-                let value = args
-                    .next()
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| format!("{DEVICE_FLAG} requires a device description path"))?;
-                devices.push(PathBuf::from(value));
-            }
-            DROP_FIRST_ACK_FLAG => drop_first_ack = true,
-            OTA_TRUSTED_KEYS_FLAG => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{OTA_TRUSTED_KEYS_FLAG} requires a path"))?;
-                if value.is_empty() {
-                    return Err(format!("{OTA_TRUSTED_KEYS_FLAG} requires a non-empty path"));
-                }
-                ota_trusted_keys = Some(PathBuf::from(value));
-            }
-            OTA_MAX_PACKAGE_BYTES_FLAG => {
-                let value = flag_value(OTA_MAX_PACKAGE_BYTES_FLAG, args.next())?;
-                ota_max_package_bytes = positive_usize(OTA_MAX_PACKAGE_BYTES_FLAG, &value)?;
-            }
-            CHUNK_SIZE_FLAG => {
-                let value = flag_value(CHUNK_SIZE_FLAG, args.next())?;
-                chunk_size = chunk_size_value(&value)?;
-            }
-            HEARTBEAT_TIMEOUT_MS_FLAG => {
-                let value = flag_value(HEARTBEAT_TIMEOUT_MS_FLAG, args.next())?;
-                heartbeat_timeout_ms = positive_u64(HEARTBEAT_TIMEOUT_MS_FLAG, &value)?;
-            }
-            HEARTBEAT_SWEEP_MS_FLAG => {
-                let value = flag_value(HEARTBEAT_SWEEP_MS_FLAG, args.next())?;
-                heartbeat_sweep_ms = positive_u64(HEARTBEAT_SWEEP_MS_FLAG, &value)?;
-            }
-            _ if arg.starts_with('-') => {
-                return Err(format!("unknown fleet-server option: {arg}"));
-            }
-            _ if addr.is_some() => {
-                return Err(format!("unexpected fleet-server argument: {arg}"));
-            }
-            _ => {
-                addr = Some(
-                    arg.parse::<SocketAddr>()
-                        .map_err(|error| format!("invalid bind address {arg:?}: {error}"))?,
-                );
-            }
-        }
+    let env = ConfigEnv {
+        db_path: env_db_path,
+        ..ConfigEnv::default()
+    };
+    parse_config_with_env(args, &env)
+}
+
+/// Verifies the signed `model` package with `--ota-trusted-keys`, parses
+/// `model.json`/`model-eval.json` with `crates/inference`, enforces the eval
+/// gate and hash/id/version consistency, and logs the loaded model (§4.6.2).
+fn load_advisory_model(
+    package_path: &Path,
+    trust_store: Option<&TrustStore>,
+    canary_node: Option<[u8; 16]>,
+    log: &Logger,
+) -> Result<AdvisoryState, String> {
+    let Some(trust_store) = trust_store else {
+        return Err(format!(
+            "missing_trusted_keys: {ADVISORY_MODEL_PACKAGE_FLAG} requires {OTA_TRUSTED_KEYS_FLAG}"
+        ));
+    };
+    let bytes = std::fs::read(package_path).map_err(|error| {
+        format!(
+            "read: failed to read model package {}: {error}",
+            package_path.display()
+        )
+    })?;
+    let package = Package::parse_with_limit(&bytes, DEFAULT_OTA_MAX_PACKAGE_BYTES)
+        .map_err(|error| format!("parse: {error}"))?;
+    package
+        .verify_for(trust_store, PackageKind::Model, ADVISORY_MODEL_TARGET)
+        .map_err(|error| format!("verify: {error}"))?;
+    let (model_bytes, eval_bytes) = package
+        .model_files()
+        .map_err(|error| format!("payload: {error}"))?;
+    let model =
+        ModelArtifact::from_json_bytes(model_bytes).map_err(|error| format!("model: {error}"))?;
+    let eval =
+        EvaluationReport::from_json_bytes(eval_bytes).map_err(|error| format!("eval: {error}"))?;
+    let model_sha256 = sha256_hex(model_bytes);
+    eval.validate_for_model(&model, &model_sha256)
+        .map_err(|error| format!("eval: {error}"))?;
+    let Manifest::Model(manifest) = package.manifest() else {
+        return Err("manifest: package is not a model manifest".to_string());
+    };
+    if manifest.schema != ADVISORY_SCHEMA {
+        return Err(format!("manifest: unsupported schema {}", manifest.schema));
     }
-    let db_path = db_path.or_else(|| {
-        env_db_path
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
-    Ok(Config {
-        addr: addr.unwrap_or_else(|| DEFAULT_ADDR.parse().expect("default bind address is valid")),
-        db_path,
-        drop_first_ack,
-        devices,
-        ota_trusted_keys,
-        ota_max_package_bytes,
-        chunk_size,
-        heartbeat_timeout_ms,
-        heartbeat_sweep_ms,
-    })
+    if manifest.model_id != model.model_id {
+        return Err(format!(
+            "manifest: model_id mismatch manifest={} model={}",
+            manifest.model_id, model.model_id
+        ));
+    }
+    if manifest.version != model.model_version {
+        return Err(format!(
+            "manifest: version mismatch manifest={} model={}",
+            manifest.version, model.model_version
+        ));
+    }
+    if manifest.algorithm != model.algorithm {
+        return Err(format!(
+            "manifest: algorithm mismatch manifest={} model={}",
+            manifest.algorithm, model.algorithm
+        ));
+    }
+    if manifest.target != ADVISORY_MODEL_TARGET {
+        return Err(format!(
+            "wrong_target: expected '{ADVISORY_MODEL_TARGET}', got '{}'",
+            manifest.target
+        ));
+    }
+    let model_id = model.model_id.clone();
+    let model_version = model.model_version;
+    let algorithm = model.algorithm.clone();
+    let engine = InferenceEngine::new(model).map_err(|error| format!("engine: {error}"))?;
+    log(&format!(
+        "Advisory model loaded id={model_id} version={model_version} sha256={model_sha256} algorithm={algorithm} target={ADVISORY_MODEL_TARGET}"
+    ));
+    if let Some(node) = canary_node {
+        log(&format!("Advisory canary scope node={}", encode_hex(&node)));
+    }
+    Ok(AdvisoryState::new(
+        LoadedAdvisory {
+            model_id,
+            model_version,
+            model_sha256,
+            algorithm,
+            engine,
+        },
+        canary_node,
+    ))
 }
 
 /// Reads the device descriptions of the nodes to watch.
@@ -2710,7 +3378,7 @@ fn read_watches(devices: &[PathBuf]) -> Result<Vec<Watch>, String> {
 
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let config = parse_config(std::env::args().skip(1), std::env::var(DB_PATH_ENV).ok())?;
+    let config = parse_config_with_env(std::env::args().skip(1), &ConfigEnv::from_process())?;
     let addr = config.addr;
     if !addr.ip().is_loopback() {
         return Err("the bench HTTP API must bind to a loopback address".into());
@@ -2719,8 +3387,32 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // missing directory fails startup immediately with the resolved path.
     let dashboard_dir = resolve_dashboard_dir()?;
     let watches = read_watches(&config.devices)?;
+    let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
     let trust_store = match config.ota_trusted_keys.as_deref() {
-        Some(path) => Some(read_trust_store(path)?),
+        Some(path) => match read_trust_store(path) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                if config.advisory_model_package.is_some() {
+                    eprintln!("Advisory model rejected detail=trusted_keys: {error}");
+                }
+                return Err(error.into());
+            }
+        },
+        None => None,
+    };
+    let advisory = match config.advisory_model_package.as_deref() {
+        Some(path) => match load_advisory_model(
+            path,
+            trust_store.as_ref(),
+            config.advisory_canary_node,
+            &log,
+        ) {
+            Ok(advisory) => Some(advisory),
+            Err(detail) => {
+                eprintln!("Advisory model rejected detail={detail}");
+                return Err(format!("advisory model rejected: {detail}").into());
+            }
+        },
         None => None,
     };
     let ota_enabled = config.ota_enabled();
@@ -2728,8 +3420,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some(path) => FleetState::sqlite(Storage::open(&path)?, config.drop_first_ack),
         None => FleetState::memory(config.drop_first_ack),
     };
-    let state = Arc::new(state.watch(watches, now_unix_ms())?);
-    let log: Logger = Arc::new(|line: &str| eprintln!("{line}"));
+    let state = state
+        .watch(watches, now_unix_ms())?
+        .with_caps(config.readings_max_rows, config.advisories_max_rows)
+        .with_advisory(advisory);
+    let state = Arc::new(state);
     let ota = Arc::new(OtaState {
         trust_store: if ota_enabled { trust_store } else { None },
         storage: if ota_enabled { state.storage() } else { None },
@@ -2753,6 +3448,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let readings_app = Router::new()
         .route("/readings", get(readings))
         .route("/faults", get(faults))
+        .route("/advisories", get(advisories))
         .with_state(Arc::clone(&state));
     let config_app = Router::new()
         .route("/config", get(configs).post(post_config))
@@ -6017,5 +6713,991 @@ mod tests {
             .decode(reply["data"].as_str().unwrap())
             .unwrap();
         assert_eq!(data, bytes);
+    }
+
+    const ANALYTICS_FIXTURES: &str = "../../bench/fixtures/analytics";
+    const MODEL_SHA256: &str = "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d";
+
+    fn analytics_fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(ANALYTICS_FIXTURES)
+            .join(name)
+    }
+
+    fn analytics_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(analytics_fixture_path(name)).expect("analytics fixture is readable")
+    }
+
+    fn decode_hex_16(value: &str) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte =
+                u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).expect("fixture hex pair");
+        }
+        bytes
+    }
+
+    /// Parses the replay dataset rows the server consumes.
+    fn replay_readings() -> Vec<Reading> {
+        let text = String::from_utf8(analytics_fixture("advisory-replay-v1.jsonl"))
+            .expect("replay fixture is UTF-8");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: serde_json::Value =
+                    serde_json::from_str(line).expect("replay row is JSON");
+                Reading {
+                    node: NodeId(decode_hex_16(row["node"].as_str().expect("node hex"))),
+                    record: RecordId(decode_hex_16(row["record"].as_str().expect("record hex"))),
+                    temperature_centi_c: i16::try_from(
+                        row["temperature_centi_c"].as_i64().expect("temperature"),
+                    )
+                    .expect("temperature fits i16"),
+                }
+            })
+            .collect()
+    }
+
+    fn loaded_advisory(log: &Logger, canary_node: Option<[u8; 16]>) -> AdvisoryState {
+        let trust_store = ota_trust_store();
+        load_advisory_model(
+            &analytics_fixture_path("model-v1.nixyota"),
+            Some(&trust_store),
+            canary_node,
+            log,
+        )
+        .expect("model-v1 fixture verifies")
+    }
+
+    fn advisory_sqlite(
+        dir: &tempfile::TempDir,
+        log: &Logger,
+        canary_node: Option<[u8; 16]>,
+        readings_max_rows: u64,
+        advisories_max_rows: u64,
+    ) -> Arc<FleetState> {
+        Arc::new(
+            FleetState::sqlite(
+                Storage::open(dir.path().join("fleet.db")).expect("storage opens"),
+                false,
+            )
+            .with_caps(readings_max_rows, advisories_max_rows)
+            .with_advisory(Some(loaded_advisory(log, canary_node))),
+        )
+    }
+
+    fn log_has(lines: &Arc<StdMutex<Vec<String>>>, needle: &str) -> bool {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(needle))
+    }
+
+    fn log_count(lines: &Arc<StdMutex<Vec<String>>>, needle: &str) -> usize {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
+    fn advisory_lines(lines: &Arc<StdMutex<Vec<String>>>) -> Vec<String> {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("Advisory alert "))
+            .cloned()
+            .collect()
+    }
+
+    async fn send_reading(state: &FleetState, reading: Reading, log: &Logger) -> QueryReply {
+        handle_telemetry_query(state, &telemetry_frame(reading), None, log).await
+    }
+
+    async fn advisories_response(
+        state: &Arc<FleetState>,
+    ) -> (StatusCode, Option<String>, String, serde_json::Value) {
+        let response = advisories(State(Arc::clone(state)))
+            .await
+            .expect("advisories handler succeeds")
+            .into_response();
+        let status = response.status();
+        let cache_control = response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body is readable");
+        let text = String::from_utf8(body.to_vec()).expect("response body is UTF-8");
+        let value = serde_json::from_str(&text).expect("response body is JSON");
+        (status, cache_control, text, value)
+    }
+
+    fn node_two_readings() -> Vec<Reading> {
+        replay_readings()
+            .into_iter()
+            .filter(|reading| reading.node.0 == [2; 16])
+            .collect()
+    }
+
+    #[test]
+    fn advisory_config_defaults_and_flags_parse() {
+        let default = parse_config(Vec::new(), None).unwrap();
+        assert_eq!(default.advisory_model_package, None);
+        assert_eq!(default.advisory_canary_node, None);
+        assert_eq!(default.readings_max_rows, 10_000_000);
+        assert_eq!(default.advisories_max_rows, 100_000);
+
+        let canary = "02020202020202020202020202020202";
+        let flags = [
+            "--advisory-model-package",
+            "/tmp/model.nixyota",
+            "--ota-trusted-keys",
+            "/tmp/keys.json",
+            "--advisory-canary-node",
+            canary,
+            "--readings-max-rows",
+            "500",
+            "--advisories-max-rows",
+            "50",
+        ]
+        .map(str::to_string);
+        let parsed = parse_config(flags, None).unwrap();
+        assert_eq!(
+            parsed.advisory_model_package,
+            Some(PathBuf::from("/tmp/model.nixyota"))
+        );
+        assert_eq!(parsed.advisory_canary_node, Some([2; 16]));
+        assert_eq!(parsed.readings_max_rows, 500);
+        assert_eq!(parsed.advisories_max_rows, 50);
+
+        let inline = [
+            "--advisory-model-package=/tmp/inline.nixyota".to_string(),
+            format!("--advisory-canary-node={canary}"),
+            "--readings-max-rows=7".to_string(),
+            "--advisories-max-rows=9".to_string(),
+        ];
+        let parsed = parse_config(inline, None).unwrap();
+        assert_eq!(
+            parsed.advisory_model_package,
+            Some(PathBuf::from("/tmp/inline.nixyota"))
+        );
+        assert_eq!(parsed.advisory_canary_node, Some([2; 16]));
+        assert_eq!(parsed.readings_max_rows, 7);
+        assert_eq!(parsed.advisories_max_rows, 9);
+    }
+
+    #[test]
+    fn advisory_caps_come_from_environment_with_flag_precedence() {
+        let env = ConfigEnv {
+            readings_max_rows: Some("42".to_string()),
+            advisories_max_rows: Some("43".to_string()),
+            ..ConfigEnv::default()
+        };
+        let parsed = parse_config_with_env(Vec::new(), &env).unwrap();
+        assert_eq!(parsed.readings_max_rows, 42);
+        assert_eq!(parsed.advisories_max_rows, 43);
+
+        let flags = [
+            "--readings-max-rows".to_string(),
+            "5".to_string(),
+            "--advisories-max-rows".to_string(),
+            "6".to_string(),
+        ];
+        let parsed = parse_config_with_env(flags, &env).unwrap();
+        assert_eq!(parsed.readings_max_rows, 5);
+        assert_eq!(parsed.advisories_max_rows, 6);
+
+        let empty = ConfigEnv {
+            readings_max_rows: Some(String::new()),
+            advisories_max_rows: Some(String::new()),
+            ..ConfigEnv::default()
+        };
+        let parsed = parse_config_with_env(Vec::new(), &empty).unwrap();
+        assert_eq!(parsed.readings_max_rows, DEFAULT_READINGS_MAX_ROWS);
+        assert_eq!(parsed.advisories_max_rows, DEFAULT_ADVISORIES_MAX_ROWS);
+
+        let bad = [
+            ConfigEnv {
+                readings_max_rows: Some("0".into()),
+                ..ConfigEnv::default()
+            },
+            ConfigEnv {
+                readings_max_rows: Some("abc".into()),
+                ..ConfigEnv::default()
+            },
+            ConfigEnv {
+                advisories_max_rows: Some("0".into()),
+                ..ConfigEnv::default()
+            },
+            ConfigEnv {
+                advisories_max_rows: Some("abc".into()),
+                ..ConfigEnv::default()
+            },
+        ];
+        for env in bad {
+            assert!(parse_config_with_env(Vec::new(), &env).is_err());
+        }
+    }
+
+    #[test]
+    fn advisory_config_rejects_invalid_flag_values() {
+        let canary = "02020202020202020202020202020202";
+        let bad = [
+            vec!["--advisory-canary-node".to_string(), canary.to_string()],
+            vec![
+                "--advisory-model-package".to_string(),
+                "/tmp/m.nixyota".to_string(),
+                "--advisory-canary-node".to_string(),
+                "0202".to_string(),
+            ],
+            vec![
+                "--advisory-model-package".to_string(),
+                "/tmp/m.nixyota".to_string(),
+                "--advisory-canary-node".to_string(),
+                "0202020202020202020202020202020z".to_string(),
+            ],
+            vec![
+                "--advisory-model-package".to_string(),
+                "/tmp/m.nixyota".to_string(),
+                "--advisory-canary-node".to_string(),
+                "0202020202020202020202020202020A".to_string(),
+            ],
+            vec!["--advisory-model-package".to_string()],
+            vec!["--advisory-model-package".to_string(), String::new()],
+            vec!["--advisory-model-package=".to_string()],
+            vec!["--advisory-canary-node".to_string()],
+            vec!["--readings-max-rows".to_string(), "0".to_string()],
+            vec!["--readings-max-rows".to_string(), "abc".to_string()],
+            vec!["--readings-max-rows".to_string()],
+            vec!["--advisories-max-rows".to_string(), "0".to_string()],
+            vec!["--advisories-max-rows".to_string(), "abc".to_string()],
+            vec!["--advisories-max-rows".to_string()],
+            vec!["--readings-max-rows=0".to_string()],
+            vec!["--advisories-max-rows=0".to_string()],
+        ];
+        for args in bad {
+            assert!(
+                parse_config(args.clone(), None).is_err(),
+                "args should fail: {args:?}"
+            );
+        }
+        assert!(
+            parse_config(
+                [
+                    "--advisory-model-package".to_string(),
+                    "/tmp/m.nixyota".to_string(),
+                    "--advisory-canary-node".to_string(),
+                    canary.to_string(),
+                ],
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn load_advisory_model_accepts_fixture_and_logs_metadata() {
+        let (log, lines) = recording_logger();
+        let store = ota_trust_store();
+        let state = load_advisory_model(
+            &analytics_fixture_path("model-v1.nixyota"),
+            Some(&store),
+            Some([2; 16]),
+            &log,
+        )
+        .unwrap();
+        assert_eq!(state.model_id, "temp-ewma-baseline");
+        assert_eq!(state.model_version, 1);
+        assert_eq!(state.model_sha256, MODEL_SHA256);
+        assert_eq!(state.algorithm, "ewma_control");
+        assert_eq!(state.canary_node, Some([2; 16]));
+        assert_eq!(state.engine.lock().unwrap().tracked_nodes(), 0);
+        {
+            let lines = lines.lock().unwrap();
+            assert_eq!(
+                lines[0],
+                format!(
+                    "Advisory model loaded id=temp-ewma-baseline version=1 sha256={MODEL_SHA256} algorithm=ewma_control target=fleet-server"
+                )
+            );
+            assert_eq!(
+                lines[1],
+                "Advisory canary scope node=02020202020202020202020202020202"
+            );
+        }
+
+        let (log, lines) = recording_logger();
+        let state = load_advisory_model(
+            &analytics_fixture_path("model-v1.nixyota"),
+            Some(&store),
+            None,
+            &log,
+        )
+        .unwrap();
+        assert_eq!(state.canary_node, None);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Advisory model loaded "));
+    }
+
+    #[test]
+    fn load_advisory_model_rejects_tampered_bad_eval_wrong_target_and_missing_keys() {
+        let store = ota_trust_store();
+        let cases: [(&str, Option<&TrustStore>, &[&str]); 4] = [
+            (
+                "model-v1-tampered.nixyota",
+                Some(&store),
+                &["verify:", "payload SHA-256 mismatch"],
+            ),
+            (
+                "model-v1-bad-eval.nixyota",
+                Some(&store),
+                &["invalid model payload", "did not pass"],
+            ),
+            (
+                "model-v1-wrong-target.nixyota",
+                Some(&store),
+                &["wrong target", "pi-gateway"],
+            ),
+            ("model-v1.nixyota", None, &["missing_trusted_keys"]),
+        ];
+        for (name, trust, needles) in cases {
+            let (log, lines) = recording_logger();
+            let error = load_advisory_model(&analytics_fixture_path(name), trust, None, &log)
+                .err()
+                .expect("model package is rejected");
+            for needle in needles {
+                assert!(
+                    error.contains(needle),
+                    "{name}: detail {error:?} should contain {needle:?}"
+                );
+            }
+            assert!(
+                !log_has(&lines, "Advisory model loaded"),
+                "{name}: rejection must not log a loaded model"
+            );
+        }
+
+        // A trust store that only knows key 2 rejects key_id 1.
+        let entries: Vec<ota::TrustedKey> =
+            serde_json::from_slice(&ota_fixture("test-trusted-keys.json")).unwrap();
+        let only_key2: Vec<ota::TrustedKey> =
+            entries.into_iter().filter(|key| key.key_id == 2).collect();
+        let store_without_key1 = TrustStore::from_entries(&only_key2).unwrap();
+        let (log, _lines) = recording_logger();
+        let error = load_advisory_model(
+            &analytics_fixture_path("model-v1.nixyota"),
+            Some(&store_without_key1),
+            None,
+            &log,
+        )
+        .err()
+        .expect("unknown key id is rejected");
+        assert!(error.contains("unknown trusted key_id 1"), "{error}");
+
+        let (log, _lines) = recording_logger();
+        let missing = load_advisory_model(
+            &analytics_fixture_path("missing-model.nixyota"),
+            Some(&store),
+            None,
+            &log,
+        )
+        .err()
+        .expect("missing package is rejected");
+        assert!(
+            missing.contains("failed to read model package"),
+            "{missing}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("garbage.nixyota");
+        std::fs::write(&garbage, b"not a package").unwrap();
+        let (log, _lines) = recording_logger();
+        let error = load_advisory_model(&garbage, Some(&store), None, &log)
+            .err()
+            .expect("garbage package is rejected");
+        assert!(error.contains("parse:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn advisories_endpoint_is_disabled_without_model_package() {
+        let state = Arc::new(FleetState::memory(false));
+        let (status, cache, body, value) = advisories_response(&state).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(
+            body,
+            r#"{"schema":1,"enabled":false,"model":null,"scope":null,"advisories":[]}"#
+        );
+        assert_eq!(value["enabled"], false);
+        assert!(value["model"].is_null());
+        assert!(value["scope"].is_null());
+        assert_eq!(value["advisories"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn advisories_endpoint_reports_enabled_model_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _lines) = recording_logger();
+        let state = advisory_sqlite(
+            &dir,
+            &log,
+            None,
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        let (status, cache, body, _value) = advisories_response(&state).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"schema":1,"enabled":true,"model":{{"model_id":"temp-ewma-baseline","model_version":1,"model_sha256":"{MODEL_SHA256}","algorithm":"ewma_control"}},"scope":{{"kind":"all","node":null}},"advisories":[]}}"#
+            )
+        );
+
+        let canary_dir = tempfile::tempdir().unwrap();
+        let state = advisory_sqlite(
+            &canary_dir,
+            &log,
+            Some([2; 16]),
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        let (_, _, _, value) = advisories_response(&state).await;
+        assert_eq!(value["scope"]["kind"], "canary");
+        assert_eq!(
+            value["scope"]["node"],
+            serde_json::to_value([2u8; 16]).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn advisories_route_serves_get_with_no_store() {
+        use tower::ServiceExt as _;
+        let state = Arc::new(FleetState::memory(false));
+        let app = Router::new()
+            .route("/advisories", get(advisories))
+            .with_state(state);
+        let request = axum::http::Request::builder()
+            .uri("/advisories")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CACHE_CONTROL].to_str().unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn advisory_scoring_runs_only_for_inserted_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = recording_logger();
+        let state = advisory_sqlite(
+            &dir,
+            &log,
+            None,
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        let readings = node_two_readings();
+        assert_eq!(readings.len(), 24);
+
+        // The normal prefix produces no advisory.
+        for reading in &readings[..8] {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        assert_eq!(advisory_lines(&lines).len(), 0);
+        assert_eq!(state.recent_advisories().await.unwrap().len(), 0);
+
+        // The anomaly suffix produces medium, high, and low advisories.
+        for reading in &readings[8..] {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        let alerts = advisory_lines(&lines);
+        assert_eq!(alerts.len(), 13);
+        assert!(
+            alerts
+                .iter()
+                .any(|line| line.contains("confidence=medium routing=advisory"))
+        );
+        assert!(
+            alerts
+                .iter()
+                .any(|line| line.contains("confidence=high routing=advisory"))
+        );
+        assert!(
+            alerts
+                .iter()
+                .any(|line| line.contains("confidence=low routing=needs_human_inspection"))
+        );
+
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), 13);
+        let first_reading = readings[11];
+        let first = &stored[0];
+        assert_eq!(
+            first.advisory_id,
+            format!(
+                "advisory-temp-ewma-baseline-1-{}-{}",
+                hex(2),
+                encode_hex(&first_reading.record.0)
+            )
+        );
+        assert_eq!(first.model_id, "temp-ewma-baseline");
+        assert_eq!(first.model_version, 1);
+        assert_eq!(first.model_sha256, MODEL_SHA256);
+        assert_eq!(first.node.0, [2; 16]);
+        assert_eq!(first.record.0, first_reading.record.0);
+        assert_eq!(first.score_milli_sigma, 3233);
+        assert_eq!(first.confidence, ConfidenceBand::Medium);
+        assert_eq!(first.routing, AdvisoryRouting::Advisory);
+        assert_eq!(
+            first.detail,
+            "EWMA 21.98 °C is 3233 milli-sigma from baseline 21.50 °C"
+        );
+        assert!(first.detected_at_ms > 0);
+
+        let first_alert = alerts
+            .iter()
+            .find(|line| line.contains(&first.advisory_id))
+            .expect("first advisory alert is logged");
+        assert_eq!(
+            first_alert,
+            &format!(
+                "Advisory alert advisory_id={} node={} record={} confidence=medium routing=advisory score_milli_sigma=3233",
+                first.advisory_id,
+                hex(2),
+                encode_hex(&first_reading.record.0)
+            )
+        );
+
+        // The commit line precedes the advisory alert for the same record.
+        {
+            let lines = lines.lock().unwrap();
+            let committed = lines
+                .iter()
+                .position(|line| {
+                    line.contains(&format!(
+                        "record={} outcome=new",
+                        encode_hex(&first_reading.record.0)
+                    ))
+                })
+                .expect("commit line is logged");
+            let alerted = lines
+                .iter()
+                .position(|line| line == first_alert)
+                .expect("alert line is logged");
+            assert!(committed < alerted);
+        }
+
+        // A duplicate reading is acknowledged but not scored again.
+        let duplicate = readings[11];
+        let alerts_before = advisory_lines(&lines).len();
+        let reply = send_reading(&state, duplicate, &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert!(log_has(
+            &lines,
+            &format!(
+                "Committed node={} record={} outcome=duplicate",
+                hex(2),
+                encode_hex(&duplicate.record.0)
+            )
+        ));
+        assert_eq!(advisory_lines(&lines).len(), alerts_before);
+        assert_eq!(state.recent_advisories().await.unwrap().len(), 13);
+
+        // Confidence bands: low routes to human inspection, medium/high to
+        // advisory.
+        for advisory in &stored {
+            match advisory.confidence {
+                ConfidenceBand::Low => {
+                    assert_eq!(advisory.routing, AdvisoryRouting::NeedsHumanInspection)
+                }
+                ConfidenceBand::Medium | ConfidenceBand::High => {
+                    assert_eq!(advisory.routing, AdvisoryRouting::Advisory)
+                }
+            }
+        }
+        let medium = stored
+            .iter()
+            .filter(|advisory| advisory.confidence == ConfidenceBand::Medium)
+            .count();
+        let high = stored
+            .iter()
+            .filter(|advisory| advisory.confidence == ConfidenceBand::High)
+            .count();
+        let low = stored
+            .iter()
+            .filter(|advisory| advisory.confidence == ConfidenceBand::Low)
+            .count();
+        assert_eq!((medium, high, low), (6, 4, 3));
+    }
+
+    #[tokio::test]
+    async fn advisory_canary_scope_scores_only_the_canary_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = recording_logger();
+        let state = advisory_sqlite(
+            &dir,
+            &log,
+            Some([2; 16]),
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        let readings = replay_readings();
+        let other: Vec<Reading> = readings
+            .iter()
+            .filter(|reading| reading.node.0 == [3; 16])
+            .copied()
+            .collect();
+        let canary: Vec<Reading> = readings
+            .iter()
+            .filter(|reading| reading.node.0 == [2; 16])
+            .copied()
+            .collect();
+        assert_eq!((other.len(), canary.len()), (20, 24));
+
+        for reading in &other {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        assert_eq!(advisory_lines(&lines).len(), 0);
+        assert_eq!(state.recent_advisories().await.unwrap().len(), 0);
+        {
+            let engine = state.advisory.as_ref().unwrap().engine.lock().unwrap();
+            assert_eq!(engine.tracked_nodes(), 0);
+        }
+
+        for reading in &canary {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), 13);
+        assert!(stored.iter().all(|advisory| advisory.node.0 == [2; 16]));
+        {
+            let engine = state.advisory.as_ref().unwrap().engine.lock().unwrap();
+            assert_eq!(engine.tracked_nodes(), 1);
+            assert!(engine.node_state(&[3; 16]).is_none());
+            assert!(engine.node_state(&[2; 16]).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn readings_cap_evicts_oldest_and_logs_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = recording_logger();
+        let state = Arc::new(
+            FleetState::sqlite(Storage::open(dir.path().join("fleet.db")).unwrap(), false)
+                .with_caps(3, DEFAULT_ADVISORIES_MAX_ROWS),
+        );
+        let readings: Vec<Reading> = (1..=5).map(|record| sample(record, 2000)).collect();
+        for reading in &readings {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        let storage = state.storage().unwrap();
+        assert_eq!(storage.lock().unwrap().count().unwrap(), 3);
+        assert_eq!(
+            state.recent_readings().await.unwrap(),
+            readings[2..].to_vec()
+        );
+        assert_eq!(
+            log_count(&lines, "Evicted readings count=1 (readings max_rows=3)"),
+            2
+        );
+
+        // A duplicate is acknowledged without evicting or logging again.
+        let reply = send_reading(&state, readings[4], &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert_eq!(
+            log_count(&lines, "Evicted readings count=1 (readings max_rows=3)"),
+            2
+        );
+        assert_eq!(storage.lock().unwrap().count().unwrap(), 3);
+
+        // A lowered cap on restart evicts every row above the new cap.
+        let restart_dir = tempfile::tempdir().unwrap();
+        let path = restart_dir.path().join("fleet.db");
+        {
+            let (log, _lines) = recording_logger();
+            let state = Arc::new(FleetState::sqlite(Storage::open(&path).unwrap(), false));
+            for record in 1..=5u8 {
+                assert!(matches!(
+                    send_reading(&state, sample(record, 2000), &log).await,
+                    QueryReply::Ack(_)
+                ));
+            }
+        }
+        let (log, lines) = recording_logger();
+        let state = Arc::new(
+            FleetState::sqlite(Storage::open(&path).unwrap(), false)
+                .with_caps(2, DEFAULT_ADVISORIES_MAX_ROWS),
+        );
+        assert!(matches!(
+            send_reading(&state, sample(6, 2000), &log).await,
+            QueryReply::Ack(_)
+        ));
+        assert_eq!(
+            log_count(&lines, "Evicted readings count=4 (readings max_rows=2)"),
+            1
+        );
+        assert_eq!(
+            state.recent_readings().await.unwrap(),
+            vec![sample(5, 2000), sample(6, 2000)]
+        );
+    }
+
+    #[tokio::test]
+    async fn advisory_cap_evicts_oldest_and_logs_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = recording_logger();
+        let state = advisory_sqlite(&dir, &log, None, DEFAULT_READINGS_MAX_ROWS, 2);
+        let readings = node_two_readings();
+        for reading in &readings {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        let storage = state.storage().unwrap();
+        assert_eq!(storage.lock().unwrap().count_advisories().unwrap(), 2);
+        // 13 advisories with a 2-row cap: inserts 3..=13 each evict one.
+        assert_eq!(
+            log_count(&lines, "Evicted advisories count=1 (advisories max_rows=2)"),
+            11
+        );
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored[0]
+                .advisory_id
+                .ends_with(&format!("-{}", encode_hex(&readings[22].record.0)))
+        );
+        assert!(
+            stored[1]
+                .advisory_id
+                .ends_with(&format!("-{}", encode_hex(&readings[23].record.0)))
+        );
+
+        let (_, _, _, value) = advisories_response(&state).await;
+        let advisories = value["advisories"].as_array().unwrap();
+        assert_eq!(advisories.len(), 2);
+        assert_eq!(advisories[0]["confidence"], "low");
+        assert_eq!(advisories[0]["routing"], "needs_human_inspection");
+        assert_eq!(advisories[1]["confidence"], "low");
+        assert_eq!(advisories[1]["routing"], "needs_human_inspection");
+    }
+
+    #[tokio::test]
+    async fn advisory_state_persists_across_sqlite_restart_and_ewma_starts_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let readings = node_two_readings();
+        let stored_before;
+        {
+            let (log, _lines) = recording_logger();
+            let state = Arc::new(
+                FleetState::sqlite(Storage::open(&path).unwrap(), false)
+                    .with_advisory(Some(loaded_advisory(&log, None))),
+            );
+            for reading in &readings {
+                assert!(matches!(
+                    send_reading(&state, *reading, &log).await,
+                    QueryReply::Ack(_)
+                ));
+            }
+            stored_before = state.recent_advisories().await.unwrap();
+            assert_eq!(stored_before.len(), 13);
+            let engine = state.advisory.as_ref().unwrap().engine.lock().unwrap();
+            assert_eq!(engine.tracked_nodes(), 1);
+        }
+
+        let (log, lines) = recording_logger();
+        let state = Arc::new(
+            FleetState::sqlite(Storage::open(&path).unwrap(), false)
+                .with_advisory(Some(loaded_advisory(&log, None))),
+        );
+        assert_eq!(state.recent_advisories().await.unwrap(), stored_before);
+        let (_, _, _, value) = advisories_response(&state).await;
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["advisories"].as_array().unwrap().len(), 13);
+        {
+            let engine = state.advisory.as_ref().unwrap().engine.lock().unwrap();
+            assert_eq!(engine.tracked_nodes(), 0);
+        }
+
+        // Replaying a stored record is a duplicate: acknowledged, never
+        // re-scored.
+        let reply = send_reading(&state, readings[11], &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        assert_eq!(advisory_lines(&lines).len(), 0);
+        assert_eq!(state.recent_advisories().await.unwrap(), stored_before);
+
+        // The cold EWMA emits a low-confidence advisory during warmup.
+        let anomaly = Reading {
+            node: NodeId([2; 16]),
+            record: RecordId([0xaa; 16]),
+            temperature_centi_c: 2400,
+        };
+        let reply = send_reading(&state, anomaly, &log).await;
+        assert!(matches!(reply, QueryReply::Ack(_)));
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), 14);
+        let warmup = stored.last().unwrap();
+        assert_eq!(warmup.confidence, ConfidenceBand::Low);
+        assert_eq!(warmup.routing, AdvisoryRouting::NeedsHumanInspection);
+        assert_eq!(warmup.record.0, anomaly.record.0);
+    }
+
+    #[tokio::test]
+    async fn advisory_memory_window_is_bounded_at_128_and_serves_payload() {
+        let (log, lines) = recording_logger();
+        let state =
+            Arc::new(FleetState::memory(false).with_advisory(Some(loaded_advisory(&log, None))));
+        for index in 0..150u8 {
+            let reading = Reading {
+                node: NodeId([2; 16]),
+                record: RecordId([index; 16]),
+                temperature_centi_c: 2400,
+            };
+            assert!(matches!(
+                send_reading(&state, reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        assert_eq!(advisory_lines(&lines).len(), 150);
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), HISTORY_LIMIT);
+        assert_eq!(stored.first().unwrap().record.0, [22; 16]);
+        assert_eq!(stored.last().unwrap().record.0, [149; 16]);
+        let (_, _, _, value) = advisories_response(&state).await;
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["scope"]["kind"], "all");
+        assert_eq!(value["advisories"].as_array().unwrap().len(), HISTORY_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn advisory_storage_failure_keeps_reading_ack_and_logs_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = recording_logger();
+        let state = advisory_sqlite(
+            &dir,
+            &log,
+            None,
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        *state.advisory_storage_fault.lock().unwrap() =
+            Some("injected advisory storage failure".to_string());
+        let readings = node_two_readings();
+        for reading in &readings {
+            let reply = send_reading(&state, *reading, &log).await;
+            assert!(
+                matches!(reply, QueryReply::Ack(_)),
+                "reading ack survives advisory storage failure"
+            );
+        }
+        assert_eq!(state.recent_readings().await.unwrap().len(), 24);
+        let failed: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("Advisory storage failed "))
+            .cloned()
+            .collect();
+        assert_eq!(failed.len(), 1);
+        let first_advisory_id = format!(
+            "advisory-temp-ewma-baseline-1-{}-{}",
+            hex(2),
+            encode_hex(&readings[11].record.0)
+        );
+        assert_eq!(
+            failed[0],
+            format!(
+                "Advisory storage failed advisory_id={first_advisory_id} detail=injected advisory storage failure"
+            )
+        );
+        assert_eq!(advisory_lines(&lines).len(), 13);
+        let stored = state.recent_advisories().await.unwrap();
+        assert_eq!(stored.len(), 12);
+        assert!(
+            stored
+                .iter()
+                .all(|advisory| advisory.advisory_id != first_advisory_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn advisories_endpoint_serializes_advisory_entries_in_schema_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _lines) = recording_logger();
+        let state = advisory_sqlite(
+            &dir,
+            &log,
+            None,
+            DEFAULT_READINGS_MAX_ROWS,
+            DEFAULT_ADVISORIES_MAX_ROWS,
+        );
+        let readings = node_two_readings();
+        for reading in &readings[..12] {
+            assert!(matches!(
+                send_reading(&state, *reading, &log).await,
+                QueryReply::Ack(_)
+            ));
+        }
+        let (_, _, body, value) = advisories_response(&state).await;
+        let entry = &value["advisories"][0];
+        let expected_id = format!(
+            "advisory-temp-ewma-baseline-1-{}-{}",
+            hex(2),
+            encode_hex(&readings[11].record.0)
+        );
+        assert_eq!(entry["advisory_id"], expected_id);
+        assert_eq!(entry["model_id"], "temp-ewma-baseline");
+        assert_eq!(entry["model_version"], 1);
+        assert_eq!(entry["model_sha256"], MODEL_SHA256);
+        assert_eq!(entry["node"], serde_json::to_value([2u8; 16]).unwrap());
+        assert_eq!(
+            entry["record"],
+            serde_json::to_value(readings[11].record.0).unwrap()
+        );
+        assert_eq!(entry["score_milli_sigma"], 3233);
+        assert_eq!(entry["confidence"], "medium");
+        assert_eq!(entry["routing"], "advisory");
+        assert_eq!(
+            entry["detail"],
+            "EWMA 21.98 °C is 3233 milli-sigma from baseline 21.50 °C"
+        );
+        let detected_at_ms = entry["detected_at_ms"].as_i64().unwrap();
+        assert!(detected_at_ms > 0);
+
+        let expected_entry = format!(
+            r#"{{"advisory_id":"{expected_id}","model_id":"temp-ewma-baseline","model_version":1,"model_sha256":"{MODEL_SHA256}","node":{},"record":{},"detected_at_ms":{detected_at_ms},"score_milli_sigma":3233,"confidence":"medium","routing":"advisory","detail":"EWMA 21.98 °C is 3233 milli-sigma from baseline 21.50 °C"}}"#,
+            serde_json::to_string(&[2u8; 16]).unwrap(),
+            serde_json::to_string(&readings[11].record.0).unwrap(),
+        );
+        assert!(body.contains(&expected_entry), "body: {body}");
     }
 }

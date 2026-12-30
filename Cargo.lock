@@ -1710,6 +1710,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "device-description",
+ "inference",
  "node-faults",
  "ota",
  "serde",
