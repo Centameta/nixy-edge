@@ -3491,6 +3491,8 @@ dependencies = [
 name = "node-sim"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tokio",
  "wire-protocol",
  "zenoh",
