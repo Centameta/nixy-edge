@@ -1,0 +1,31 @@
+# Offline-friendly pre-commit configuration for nixy-edge.
+# Every hook is repo: local and calls a tool already present in the dev image
+# (flake, rustup toolchain, or the agent container), so
+# `pre-commit run --all-files` never downloads hook environments.
+#
+# Install both hook types with:
+#   pre-commit install --hook-type pre-commit --hook-type pre-push
+# or from agent_tracker:
+#   helpers/scripts/install_hooks.sh --repo <path-to-nixy-edge>
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --all --check
+        entry: cargo fmt --all --check
+        language: system
+        stages: [pre-commit, pre-push]
+        pass_filenames: false
+        always_run: true
+
+      # Same command as the `rust` job in .github/workflows/ci.yml.
+      # `--all-features` is deliberately not used: it enables the firmware-only
+      # features of the STM32 crates on the host target, which cannot compile
+      # without `--target thumbv7m-none-eabi` (CI lints those separately).
+      - id: cargo-clippy
+        name: cargo clippy --workspace --locked --all-targets -- -D warnings
+        entry: cargo clippy --workspace --locked --all-targets -- -D warnings
+        language: system
+        stages: [pre-commit, pre-push]
+        pass_filenames: false
+        always_run: true
