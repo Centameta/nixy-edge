@@ -15,10 +15,13 @@
 //!    `reported_at_ms` is still NULL, retrying until the fleet server replies
 //!    `{"outcome":"accepted"}`.
 //!
-//! A chunk error restarts the delivery from `begin`; timeouts and malformed
-//! replies leave the row `pending` and retry with the M3 backoff
+//! A chunk error restarts the delivery from `begin`; timeouts, malformed
+//! replies, and a device that cannot take the package right now (`busy`) leave
+//! the row `pending` and retry with the M3 backoff
 //! (`500 ms -> 1 s -> 2 s -> 4 s -> 5 s`), logging at most once per second.
+//! A device that does not take its delivery holds up only its own deliveries.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -388,11 +391,14 @@ impl DeliveryTask {
         }
     }
 
-    /// Processes the oldest pending delivery: `begin`, chunks, `commit`.
+    /// Processes the oldest pending delivery whose device is not in `waiting`:
+    /// `begin`, chunks, `commit`. A delivery that stays pending adds its device
+    /// to `waiting`, so that the next call serves another device.
     ///
     /// A terminal state is recorded only from the Pi's reply (`have` or
     /// `rejected` on `begin`, or `installed`/`rolled_back`/`failed`/`rejected`
-    /// on `commit`). Timeouts and malformed replies leave the row `pending`
+    /// on `commit`), and only when trying again cannot help (see
+    /// [`is_transient`]). Timeouts and malformed replies leave the row `pending`
     /// and return [`DeliveryAttempt::Pending`] with the next backoff delay; a
     /// chunk error restarts from `begin`.
     ///
@@ -403,30 +409,48 @@ impl DeliveryTask {
         &mut self,
         transport: &impl OtaTransport,
         now: Instant,
+        waiting: &mut BTreeSet<String>,
     ) -> Result<DeliveryAttempt, StoreError> {
-        let row = {
+        let pending = {
             let store = self.store.lock().await;
-            store.next_pending_ota_delivery().await?
+            store.pending_ota_deliveries().await?
         };
-        let Some(row) = row else {
+        let Some(row) = pending
+            .into_iter()
+            .find(|row| !waiting.contains(&row.device_id))
+        else {
             return Ok(DeliveryAttempt::Idle);
         };
+        let attempt = self.deliver(transport, now, &row).await?;
+        if matches!(attempt, DeliveryAttempt::Pending { .. }) {
+            waiting.insert(row.device_id);
+        }
+        Ok(attempt)
+    }
+
+    async fn deliver(
+        &mut self,
+        transport: &impl OtaTransport,
+        now: Instant,
+        row: &OtaDeliveryRow,
+    ) -> Result<DeliveryAttempt, StoreError> {
         let package = {
             let store = self.store.lock().await;
             store.ota_package(&row.sha256).await?
         };
         let Some(package) = package else {
-            return Ok(self.pending(&row, now));
+            return Ok(self.pending(row, now));
         };
         let mut restarts = 0usize;
         loop {
-            match self.attempt(transport, &row, &package).await {
+            match self.attempt(transport, row, &package).await {
                 AttemptOutcome::Terminal {
                     state,
                     detail,
                     active_version,
                     active_sha256,
                 } => {
+                    // `None` when the delivery was cancelled in the meantime.
                     {
                         let mut store = self.store.lock().await;
                         store
@@ -455,10 +479,10 @@ impl DeliveryTask {
                 AttemptOutcome::ChunkError => {
                     restarts += 1;
                     if restarts > MAX_CHUNK_RESTARTS {
-                        return Ok(self.pending(&row, now));
+                        return Ok(self.pending(row, now));
                     }
                 }
-                AttemptOutcome::Pending => return Ok(self.pending(&row, now)),
+                AttemptOutcome::Pending => return Ok(self.pending(row, now)),
             }
         }
     }
@@ -497,6 +521,7 @@ impl DeliveryTask {
                     active_sha256,
                 };
             }
+            "rejected" if is_transient(&reply.reason) => return AttemptOutcome::Pending,
             "rejected" => {
                 let (active_version, active_sha256) = active_fields(&reply);
                 let detail = if reply.reason.is_empty() {
@@ -536,6 +561,16 @@ impl DeliveryTask {
         let state = match reply.outcome.as_str() {
             "installed" => OtaDeliveryState::Installed,
             "rolled_back" => OtaDeliveryState::RolledBack,
+            // The device lost the session or the bytes: start over.
+            "rejected"
+                if matches!(
+                    reply.reason.as_str(),
+                    "no_begin" | "incomplete" | "hash_mismatch"
+                ) =>
+            {
+                return AttemptOutcome::ChunkError;
+            }
+            "rejected" if is_transient(&reply.reason) => return AttemptOutcome::Pending,
             "failed" | "rejected" => OtaDeliveryState::Failed,
             _ => return AttemptOutcome::Pending,
         };
@@ -690,6 +725,15 @@ impl DeliveryTask {
     }
 }
 
+/// Device `reason`s that say nothing about the package: another update is in
+/// progress, or the device had a storage problem. The delivery stays pending.
+fn is_transient(reason: &str) -> bool {
+    matches!(
+        reason,
+        "busy" | "io_error" | "state_error" | "install_failed"
+    )
+}
+
 /// Runs the delivery task until the process exits.
 ///
 /// Wakes on [`OtaState::notify`] (a new pending delivery) and on startup, then
@@ -712,14 +756,12 @@ pub(crate) async fn run_delivery_task(
         if retry_at.is_none_or(|at| Instant::now() >= at) {
             let now = Instant::now();
             let mut next_retry: Option<Duration> = None;
+            let mut waiting = BTreeSet::new();
             loop {
-                match task.deliver_next(transport, now).await? {
+                match task.deliver_next(transport, now, &mut waiting).await? {
                     DeliveryAttempt::Terminal => {}
                     DeliveryAttempt::Idle => break,
-                    DeliveryAttempt::Pending { retry_in } => {
-                        next_retry = Some(retry_in);
-                        break;
-                    }
+                    DeliveryAttempt::Pending { retry_in } => next_retry = Some(retry_in),
                 }
             }
             loop {
@@ -1002,7 +1044,9 @@ mod tests {
         let mut task = DeliveryTask::new(Arc::clone(&shared), log.clone(), chunk_size);
 
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let stored = shared.lock().await.ota_deliveries().await.unwrap();
@@ -1080,7 +1124,9 @@ mod tests {
             "active_sha256": package.sha256,
         }))]);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         assert_eq!(transport.queries().len(), 1);
@@ -1116,7 +1162,9 @@ mod tests {
             "active_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         }))]);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         assert_eq!(transport.queries().len(), 1);
@@ -1154,7 +1202,9 @@ mod tests {
         let transport = FakeTransport::new(first);
         let t0 = Instant::now();
         assert_eq!(
-            task.deliver_next(&transport, t0).await.unwrap(),
+            task.deliver_next(&transport, t0, &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Pending {
                 retry_in: Duration::from_millis(500)
             }
@@ -1185,9 +1235,13 @@ mod tests {
         second.push(reply(json!({"schema": 1, "outcome": "bogus"})));
         let transport = FakeTransport::new(second);
         assert_eq!(
-            task.deliver_next(&transport, t0 + Duration::from_millis(300))
-                .await
-                .unwrap(),
+            task.deliver_next(
+                &transport,
+                t0 + Duration::from_millis(300),
+                &mut BTreeSet::new()
+            )
+            .await
+            .unwrap(),
             DeliveryAttempt::Pending {
                 retry_in: Duration::from_secs(1)
             }
@@ -1219,9 +1273,13 @@ mod tests {
         ));
         let transport = FakeTransport::new(third);
         assert_eq!(
-            task.deliver_next(&transport, t0 + Duration::from_secs(2))
-                .await
-                .unwrap(),
+            task.deliver_next(
+                &transport,
+                t0 + Duration::from_secs(2),
+                &mut BTreeSet::new()
+            )
+            .await
+            .unwrap(),
             DeliveryAttempt::Terminal
         );
         let rows = shared.lock().await.ota_deliveries().await.unwrap();
@@ -1257,7 +1315,9 @@ mod tests {
         ));
         let transport = FakeTransport::new(results);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let rows = shared.lock().await.ota_deliveries().await.unwrap();
@@ -1289,7 +1349,9 @@ mod tests {
         ));
         let transport = FakeTransport::new(results);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let rows = shared.lock().await.ota_deliveries().await.unwrap();
@@ -1336,7 +1398,9 @@ mod tests {
         ));
         let transport = FakeTransport::new(results);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let queries = transport.json_queries();
@@ -1371,7 +1435,9 @@ mod tests {
         }
         let transport = FakeTransport::new(results);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Pending {
                 retry_in: Duration::from_millis(500)
             }
@@ -1419,7 +1485,9 @@ mod tests {
             "active_sha256": first.sha256,
         }))]);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let queries = transport.json_queries();
@@ -1436,13 +1504,17 @@ mod tests {
             "active_sha256": second.sha256,
         }))]);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Terminal
         );
         let queries = transport.json_queries();
         assert_eq!(queries[0].1["device_id"], OTHER_DEVICE);
         assert_eq!(
-            task.deliver_next(&transport, Instant::now()).await.unwrap(),
+            task.deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap(),
             DeliveryAttempt::Idle
         );
     }
@@ -1692,6 +1764,83 @@ mod tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(keys, vec![DEVICE_KEY, FLEET_KEY, DEVICE_KEY, FLEET_KEY]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_or_restarted_device_keeps_the_delivery_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _lines) = log_capture();
+        let mut store = open_store(&dir.path().join("phone.db")).await;
+        let package = cache_fixture(&mut store, "pi-os-v1.nixyota", 100).await;
+        store
+            .insert_ota_delivery(DEVICE, &package.sha256, 1, 1_000)
+            .await
+            .unwrap();
+        let shared = shared_store(store);
+        let size = fixture("pi-os-v1.nixyota").len();
+        let rejected = |reason| commit_reply("rejected", reason, "", 0, None);
+        let mut results = vec![rejected("busy")];
+        // Busy at commit, then a device that restarted before the commit.
+        results.extend([begin_ready(1), chunk_ok(size as u64), rejected("busy")]);
+        results.extend([begin_ready(1), chunk_ok(size as u64), rejected("no_begin")]);
+        results.extend([begin_ready(1), chunk_ok(size as u64)]);
+        results.push(commit_reply("installed", "", "ok", 1, None));
+        let transport = FakeTransport::new(results);
+        let mut task = DeliveryTask::new(Arc::clone(&shared), log, size);
+        for expected_pending in [true, true, false] {
+            let attempt = task
+                .deliver_next(&transport, Instant::now(), &mut BTreeSet::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(attempt, DeliveryAttempt::Pending { .. }),
+                expected_pending,
+                "{attempt:?}"
+            );
+        }
+        let rows = shared.lock().await.ota_deliveries().await.unwrap();
+        assert_eq!(rows[0].state, OtaDeliveryState::Installed);
+    }
+
+    #[tokio::test]
+    async fn a_silent_device_does_not_hold_up_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _lines) = log_capture();
+        let mut store = open_store(&dir.path().join("phone.db")).await;
+        let v1 = cache_fixture(&mut store, "pi-os-v1.nixyota", 100).await;
+        let v5 = cache_fixture(&mut store, "pi-os-v5.nixyota", 101).await;
+        for (device, sha256) in [
+            ("mistyped", &v1.sha256),
+            ("mistyped", &v5.sha256),
+            (DEVICE, &v1.sha256),
+        ] {
+            store
+                .insert_ota_delivery(device, sha256, 1, 1_000)
+                .await
+                .unwrap();
+        }
+        let shared = shared_store(store);
+        let have = commit_reply("have", "", "", 1, Some(&v1.sha256));
+        let transport = FakeTransport::new(vec![no_reply(), have]);
+        let mut task = DeliveryTask::new(Arc::clone(&shared), log, 512);
+        let mut waiting = BTreeSet::new();
+        let mut attempts = Vec::new();
+        loop {
+            let attempt = task
+                .deliver_next(&transport, Instant::now(), &mut waiting)
+                .await
+                .unwrap();
+            if attempt == DeliveryAttempt::Idle {
+                break;
+            }
+            attempts.push(attempt);
+        }
+        assert!(matches!(attempts[0], DeliveryAttempt::Pending { .. }));
+        assert_eq!(attempts[1..], [DeliveryAttempt::Terminal]);
+        // The silent device was asked once, not once per delivery.
+        assert_eq!(transport.queries().len(), 2);
+        let rows = shared.lock().await.ota_deliveries().await.unwrap();
+        assert_eq!(rows[2].state, OtaDeliveryState::Installed);
     }
 
     #[tokio::test]
