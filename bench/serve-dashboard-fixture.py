@@ -13,11 +13,12 @@ API = {
     "/readings": "readings.json",
     "/faults": "faults.json",
     "/ota/status": "ota.json",
+    "/advisories": "advisories.json",
 }
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
-    """Built files, plus `/readings`, `/faults`, and `/ota/status` fixtures."""
+    """Built files, plus `/readings`, `/faults`, `/ota/status`, and `/advisories` fixtures."""
 
     def __init__(self, *args):
         super().__init__(*args, directory=DIST)

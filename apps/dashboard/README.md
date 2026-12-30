@@ -23,12 +23,31 @@ once a second:
 
 There are no rollout controls: command authorization is still open.
 
+## Advisory alerts
+
+Below the fault list, a read-only `id="advisory-alerts"` section polls
+`GET /advisories` once a second:
+
+- When the fleet server reports `enabled: false` or the request fails, the
+  section shows `Advisory analytics unavailable`.
+- When enabled, it shows the model id, `version <n>`, and the scope (`all
+  nodes` or `canary <node prefix>`).
+- Each advisory shows its confidence band (`high` / `medium` / `low`), routing
+  (`Advisory` or `Needs Human Inspection`), node and record, score in
+  milli-sigma, detail, and advisory ID.
+- Low-confidence and novel advisories render the literal text `Needs Human
+  Inspection`.
+
+Advisories are decision support only: there are no advisory action buttons or
+device commands.
+
 See the [local bench guide](../../docs/development.md#running-the-local-bench)
 for build and run commands.
 
 `bash bench/check-dashboard.sh` renders the built dashboard in headless Chrome
 or Chromium from the fixtures in `bench/fixtures/dashboard` (including
-`ota.json` for the OTA panel) and checks the latest temperature, every fault
-ID, and the OTA status panel. Build the dashboard with
+`ota.json` for the OTA panel and `advisories.json` for the advisory alerts
+panel) and checks the latest temperature, every fault ID, the OTA status
+panel, and the advisory alerts panel. Build the dashboard with
 `(cd apps/dashboard && trunk build --locked)`; set `CHROME` when no browser is
 on the `PATH`.
