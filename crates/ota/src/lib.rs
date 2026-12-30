@@ -7,6 +7,11 @@
 //! `key_id`, payload/file hash and path/mode validation, the §4.2.4 version
 //! decision, and the Embassy Boot 0.7 MCU image signature convention.
 //!
+//! M5-5 (`docs/m5-scale-analytics.md` §4.5) adds the `model` package kind:
+//! [`ModelManifest`] schema 1, [`build_model_package`], verification of the
+//! `model.json` + `model-eval.json` payload consistency rules, and
+//! [`Package::model_files`] returning the verified payload slices.
+//!
 //! # Container layout (§4.2.1)
 //!
 //! All integers are little-endian:
@@ -69,6 +74,14 @@ pub const MAX_HEALTH_CHECK_ARGV: usize = 16;
 pub const MODE_0644: u32 = 0o644;
 /// File mode `0755` (493) allowed for `pi-os` files.
 pub const MODE_0755: u32 = 0o755;
+/// Fixed `model` payload path of the model artifact (§4.5).
+pub const MODEL_FILE: &str = "model.json";
+/// Fixed `model` payload path of the evaluation report (§4.5).
+pub const MODEL_EVAL_FILE: &str = "model-eval.json";
+/// Fixed `model` payload file order: `model.json`, then `model-eval.json`.
+pub const MODEL_FILES: [&str; 2] = [MODEL_FILE, MODEL_EVAL_FILE];
+/// Default target for `model` packages (M5 server inference).
+pub const MODEL_DEFAULT_TARGET: &str = "fleet-server";
 
 /// Result alias for OTA operations.
 pub type OtaResult<T> = Result<T, OtaError>;
@@ -124,7 +137,7 @@ pub enum OtaError {
     /// Manifest `schema` is not [`SCHEMA_VERSION`].
     #[error("unsupported manifest schema {0}: expected 1")]
     UnsupportedSchema(u32),
-    /// Manifest `kind` is not `pi-os` or `stm32-node`.
+    /// Manifest `kind` is not `pi-os`, `stm32-node`, or `model`.
     #[error("unsupported package kind '{0}'")]
     UnsupportedKind(String),
     /// A manifest field violates the schema-1 rules.
@@ -215,6 +228,10 @@ pub enum OtaError {
     /// The trusted-key JSON or key material is invalid.
     #[error("invalid trusted key: {0}")]
     InvalidTrustedKey(String),
+    /// A `model` payload or its `model.json`/`model-eval.json` consistency
+    /// rules (§4.5) failed.
+    #[error("invalid model payload: {0}")]
+    InvalidModelPayload(String),
 }
 
 /// Package kind (`kind` manifest field and target family).
@@ -226,6 +243,9 @@ pub enum PackageKind {
     /// `stm32-node` MCU firmware image.
     #[serde(rename = "stm32-node")]
     Stm32Node,
+    /// `model` inference model package (`model.json` + `model-eval.json`).
+    #[serde(rename = "model")]
+    Model,
 }
 
 impl PackageKind {
@@ -234,14 +254,16 @@ impl PackageKind {
         match self {
             Self::PiOs => "pi-os",
             Self::Stm32Node => "stm32-node",
+            Self::Model => "model",
         }
     }
 
-    /// Default device target string for this kind (§4.2.2).
+    /// Default device target string for this kind (§4.2.2, §4.5).
     pub const fn default_target(self) -> &'static str {
         match self {
             Self::PiOs => "pi-gateway",
             Self::Stm32Node => "stm32f103rb",
+            Self::Model => MODEL_DEFAULT_TARGET,
         }
     }
 
@@ -250,6 +272,7 @@ impl PackageKind {
         match value {
             "pi-os" => Ok(Self::PiOs),
             "stm32-node" => Ok(Self::Stm32Node),
+            "model" => Ok(Self::Model),
             other => Err(OtaError::UnsupportedKind(other.to_string())),
         }
     }
@@ -349,6 +372,49 @@ impl Stm32NodeManifest {
     }
 }
 
+/// Schema-1 manifest for `model` packages (`docs/m5-scale-analytics.md` §4.5).
+///
+/// Field order is the canonical manifest JSON order: `schema`, `kind`,
+/// `target`, `version`, `label`, `key_id`, `payload_sha256`, `payload_size`,
+/// `model_id`, `algorithm`, `feature_schema`, `files`. The payload is the
+/// concatenation of exactly two files in fixed order: `model.json`, then
+/// `model-eval.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelManifest {
+    /// Manifest schema version; must be `1`.
+    pub schema: u32,
+    /// Package kind; must be `PackageKind::Model`.
+    pub kind: PackageKind,
+    /// Device target string (`fleet-server` by default).
+    pub target: String,
+    /// Monotonic release number, `> 0`; must equal `model_version`.
+    pub version: u32,
+    /// Printable ASCII label, 1..=64 chars.
+    pub label: String,
+    /// Trusted key id selecting the verifying key.
+    pub key_id: u32,
+    /// Lowercase hex SHA-256 of the payload (`model.json` + `model-eval.json`).
+    pub payload_sha256: String,
+    /// Payload length in bytes; equals the sum of `files[].size`.
+    pub payload_size: u32,
+    /// Model identifier; must equal `model.json`'s `model_id`.
+    pub model_id: String,
+    /// Algorithm identifier; must equal `model.json`'s `algorithm`.
+    pub algorithm: String,
+    /// Feature schema; must equal `model.json`'s `feature_schema`.
+    pub feature_schema: inference::FeatureSchema,
+    /// Fixed two-entry payload file list: `model.json`, `model-eval.json`.
+    pub files: Vec<PackageFile>,
+}
+
+impl ModelManifest {
+    /// Validate schema, common fields, model metadata, and the fixed file set.
+    pub fn validate(&self) -> OtaResult<()> {
+        validate_model_manifest(self)
+    }
+}
+
 /// Parsed schema-1 manifest, tagged by package kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Manifest {
@@ -356,6 +422,8 @@ pub enum Manifest {
     PiOs(PiOsManifest),
     /// `stm32-node` manifest.
     Stm32Node(Stm32NodeManifest),
+    /// `model` manifest.
+    Model(ModelManifest),
 }
 
 impl Manifest {
@@ -382,6 +450,9 @@ impl Manifest {
             PackageKind::Stm32Node => serde_json::from_value::<Stm32NodeManifest>(value)
                 .map(Manifest::Stm32Node)
                 .map_err(|error| OtaError::InvalidManifestShape(error.to_string())),
+            PackageKind::Model => serde_json::from_value::<ModelManifest>(value)
+                .map(Manifest::Model)
+                .map_err(|error| OtaError::InvalidManifestShape(error.to_string())),
         }
     }
 
@@ -390,6 +461,7 @@ impl Manifest {
         let bytes = match self {
             Self::PiOs(manifest) => serde_json::to_vec(manifest),
             Self::Stm32Node(manifest) => serde_json::to_vec(manifest),
+            Self::Model(manifest) => serde_json::to_vec(manifest),
         }
         .map_err(|error| OtaError::InvalidManifestJson(error.to_string()))?;
         if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
@@ -405,6 +477,7 @@ impl Manifest {
         match self {
             Self::PiOs(_) => PackageKind::PiOs,
             Self::Stm32Node(_) => PackageKind::Stm32Node,
+            Self::Model(_) => PackageKind::Model,
         }
     }
 
@@ -413,6 +486,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => &manifest.target,
             Self::Stm32Node(manifest) => &manifest.target,
+            Self::Model(manifest) => &manifest.target,
         }
     }
 
@@ -421,6 +495,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => manifest.version,
             Self::Stm32Node(manifest) => manifest.version,
+            Self::Model(manifest) => manifest.version,
         }
     }
 
@@ -429,6 +504,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => &manifest.label,
             Self::Stm32Node(manifest) => &manifest.label,
+            Self::Model(manifest) => &manifest.label,
         }
     }
 
@@ -437,6 +513,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => manifest.key_id,
             Self::Stm32Node(manifest) => manifest.key_id,
+            Self::Model(manifest) => manifest.key_id,
         }
     }
 
@@ -445,6 +522,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => &manifest.payload_sha256,
             Self::Stm32Node(manifest) => &manifest.payload_sha256,
+            Self::Model(manifest) => &manifest.payload_sha256,
         }
     }
 
@@ -453,6 +531,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => manifest.payload_size,
             Self::Stm32Node(manifest) => manifest.payload_size,
+            Self::Model(manifest) => manifest.payload_size,
         }
     }
 
@@ -461,6 +540,7 @@ impl Manifest {
         match self {
             Self::PiOs(manifest) => validate_pi_os_manifest(manifest),
             Self::Stm32Node(manifest) => validate_stm32_manifest(manifest),
+            Self::Model(manifest) => validate_model_manifest(manifest),
         }
     }
 
@@ -601,6 +681,24 @@ impl Package {
         &self.payload
     }
 
+    /// Verified `model.json` and `model-eval.json` payload slices.
+    ///
+    /// Returns `(model.json bytes, model-eval.json bytes)` for a `model`
+    /// package. Both slices are checked against the signed manifest `files`
+    /// sizes and SHA-256 hashes before they are returned; call
+    /// [`Package::verify_for`] with [`PackageKind::Model`] first so the
+    /// manifest and container signature are authenticated.
+    pub fn model_files(&self) -> OtaResult<(&[u8], &[u8])> {
+        let Manifest::Model(manifest) = &self.manifest else {
+            return Err(OtaError::WrongKind {
+                expected: PackageKind::Model,
+                got: self.manifest.kind(),
+            });
+        };
+        validate_model_manifest(manifest)?;
+        model_file_slices(manifest, &self.payload)
+    }
+
     /// Container signature bytes.
     pub fn signature(&self) -> &[u8; SIGNATURE_LEN] {
         &self.signature
@@ -733,7 +831,9 @@ impl Package {
     /// `b"nixy-edge-ota-package-v1\0" || manifest_bytes`, then checks the
     /// payload size/SHA-256 and the kind-specific rules (`pi-os` file
     /// sizes/hashes and `health_check.argv`; `stm32-node` `image_sha512` and
-    /// `image_signature`). Returns the trusted `key_id` that verified.
+    /// `image_signature`; `model` file sizes/hashes and the
+    /// `model.json`/`model-eval.json` consistency rules). Returns the trusted
+    /// `key_id` that verified.
     pub fn verify(&self, store: &TrustStore) -> OtaResult<u32> {
         self.manifest.validate()?;
         let key_id = self.manifest.key_id();
@@ -877,6 +977,87 @@ pub fn build_stm32_node_package(
         payload_size: payload.len() as u32,
         image_sha512: hex::encode(Sha512::digest(&payload)),
         image_signature: hex::encode(sign_mcu_image(&payload, signing_key)),
+    });
+    finish_build(manifest, payload, signing_key)
+}
+
+/// Build and sign a `model` package from exact `model.json` and
+/// `model-eval.json` bytes.
+///
+/// The payload is `model.json` followed by `model-eval.json` (both mode
+/// `0644`). The model artifact and evaluation report are parsed and validated
+/// with `crates/inference`; the report must pass and reference the same
+/// `model_id`, `model_version` (which must equal `version`), and
+/// `model_sha256` (SHA-256 of the exact `model.json` bytes). `model_id`,
+/// `algorithm`, and `feature_schema` are copied from the parsed model into
+/// the manifest.
+pub fn build_model_package(
+    target: &str,
+    version: u32,
+    label: &str,
+    key_id: u32,
+    model_json: &[u8],
+    eval_json: &[u8],
+    signing_key: &SigningKey,
+) -> OtaResult<Package> {
+    if model_json.is_empty() {
+        return Err(OtaError::InvalidModelPayload(
+            "model.json is empty".to_string(),
+        ));
+    }
+    if eval_json.is_empty() {
+        return Err(OtaError::InvalidModelPayload(
+            "model-eval.json is empty".to_string(),
+        ));
+    }
+    let model = parse_model_artifact(model_json)?;
+    if model.model_version != version {
+        return Err(OtaError::InvalidField(
+            "version",
+            format!(
+                "must match model.json model_version {}, got {version}",
+                model.model_version
+            ),
+        ));
+    }
+    let model_sha256 = hex::encode(Sha256::digest(model_json));
+    validate_eval_report(eval_json, &model, &model_sha256)?;
+    let payload_len = model_json.len().saturating_add(eval_json.len());
+    if model_json.len() > DEFAULT_MAX_PACKAGE_BYTES || payload_len > DEFAULT_MAX_PACKAGE_BYTES {
+        return Err(OtaError::PayloadOversize {
+            len: u32::try_from(payload_len).unwrap_or(u32::MAX),
+            max: DEFAULT_MAX_PACKAGE_BYTES,
+        });
+    }
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(model_json);
+    payload.extend_from_slice(eval_json);
+    let manifest = Manifest::Model(ModelManifest {
+        schema: SCHEMA_VERSION,
+        kind: PackageKind::Model,
+        target: target.to_string(),
+        version,
+        label: label.to_string(),
+        key_id,
+        payload_sha256: hex::encode(Sha256::digest(&payload)),
+        payload_size: payload.len() as u32,
+        model_id: model.model_id.clone(),
+        algorithm: model.algorithm.clone(),
+        feature_schema: model.feature_schema.clone(),
+        files: vec![
+            PackageFile {
+                path: MODEL_FILE.to_string(),
+                size: model_json.len() as u32,
+                sha256: hex::encode(Sha256::digest(model_json)),
+                mode: MODE_0644,
+            },
+            PackageFile {
+                path: MODEL_EVAL_FILE.to_string(),
+                size: eval_json.len() as u32,
+                sha256: hex::encode(Sha256::digest(eval_json)),
+                mode: MODE_0644,
+            },
+        ],
     });
     finish_build(manifest, payload, signing_key)
 }
@@ -1191,6 +1372,193 @@ fn validate_stm32_manifest(manifest: &Stm32NodeManifest) -> OtaResult<()> {
     Ok(())
 }
 
+fn validate_model_manifest(manifest: &ModelManifest) -> OtaResult<()> {
+    validate_common(
+        &CommonFields {
+            schema: manifest.schema,
+            kind: manifest.kind,
+            target: &manifest.target,
+            version: manifest.version,
+            label: &manifest.label,
+            key_id: manifest.key_id,
+            payload_sha256: &manifest.payload_sha256,
+            payload_size: manifest.payload_size,
+        },
+        PackageKind::Model,
+    )?;
+    validate_model_id(&manifest.model_id)?;
+    validate_algorithm(&manifest.algorithm)?;
+    manifest
+        .feature_schema
+        .validate()
+        .map_err(|error| OtaError::InvalidField("feature_schema", error.to_string()))?;
+    validate_model_files(&manifest.files, manifest.payload_size)?;
+    Ok(())
+}
+
+fn validate_model_id(model_id: &str) -> OtaResult<()> {
+    let valid = !model_id.is_empty()
+        && model_id.len() <= 64
+        && model_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(OtaError::InvalidField(
+            "model_id",
+            format!("expected 1..=64 chars of [a-z0-9-], got '{model_id}'"),
+        ))
+    }
+}
+
+fn validate_algorithm(algorithm: &str) -> OtaResult<()> {
+    let valid = !algorithm.is_empty()
+        && algorithm.len() <= 64
+        && algorithm
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(OtaError::InvalidField(
+            "algorithm",
+            format!("expected 1..=64 chars of [a-z0-9_-], got '{algorithm}'"),
+        ))
+    }
+}
+
+/// Validate the fixed two-file `model` payload list: `model.json` then
+/// `model-eval.json`, both mode `0644`, non-empty, summing to `payload_size`.
+fn validate_model_files(files: &[PackageFile], payload_size: u32) -> OtaResult<()> {
+    if files.len() != MODEL_FILES.len() {
+        return Err(OtaError::InvalidField(
+            "files",
+            format!(
+                "model packages require exactly 2 files ({}), got {}",
+                MODEL_FILES.join(", "),
+                files.len()
+            ),
+        ));
+    }
+    let mut total: u64 = 0;
+    for (file, expected_path) in files.iter().zip(MODEL_FILES) {
+        if file.path != expected_path {
+            return Err(OtaError::InvalidField(
+                "files",
+                format!(
+                    "expected file '{expected_path}' at this position, got '{}'",
+                    file.path
+                ),
+            ));
+        }
+        if file.mode != MODE_0644 {
+            return Err(OtaError::InvalidField(
+                "files",
+                format!(
+                    "file '{}' mode {:#o} must be 0644 (420)",
+                    file.path, file.mode
+                ),
+            ));
+        }
+        validate_lower_hex(&file.sha256, 64, "files.sha256")?;
+        if file.size == 0 {
+            return Err(OtaError::InvalidField(
+                "files",
+                format!("file '{}' must not be empty", file.path),
+            ));
+        }
+        total += u64::from(file.size);
+    }
+    if total != u64::from(payload_size) {
+        return Err(OtaError::InvalidField(
+            "files",
+            format!(
+                "file sizes sum to {total}, payload_size is {}",
+                payload_size
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Slice and hash-check the two fixed `model` files from `payload`.
+fn model_file_slices<'a>(
+    manifest: &ModelManifest,
+    payload: &'a [u8],
+) -> OtaResult<(&'a [u8], &'a [u8])> {
+    validate_model_files(&manifest.files, manifest.payload_size)?;
+    let first = &manifest.files[0];
+    let second = &manifest.files[1];
+    let first_size = first.size as usize;
+    let second_size = second.size as usize;
+    let end = first_size
+        .checked_add(second_size)
+        .ok_or_else(|| OtaError::FileSizeMismatch {
+            path: MODEL_EVAL_FILE.to_string(),
+            expected: second.size,
+            got: payload.len().saturating_sub(first_size),
+        })?;
+    let model_json = payload
+        .get(..first_size)
+        .ok_or_else(|| OtaError::FileSizeMismatch {
+            path: MODEL_FILE.to_string(),
+            expected: first.size,
+            got: payload.len(),
+        })?;
+    let eval_json = payload
+        .get(first_size..end)
+        .ok_or_else(|| OtaError::FileSizeMismatch {
+            path: MODEL_EVAL_FILE.to_string(),
+            expected: second.size,
+            got: payload.len().saturating_sub(first_size),
+        })?;
+    if end != payload.len() {
+        return Err(OtaError::InvalidField(
+            "files",
+            format!(
+                "file sizes cover {end} bytes, payload is {} bytes",
+                payload.len()
+            ),
+        ));
+    }
+    verify_model_file_hash(first, model_json)?;
+    verify_model_file_hash(second, eval_json)?;
+    Ok((model_json, eval_json))
+}
+
+fn verify_model_file_hash(file: &PackageFile, slice: &[u8]) -> OtaResult<()> {
+    let actual = hex::encode(Sha256::digest(slice));
+    if actual != file.sha256 {
+        return Err(OtaError::FileHashMismatch {
+            path: file.path.clone(),
+            expected: file.sha256.clone(),
+            got: actual,
+        });
+    }
+    Ok(())
+}
+
+fn parse_model_artifact(bytes: &[u8]) -> OtaResult<inference::ModelArtifact> {
+    inference::ModelArtifact::from_json_bytes(bytes)
+        .map_err(|error| OtaError::InvalidModelPayload(format!("model.json invalid: {error}")))
+}
+
+fn validate_eval_report(
+    bytes: &[u8],
+    model: &inference::ModelArtifact,
+    model_sha256: &str,
+) -> OtaResult<()> {
+    let report = inference::EvaluationReport::from_json_bytes(bytes).map_err(|error| {
+        OtaError::InvalidModelPayload(format!("model-eval.json invalid: {error}"))
+    })?;
+    report
+        .validate_for_model(model, model_sha256)
+        .map_err(|error| {
+            OtaError::InvalidModelPayload(format!("model-eval.json rejected: {error}"))
+        })
+}
+
 fn validate_file_path(path: &str) -> OtaResult<()> {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
         return Err(OtaError::PathRejected(path.to_string()));
@@ -1263,6 +1631,7 @@ fn validate_payload(
     match manifest {
         Manifest::PiOs(pi_os) => validate_pi_os_payload(pi_os, payload),
         Manifest::Stm32Node(stm32) => validate_stm32_payload(stm32, payload, verifying_key),
+        Manifest::Model(model) => validate_model_payload(model, payload),
     }
 }
 
@@ -1325,6 +1694,36 @@ fn validate_stm32_payload(
         .try_into()
         .map_err(|_| OtaError::InvalidField("image_signature", "expected 64 bytes".to_string()))?;
     verify_mcu_image_signature(payload, &signature, verifying_key)
+}
+
+fn validate_model_payload(manifest: &ModelManifest, payload: &[u8]) -> OtaResult<()> {
+    let (model_json, eval_json) = model_file_slices(manifest, payload)?;
+    let model = parse_model_artifact(model_json)?;
+    if model.model_id != manifest.model_id {
+        return Err(OtaError::InvalidModelPayload(format!(
+            "model.json model_id '{}' does not match manifest model_id '{}'",
+            model.model_id, manifest.model_id
+        )));
+    }
+    if model.algorithm != manifest.algorithm {
+        return Err(OtaError::InvalidModelPayload(format!(
+            "model.json algorithm '{}' does not match manifest algorithm '{}'",
+            model.algorithm, manifest.algorithm
+        )));
+    }
+    if model.feature_schema != manifest.feature_schema {
+        return Err(OtaError::InvalidModelPayload(
+            "model.json feature_schema does not match manifest feature_schema".to_string(),
+        ));
+    }
+    if model.model_version != manifest.version {
+        return Err(OtaError::InvalidModelPayload(format!(
+            "model.json model_version {} does not match manifest version {}",
+            model.model_version, manifest.version
+        )));
+    }
+    let model_sha256 = hex::encode(Sha256::digest(model_json));
+    validate_eval_report(eval_json, &model, &model_sha256)
 }
 
 #[cfg(test)]
@@ -1435,14 +1834,14 @@ mod tests {
     fn sample_pi_os_manifest() -> PiOsManifest {
         match sample_pi_os_package().manifest().clone() {
             Manifest::PiOs(manifest) => manifest,
-            Manifest::Stm32Node(_) => panic!("expected pi-os manifest"),
+            Manifest::Stm32Node(_) | Manifest::Model(_) => panic!("expected pi-os manifest"),
         }
     }
 
     fn sample_stm32_manifest() -> Stm32NodeManifest {
         match sample_stm32_package().manifest().clone() {
             Manifest::Stm32Node(manifest) => manifest,
-            Manifest::PiOs(_) => panic!("expected stm32-node manifest"),
+            Manifest::PiOs(_) | Manifest::Model(_) => panic!("expected stm32-node manifest"),
         }
     }
 
@@ -2523,5 +2922,704 @@ mod tests {
         // Rebuilding the same inputs produces identical bytes.
         assert_eq!(sample_pi_os_package().to_bytes().unwrap(), pi_os_bytes);
         assert_eq!(sample_stm32_package().to_bytes().unwrap(), stm32_bytes);
+    }
+
+    fn sample_model_artifact() -> inference::ModelArtifact {
+        inference::ModelArtifact {
+            schema: 1,
+            model_id: "temp-ewma-baseline".to_string(),
+            model_version: 1,
+            algorithm: "ewma_control".to_string(),
+            feature_schema: inference::FeatureSchema::schema_1_defaults(),
+            parameters: inference::ModelParameters {
+                mean_milli_c: 21500,
+                sigma_milli_c: 150,
+                advisory_sigma_milli: 3000,
+                high_sigma_milli: 5000,
+                novel_sigma_milli: 8000,
+                training_min_milli_c: 20500,
+                training_max_milli_c: 22500,
+            },
+            training: inference::TrainingSummary {
+                dataset_id: "synthetic-normal-v1".to_string(),
+                dataset_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+                rows: 240,
+                normal_rows: 240,
+                anomaly_rows: 0,
+                used_unlabeled: false,
+            },
+        }
+    }
+
+    fn sample_model_bytes() -> Vec<u8> {
+        sample_model_artifact().to_canonical_bytes().unwrap()
+    }
+
+    fn sample_eval_report(model_sha256: &str, passed: bool) -> inference::EvaluationReport {
+        let (metrics, rows, normal_rows, anomaly_rows) = if passed {
+            (inference::Metrics::from_counts(36, 2, 118, 4), 160, 120, 40)
+        } else {
+            (inference::Metrics::from_counts(0, 0, 60, 20), 80, 60, 20)
+        };
+        inference::EvaluationReport {
+            schema: 1,
+            model_id: "temp-ewma-baseline".to_string(),
+            model_version: 1,
+            model_sha256: model_sha256.to_string(),
+            dataset_id: "dataset-eval-v1".to_string(),
+            dataset_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                .to_string(),
+            rows,
+            normal_rows,
+            anomaly_rows,
+            metrics,
+            thresholds: inference::Thresholds::DEFAULT,
+            passed,
+        }
+    }
+
+    fn sample_eval_bytes(passed: bool) -> Vec<u8> {
+        let model_sha256 = hex::encode(Sha256::digest(sample_model_bytes()));
+        sample_eval_report(&model_sha256, passed)
+            .to_canonical_bytes()
+            .unwrap()
+    }
+
+    fn sample_model_package() -> Package {
+        build_model_package(
+            "fleet-server",
+            1,
+            "temp-ewma-baseline-v1",
+            1,
+            &sample_model_bytes(),
+            &sample_eval_bytes(true),
+            &key1(),
+        )
+        .unwrap()
+    }
+
+    fn sample_model_manifest() -> ModelManifest {
+        match sample_model_package().manifest().clone() {
+            Manifest::Model(manifest) => manifest,
+            _ => panic!("expected model manifest"),
+        }
+    }
+
+    fn model_payload_with_eval(eval_bytes: &[u8]) -> (ModelManifest, Vec<u8>) {
+        let model_bytes = sample_model_bytes();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&model_bytes);
+        payload.extend_from_slice(eval_bytes);
+        let mut manifest = sample_model_manifest();
+        manifest.payload_sha256 = hex::encode(Sha256::digest(&payload));
+        manifest.payload_size = payload.len() as u32;
+        manifest.files[1].size = eval_bytes.len() as u32;
+        manifest.files[1].sha256 = hex::encode(Sha256::digest(eval_bytes));
+        (manifest, payload)
+    }
+
+    #[test]
+    fn round_trip_model_package_header_and_fields() {
+        let package = sample_model_package();
+        let model_bytes = sample_model_bytes();
+        let eval_bytes = sample_eval_bytes(true);
+        let bytes = package.to_bytes().unwrap();
+
+        assert_eq!(&bytes[..8], b"NIXYOTA1");
+        let manifest_len = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 18 + manifest_len + payload_len + 64);
+
+        let parsed = Package::parse(&bytes).unwrap();
+        assert_eq!(parsed, package);
+        assert_eq!(parsed.verify(&trust_store()).unwrap(), 1);
+        assert_eq!(
+            parsed
+                .verify_for(&trust_store(), PackageKind::Model, "fleet-server")
+                .unwrap(),
+            1
+        );
+        assert_eq!(parsed.manifest().kind(), PackageKind::Model);
+        assert_eq!(parsed.manifest().target(), "fleet-server");
+        assert_eq!(parsed.manifest().version(), 1);
+        assert_eq!(parsed.manifest().label(), "temp-ewma-baseline-v1");
+        assert_eq!(parsed.manifest().key_id(), 1);
+        assert_eq!(parsed.manifest().payload_size(), payload_len as u32);
+
+        let Manifest::Model(manifest) = parsed.manifest() else {
+            panic!("expected model manifest");
+        };
+        assert_eq!(manifest.model_id, "temp-ewma-baseline");
+        assert_eq!(manifest.algorithm, "ewma_control");
+        assert_eq!(
+            manifest.feature_schema,
+            inference::FeatureSchema::schema_1_defaults()
+        );
+        assert_eq!(manifest.files.len(), 2);
+        assert_eq!(manifest.files[0].path, MODEL_FILE);
+        assert_eq!(manifest.files[0].mode, MODE_0644);
+        assert_eq!(manifest.files[0].size as usize, model_bytes.len());
+        assert_eq!(manifest.files[1].path, MODEL_EVAL_FILE);
+        assert_eq!(manifest.files[1].mode, MODE_0644);
+        assert_eq!(manifest.files[1].size as usize, eval_bytes.len());
+        assert_eq!(
+            manifest.payload_size as usize,
+            model_bytes.len() + eval_bytes.len()
+        );
+
+        let (model, eval) = parsed.model_files().unwrap();
+        assert_eq!(model, model_bytes.as_slice());
+        assert_eq!(eval, eval_bytes.as_slice());
+        assert_eq!(
+            parsed.payload(),
+            [model_bytes.as_slice(), eval_bytes.as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn model_manifest_json_has_schema_1_fields_in_fixed_order() {
+        let text = String::from_utf8(sample_model_package().manifest_bytes().to_vec()).unwrap();
+        assert!(text.starts_with(
+            "{\"schema\":1,\"kind\":\"model\",\"target\":\"fleet-server\",\"version\":1,\
+             \"label\":\"temp-ewma-baseline-v1\",\"key_id\":1,\"payload_sha256\":\""
+        ));
+        let payload_sha = text.find("\"payload_sha256\"").unwrap();
+        let payload_size = text.find("\"payload_size\"").unwrap();
+        let model_id = text.find("\"model_id\"").unwrap();
+        let algorithm = text.find("\"algorithm\"").unwrap();
+        let feature_schema = text.find("\"feature_schema\"").unwrap();
+        let files = text.find("\"files\"").unwrap();
+        assert!(payload_sha < payload_size);
+        assert!(payload_size < model_id);
+        assert!(model_id < algorithm);
+        assert!(algorithm < feature_schema);
+        assert!(feature_schema < files);
+        assert!(text.contains("\"model_id\":\"temp-ewma-baseline\""));
+        assert!(text.contains("\"algorithm\":\"ewma_control\""));
+        assert!(text.contains(
+            "\"feature_schema\":{\"schema\":1,\"quantity\":\"temperature\",\"unit\":\"celsius\",\
+             \"input\":\"temperature_centi_c\",\"alpha_num\":1,\"alpha_den\":4,\
+             \"warmup_readings\":4}"
+        ));
+        assert!(text.contains("\"files\":[{\"path\":\"model.json\",\"size\":"));
+        assert!(text.contains("\"path\":\"model-eval.json\""));
+        assert!(text.contains("\"mode\":420"));
+        assert!(!text.contains("\"mode\":493"));
+        assert!(!text.contains("health_check"));
+        assert!(!text.contains("image_sha512"));
+    }
+
+    #[test]
+    fn tampered_model_payload_and_signature_rejected() {
+        let store = trust_store();
+        let package = sample_model_package();
+        let bytes = package.to_bytes().unwrap();
+
+        // One flipped payload byte with the original signature/manifest.
+        let mut flipped = bytes.clone();
+        let payload_end = bytes.len() - SIGNATURE_LEN;
+        flipped[payload_end - 1] ^= 0x01;
+        let tampered = Package::parse(&flipped).unwrap();
+        assert!(matches!(
+            tampered.verify(&store),
+            Err(OtaError::PayloadHashMismatch { .. })
+        ));
+        assert!(matches!(
+            tampered.verify_for(&store, PackageKind::Model, "fleet-server"),
+            Err(OtaError::PayloadHashMismatch { .. })
+        ));
+
+        // A correctly re-signed package whose manifest payload hash matches
+        // the tampered payload but whose file hash does not.
+        let mut manifest = sample_model_manifest();
+        let mut tampered_payload = package.payload().to_vec();
+        let last = tampered_payload.len() - 1;
+        tampered_payload[last] ^= 0x01;
+        manifest.payload_sha256 = hex::encode(Sha256::digest(&tampered_payload));
+        let raw = encode_raw(&Manifest::Model(manifest), &tampered_payload, &key1());
+        let parsed = Package::parse(&raw).unwrap();
+        assert!(matches!(
+            parsed.verify(&store),
+            Err(OtaError::FileHashMismatch { ref path, .. }) if path == MODEL_EVAL_FILE
+        ));
+
+        // One flipped signature byte.
+        let mut bad_signature = bytes.clone();
+        let last = bad_signature.len() - 1;
+        bad_signature[last] ^= 0x01;
+        let parsed = Package::parse(&bad_signature).unwrap();
+        assert!(matches!(
+            parsed.verify(&store),
+            Err(OtaError::SignatureInvalid)
+        ));
+        assert!(matches!(
+            parsed.verify_for(&store, PackageKind::Model, "fleet-server"),
+            Err(OtaError::SignatureInvalid)
+        ));
+    }
+
+    #[test]
+    fn model_wrong_target_kind_and_unknown_key_rejected() {
+        let store = trust_store();
+        let package = sample_model_package();
+
+        assert!(matches!(
+            package.verify_for(&store, PackageKind::Model, "pi-gateway"),
+            Err(OtaError::WrongTarget { ref expected, ref got })
+                if expected == "pi-gateway" && got == "fleet-server"
+        ));
+        assert!(matches!(
+            package.verify_for(&store, PackageKind::PiOs, "fleet-server"),
+            Err(OtaError::WrongKind {
+                expected: PackageKind::PiOs,
+                got: PackageKind::Model
+            })
+        ));
+        assert!(matches!(
+            package.verify_for(&store, PackageKind::Stm32Node, "stm32f103rb"),
+            Err(OtaError::WrongKind {
+                expected: PackageKind::Stm32Node,
+                got: PackageKind::Model
+            })
+        ));
+        assert!(matches!(
+            sample_pi_os_package().verify_for(&store, PackageKind::Model, "fleet-server"),
+            Err(OtaError::WrongKind {
+                expected: PackageKind::Model,
+                got: PackageKind::PiOs
+            })
+        ));
+        assert!(matches!(
+            sample_pi_os_package().model_files(),
+            Err(OtaError::WrongKind {
+                expected: PackageKind::Model,
+                got: PackageKind::PiOs
+            })
+        ));
+
+        // Key id 4 is valid but not in the 1..=3 test trust store.
+        let unknown_key = build_model_package(
+            "fleet-server",
+            1,
+            "temp-ewma-baseline-v1",
+            4,
+            &sample_model_bytes(),
+            &sample_eval_bytes(true),
+            &key1(),
+        )
+        .unwrap();
+        assert!(matches!(
+            unknown_key.verify(&store),
+            Err(OtaError::UnknownKeyId(4))
+        ));
+    }
+
+    #[test]
+    fn model_manifest_file_set_rules_rejected() {
+        let base = sample_model_manifest();
+        assert_eq!(base.validate().unwrap(), ());
+
+        let mut missing = base.clone();
+        missing.files.pop();
+        assert!(matches!(
+            missing.validate(),
+            Err(OtaError::InvalidField("files", ref message)) if message.contains("exactly 2")
+        ));
+
+        let mut extra = base.clone();
+        extra.files.push(base.files[1].clone());
+        assert!(matches!(
+            extra.validate(),
+            Err(OtaError::InvalidField("files", _))
+        ));
+
+        let mut wrong_path = base.clone();
+        wrong_path.files[0].path = "other.json".to_string();
+        assert!(matches!(
+            wrong_path.validate(),
+            Err(OtaError::InvalidField("files", ref message)) if message.contains("model.json")
+        ));
+
+        let mut swapped = base.clone();
+        swapped.files.swap(0, 1);
+        assert!(matches!(
+            swapped.validate(),
+            Err(OtaError::InvalidField("files", _))
+        ));
+
+        let mut wrong_mode = base.clone();
+        wrong_mode.files[0].mode = MODE_0755;
+        assert!(matches!(
+            wrong_mode.validate(),
+            Err(OtaError::InvalidField("files", ref message)) if message.contains("0644")
+        ));
+
+        let mut empty_file = base.clone();
+        empty_file.files[0].size = 0;
+        assert!(matches!(
+            empty_file.validate(),
+            Err(OtaError::InvalidField("files", ref message)) if message.contains("empty")
+        ));
+
+        let mut bad_sha = base.clone();
+        bad_sha.files[1].sha256 = "ZZ".repeat(32);
+        assert!(matches!(
+            bad_sha.validate(),
+            Err(OtaError::InvalidField("files.sha256", _))
+        ));
+
+        let mut bad_sum = base.clone();
+        bad_sum.payload_size += 1;
+        assert!(matches!(
+            bad_sum.validate(),
+            Err(OtaError::InvalidField("files", ref message)) if message.contains("payload_size")
+        ));
+
+        // A raw container with a missing-file manifest fails manifest
+        // validation before payload checks.
+        let raw = encode_raw(
+            &Manifest::Model(missing),
+            sample_model_package().payload(),
+            &key1(),
+        );
+        let parsed = Package::parse(&raw).unwrap();
+        assert!(matches!(
+            parsed.verify(&trust_store()),
+            Err(OtaError::InvalidField("files", _))
+        ));
+    }
+
+    #[test]
+    fn model_manifest_metadata_rules_rejected() {
+        let base = sample_model_manifest();
+
+        for model_id in ["", "Temp-EWMA"] {
+            let mut manifest = base.clone();
+            manifest.model_id = model_id.to_string();
+            assert!(matches!(
+                manifest.validate(),
+                Err(OtaError::InvalidField("model_id", _))
+            ));
+        }
+
+        for algorithm in ["", "EWMA", "ewma control"] {
+            let mut manifest = base.clone();
+            manifest.algorithm = algorithm.to_string();
+            assert!(matches!(
+                manifest.validate(),
+                Err(OtaError::InvalidField("algorithm", _))
+            ));
+        }
+
+        let mut bad_schema = base.clone();
+        bad_schema.feature_schema.alpha_num = 0;
+        assert!(matches!(
+            bad_schema.validate(),
+            Err(OtaError::InvalidField("feature_schema", _))
+        ));
+
+        let mut bad_kind = base.clone();
+        bad_kind.kind = PackageKind::PiOs;
+        assert!(matches!(
+            bad_kind.validate(),
+            Err(OtaError::InvalidField("kind", _))
+        ));
+
+        // Shape checks: missing/unknown fields are rejected at parse time.
+        let json = Manifest::Model(base.clone()).to_json_bytes().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for field in [
+            "schema",
+            "kind",
+            "target",
+            "version",
+            "label",
+            "key_id",
+            "payload_sha256",
+            "payload_size",
+            "model_id",
+            "algorithm",
+            "feature_schema",
+            "files",
+        ] {
+            let mut mutated = value.clone();
+            mutated.as_object_mut().unwrap().remove(field);
+            assert!(
+                matches!(
+                    Manifest::from_json_bytes(&serde_json::to_vec(&mutated).unwrap()),
+                    Err(OtaError::InvalidManifestShape(_))
+                ),
+                "missing field {field} should fail shape decode"
+            );
+        }
+        let mut mutated = value.clone();
+        mutated
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(1));
+        assert!(matches!(
+            Manifest::from_json_bytes(&serde_json::to_vec(&mutated).unwrap()),
+            Err(OtaError::InvalidManifestShape(_))
+        ));
+    }
+
+    #[test]
+    fn model_manifest_payload_consistency_rejected() {
+        let store = trust_store();
+
+        // Manifest model_id/algorithm/feature_schema/version must match
+        // model.json.
+        struct Case {
+            label: &'static str,
+            mutate: fn(&mut ModelManifest),
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "model_id",
+                mutate: |manifest| manifest.model_id = "other-model".to_string(),
+                needle: "model_id",
+            },
+            Case {
+                label: "algorithm",
+                mutate: |manifest| manifest.algorithm = "other_algorithm".to_string(),
+                needle: "algorithm",
+            },
+            Case {
+                label: "feature_schema",
+                mutate: |manifest| manifest.feature_schema.warmup_readings = 5,
+                needle: "feature_schema",
+            },
+            Case {
+                label: "version",
+                mutate: |manifest| manifest.version = 2,
+                needle: "model_version",
+            },
+        ];
+        for case in cases {
+            let mut manifest = sample_model_manifest();
+            (case.mutate)(&mut manifest);
+            let raw = encode_raw(
+                &Manifest::Model(manifest),
+                sample_model_package().payload(),
+                &key1(),
+            );
+            let parsed = Package::parse(&raw).unwrap();
+            let error = parsed.verify(&store).unwrap_err();
+            assert!(
+                matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains(case.needle)),
+                "{}: unexpected error {error}",
+                case.label
+            );
+        }
+
+        // model.json itself must parse and validate.
+        let mut bad_model_manifest = sample_model_manifest();
+        let bad_model = b"{\"schema\":1}".to_vec();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&bad_model);
+        payload.extend_from_slice(&sample_eval_bytes(true));
+        bad_model_manifest.payload_sha256 = hex::encode(Sha256::digest(&payload));
+        bad_model_manifest.payload_size = payload.len() as u32;
+        bad_model_manifest.files[0].size = bad_model.len() as u32;
+        bad_model_manifest.files[0].sha256 = hex::encode(Sha256::digest(&bad_model));
+        let raw = encode_raw(&Manifest::Model(bad_model_manifest), &payload, &key1());
+        let parsed = Package::parse(&raw).unwrap();
+        let error = parsed.verify(&store).unwrap_err();
+        assert!(
+            matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains("model.json invalid")),
+            "unexpected error {error}"
+        );
+    }
+
+    #[test]
+    fn model_failing_and_mismatched_eval_rejected() {
+        let store = trust_store();
+        let model_bytes = sample_model_bytes();
+        let model_sha256 = hex::encode(Sha256::digest(&model_bytes));
+
+        // Failing report refused by the builder.
+        let failing_eval = sample_eval_bytes(false);
+        let error = build_model_package(
+            "fleet-server",
+            1,
+            "temp-ewma-baseline-v1",
+            1,
+            &model_bytes,
+            &failing_eval,
+            &key1(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains("did not pass")),
+            "unexpected error {error}"
+        );
+
+        // Failing report inside a correctly signed package rejected by verify.
+        let (manifest, payload) = model_payload_with_eval(&failing_eval);
+        let raw = encode_raw(&Manifest::Model(manifest), &payload, &key1());
+        let parsed = Package::parse(&raw).unwrap();
+        let error = parsed.verify(&store).unwrap_err();
+        assert!(
+            matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains("did not pass")),
+            "unexpected error {error}"
+        );
+        assert!(matches!(
+            parsed.verify_for(&store, PackageKind::Model, "fleet-server"),
+            Err(OtaError::InvalidModelPayload(_))
+        ));
+
+        // model_sha256, model_id, and model_version mismatches are rejected
+        // both by the builder and by verification.
+        let wrong_sha = "0".repeat(64);
+        let mut wrong_id = sample_eval_report(&model_sha256, true);
+        wrong_id.model_id = "other-model".to_string();
+        let mut wrong_version = sample_eval_report(&model_sha256, true);
+        wrong_version.model_version = 2;
+        let mut bad_schema = sample_eval_report(&model_sha256, true);
+        bad_schema.schema = 2;
+
+        let mismatched: Vec<(&str, Vec<u8>, &str)> = vec![
+            (
+                "model_sha256",
+                sample_eval_report(&wrong_sha, true)
+                    .to_canonical_bytes()
+                    .unwrap(),
+                "model_sha256",
+            ),
+            (
+                "model_id",
+                wrong_id.to_canonical_bytes().unwrap(),
+                "model_id",
+            ),
+            (
+                "model_version",
+                wrong_version.to_canonical_bytes().unwrap(),
+                "model_version",
+            ),
+            (
+                "schema",
+                serde_json::to_vec(&bad_schema).unwrap(),
+                "schema 2",
+            ),
+        ];
+        for (label, eval_bytes, needle) in mismatched {
+            let error = build_model_package(
+                "fleet-server",
+                1,
+                "temp-ewma-baseline-v1",
+                1,
+                &model_bytes,
+                &eval_bytes,
+                &key1(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains(needle)),
+                "{label}: unexpected builder error {error}"
+            );
+
+            let (manifest, payload) = model_payload_with_eval(&eval_bytes);
+            let raw = encode_raw(&Manifest::Model(manifest), &payload, &key1());
+            let parsed = Package::parse(&raw).unwrap();
+            let error = parsed.verify(&store).unwrap_err();
+            assert!(
+                matches!(error, OtaError::InvalidModelPayload(ref message) if message.contains(needle)),
+                "{label}: unexpected verify error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_builder_validates_inputs_and_is_deterministic() {
+        let model_bytes = sample_model_bytes();
+        let eval_bytes = sample_eval_bytes(true);
+
+        assert!(matches!(
+            build_model_package(
+                "fleet-server",
+                1,
+                "temp-ewma-baseline-v1",
+                1,
+                &[],
+                &eval_bytes,
+                &key1()
+            ),
+            Err(OtaError::InvalidModelPayload(ref message)) if message.contains("model.json is empty")
+        ));
+        assert!(matches!(
+            build_model_package(
+                "fleet-server",
+                1,
+                "temp-ewma-baseline-v1",
+                1,
+                &model_bytes,
+                &[],
+                &key1()
+            ),
+            Err(OtaError::InvalidModelPayload(ref message)) if message.contains("model-eval.json is empty")
+        ));
+        assert!(matches!(
+            build_model_package(
+                "fleet-server",
+                1,
+                "temp-ewma-baseline-v1",
+                1,
+                b"{",
+                &eval_bytes,
+                &key1()
+            ),
+            Err(OtaError::InvalidModelPayload(ref message)) if message.contains("model.json invalid")
+        ));
+        assert!(matches!(
+            build_model_package(
+                "fleet-server",
+                2,
+                "temp-ewma-baseline-v1",
+                1,
+                &model_bytes,
+                &eval_bytes,
+                &key1()
+            ),
+            Err(OtaError::InvalidField("version", ref message)) if message.contains("model_version 1")
+        ));
+        assert!(matches!(
+            build_model_package(
+                "Fleet-Server",
+                1,
+                "temp-ewma-baseline-v1",
+                1,
+                &model_bytes,
+                &eval_bytes,
+                &key1()
+            ),
+            Err(OtaError::InvalidField("target", _))
+        ));
+        assert!(matches!(
+            build_model_package("fleet-server", 1, "", 1, &model_bytes, &eval_bytes, &key1()),
+            Err(OtaError::InvalidField("label", _))
+        ));
+        assert!(matches!(
+            build_model_package(
+                "fleet-server",
+                1,
+                "temp-ewma-baseline-v1",
+                0,
+                &model_bytes,
+                &eval_bytes,
+                &key1()
+            ),
+            Err(OtaError::InvalidField("key_id", _))
+        ));
+
+        let first = sample_model_package().to_bytes().unwrap();
+        let second = sample_model_package().to_bytes().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(Package::parse(&first).unwrap().to_bytes().unwrap(), first);
+        assert_eq!(PackageKind::Model.as_str(), "model");
+        assert_eq!(PackageKind::Model.default_target(), MODEL_DEFAULT_TARGET);
+        assert_eq!(PackageKind::parse("model").unwrap(), PackageKind::Model);
+        assert_eq!(MODEL_FILES, [MODEL_FILE, MODEL_EVAL_FILE]);
     }
 }

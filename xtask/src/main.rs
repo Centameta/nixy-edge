@@ -30,6 +30,7 @@ const USAGE: &str = "usage: cargo xtask <circuit-check [output] | \
     device-build <device.yaml> --out <directory> | run-log-check <run.jsonl> | \
     slice [--clean] [--device <device.yaml>] [--run-id <id>] | \
     slice-report [run ID | --baseline <run directory>] | mcp | ota-package <args> | ota-image <args> | \
+    model-package <args> | \
     swap-sensor --sensor <model> [--i2c-address <0x..>] [--device <device.yaml>] | \
     swap-part --part <name> --value <value> [--tolerance <volts>] | \
     debug [--break <file:line>] [--print <expression>] [--stops <n>] [--seconds <n>] \
@@ -518,6 +519,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ["mcp"] => mcp::serve(&root),
         ["ota-package", args @ ..] => ota::package(args),
         ["ota-image", args @ ..] => ota::image(args),
+        ["model-package", args @ ..] => ota::model_package(args),
         ["slice", args @ ..] => {
             let reference = root.join(REFERENCE_DEVICE);
             let options = slice::Options::parse(args, &reference.to_string_lossy())

@@ -1860,10 +1860,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex_slice(&Sha256::digest(bytes))
 }
 
-fn ota_kind_from_package(kind: PackageKind) -> OtaKind {
+fn ota_kind_from_package(kind: PackageKind) -> Option<OtaKind> {
     match kind {
-        PackageKind::PiOs => OtaKind::PiOs,
-        PackageKind::Stm32Node => OtaKind::Stm32Node,
+        PackageKind::PiOs => Some(OtaKind::PiOs),
+        PackageKind::Stm32Node => Some(OtaKind::Stm32Node),
+        PackageKind::Model => None,
     }
 }
 
@@ -1919,11 +1920,17 @@ fn ota_http_error(status: StatusCode, error: &'static str, detail: impl Into<Str
 /// Builds the stored-package metadata from a verified package.
 fn package_meta_for_upload(package: &Package, bytes: &[u8]) -> Result<OtaPackageMeta, String> {
     let manifest = package.manifest();
+    let kind = ota_kind_from_package(manifest.kind()).ok_or_else(|| {
+        format!(
+            "package kind '{}' is not an OTA rollout package",
+            manifest.kind()
+        )
+    })?;
     let manifest_json = String::from_utf8(package.manifest_bytes().to_vec())
         .map_err(|_| "manifest is not valid UTF-8".to_string())?;
     Ok(OtaPackageMeta {
         sha256: sha256_hex(bytes),
-        kind: ota_kind_from_package(manifest.kind()),
+        kind,
         target: manifest.target().to_string(),
         version: manifest.version(),
         label: manifest.label().to_string(),
