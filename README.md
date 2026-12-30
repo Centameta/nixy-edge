@@ -141,3 +141,9 @@ xtask/                       Rust orchestration for cross-workspace checks
 - [Architecture and roadmap](docs/architecture.md): component boundaries, blueprint alignment, and milestone acceptance criteria.
 - [Deployment profiles](docs/deployment-profiles.md): field environments, sensor workloads, and safety, security, and qualification evidence.
 - [Architecture decision log](docs/decisions.md): why the layout and bench work this way, what we learned, and what to prove next.
+
+## License
+
+nixy-edge is licensed under the [Apache License 2.0](LICENSE). LabWired in
+`third_party/labwired`, and the LabWired files copied into
+`examples/playground`, keep their own MIT license and copyright notices.

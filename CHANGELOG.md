@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before.
+
 ### Added
 
 - `Dockerfile` and `scripts/try.sh`: try nixy-edge in one container (a sensor swap, a circuit part swap and the S1 slice with its eight checks), built from the flake's new `try` shell.
