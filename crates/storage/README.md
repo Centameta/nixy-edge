@@ -63,6 +63,13 @@ of `docs/m4-signed-ota.md` §4.5.1:
   an `in_progress` rollout returns `Err(RolloutError::DeviceBusy(device))`.
   Otherwise it inserts the rollout `in_progress` with every device row
   `pending` at its list index.
+- `Storage::resume_ota_rollout(id, now_ms)` puts a `paused` rollout back
+  `in_progress` and makes every device that is not `active` `pending` with the
+  detail `resumed`. Until such a device is offered the package, its `failed` or
+  `rolled_back` report is the old one and is ignored. It refuses with
+  `WrongState`, `DeviceBusy`, `DeviceOffline` or `UnknownRollout`.
+- `Storage::cancel_ota_rollout(id, now_ms)` ends an `in_progress` or `paused`
+  rollout as `cancelled`.
 - `Storage::record_ota_heartbeat(report, now_ms)` upserts `ota_devices` with
   `last_heartbeat_at_ms = now_ms` and `heartbeat_stale = 0`, updates the
   device's newest `in_progress` rollout row (`active` at the rollout version →
@@ -116,6 +123,9 @@ order, unique `advisory_id`, positive `model_version`, 64-character
 non-negative `score_milli_sigma`, `confidence` in `high`/`medium`/`low`,
 `routing` in `advisory`/`needs_human_inspection`, `detail`) and the
 `advisories_detected_at` index, advancing `PRAGMA user_version` to 5.
+
+`migrations/0006_rollout_cancel.sql` rebuilds the two rollout tables so that a
+rollout can be `cancelled`, advancing `PRAGMA user_version` to 6.
 
 ## Advisories and caps
 
