@@ -144,7 +144,7 @@ pub fn run(root: &Path, options: &Options) -> Result<Option<Value>, Box<dyn Erro
     };
 
     let mut node = Node(
-        Command::new(slice::debug_binary(root, "labwired-node"))
+        Command::new(root.join(slice::debug_binary("labwired-node")))
             .arg("--build")
             .arg(&build)
             .args(["--gdb", "0"])

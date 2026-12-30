@@ -385,10 +385,11 @@ pub fn run(root: &Path, options: &Options) -> Result<bool, Box<dyn Error>> {
     Ok(report.passed)
 }
 
-/// Where `cargo build` puts a program of this workspace.
-pub fn debug_binary(root: &Path, name: &str) -> PathBuf {
+/// Where `cargo build` puts a program of this workspace, seen from its root. The
+/// run log shows it, so it holds no path of this machine unless one is set.
+pub fn debug_binary(name: &str) -> PathBuf {
     let target = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
-    root.join(target).join("debug").join(name)
+    Path::new(&target).join("debug").join(name)
 }
 
 fn run_steps(
@@ -418,7 +419,7 @@ fn run_steps(
     )?;
     runner.program("build", ".", "cargo", &["build", "--locked", "--bins"])?;
     let trace = format!("{}/{BUS_TRACE}", runner.dir.display());
-    let node = debug_binary(runner.root, "labwired-node");
+    let node = debug_binary("labwired-node");
     let node = node
         .to_str()
         .ok_or_else(|| format!("{}: not UTF-8", node.display()))?;
