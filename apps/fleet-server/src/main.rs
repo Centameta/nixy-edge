@@ -4,6 +4,7 @@
 //! applied configs, and detects faults of the nodes given with `--device`.
 
 mod faults;
+mod settings;
 
 use axum::{
     Json, Router,
@@ -22,6 +23,7 @@ use faults::Watch;
 use node_faults::Fault;
 use ota::{Package, PackageKind, TrustStore};
 use serde::{Deserialize, Serialize};
+use settings::Settings;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -58,6 +60,8 @@ const DB_PATH_ENV: &str = "NIXY_DB_PATH";
 const DEVICE_FLAG: &str = "--device";
 /// How often to look for silent nodes.
 const SILENCE_CHECK: Duration = Duration::from_millis(100);
+/// How often to look for nodes that lost their settings.
+const SETTINGS_CHECK: Duration = Duration::from_secs(1);
 const DROP_FIRST_ACK_FLAG: &str = "--drop-first-ack";
 /// Environment variable that overrides the repository root for locating the dashboard.
 const NIXY_ROOT_ENV: &str = "NIXY_ROOT";
@@ -264,6 +268,8 @@ struct FleetState {
     backend: Backend,
     /// Nodes watched for faults; one writer at a time keeps their order.
     watches: Mutex<Vec<Watch>>,
+    /// Which nodes still run their settings; shared with [`ConfigState`].
+    settings: Arc<StdMutex<Settings>>,
     last_received: StdMutex<Option<Instant>>,
     drop_first_ack: bool,
     first_ack_dropped: AtomicBool,
@@ -299,6 +305,7 @@ impl FleetState {
         Self {
             backend,
             watches: Mutex::default(),
+            settings: Arc::default(),
             last_received: StdMutex::new(None),
             drop_first_ack,
             first_ack_dropped: AtomicBool::new(false),
@@ -320,7 +327,11 @@ impl FleetState {
     fn watch(mut self, mut nodes: Vec<Watch>, now_ms: i64) -> Result<Self, StorageError> {
         if let Backend::Sqlite(storage) = &self.backend {
             let storage = storage.lock().expect("storage mutex poisoned");
+            let applied = storage.applied_configs()?;
             for watch in &mut nodes {
+                if let Some(config) = applied.iter().find(|config| config.node == watch.node()) {
+                    watch.resume_interval(config.interval_ms);
+                }
                 if let Some((reading, received_at_ms)) = storage.last_reading(watch.node())? {
                     watch.resume(reading, received_at_ms, now_ms);
                 }
@@ -650,6 +661,11 @@ async fn handle_telemetry_query(
     };
     let received_at_ms = decode_received_at(received_at, readings.len());
     for (reading, received_at_ms) in readings.iter().zip(received_at_ms) {
+        state
+            .settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .heard(reading, received_at_ms, now_unix_ms());
         if let Err(error) = commit_and_log(state, *reading, received_at_ms, log).await {
             log(&format!("Storage ingest failed: {error}"));
             return QueryReply::StorageError;
@@ -705,6 +721,8 @@ struct ConfigState {
     desired: BTreeMap<[u8; 16], DesiredConfig>,
     /// Latest node-confirmed applied config per node, keyed by node ID.
     applied: BTreeMap<[u8; 16], AppliedConfig>,
+    /// Which nodes still run their applied config; shared with [`FleetState`].
+    settings: Arc<StdMutex<Settings>>,
     /// Test-only single-shot failure for the next desired config request.
     #[cfg(test)]
     request_fault: StdMutex<Option<StorageError>>,
@@ -716,6 +734,7 @@ impl ConfigState {
     fn load(
         publisher: ConfigPublisher,
         storage: Option<Arc<StdMutex<Storage>>>,
+        settings: Arc<StdMutex<Settings>>,
         log: Logger,
     ) -> Result<Self, StorageError> {
         let (desired, applied) = match &storage {
@@ -737,6 +756,7 @@ impl ConfigState {
                 .into_iter()
                 .map(|config| (config.node.0, config))
                 .collect(),
+            settings,
             #[cfg(test)]
             request_fault: StdMutex::new(None),
         })
@@ -748,6 +768,56 @@ impl ConfigState {
             applied.revision == config.revision.get()
                 && applied.interval_ms == config.interval_ms.get()
         })
+    }
+
+    /// Explains why a requested configuration is outside the accepted range.
+    fn check_limits(&self, config: &ReportingConfig) -> Result<(), String> {
+        let node = &config.node.0;
+        let desired = self.desired.get(node).map_or(0, |config| config.revision);
+        let applied = self.applied.get(node).map_or(0, |config| config.revision);
+        settings::check_limits(desired.max(applied), config.revision, config.interval_ms)
+    }
+
+    /// The newest settings of every node that must be sent them again now.
+    fn take_due(&self, now_ms: i64) -> Vec<ReportingConfig> {
+        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        let desired = self
+            .desired
+            .values()
+            .filter(|desired| {
+                self.applied
+                    .get(&desired.node.0)
+                    .is_none_or(|applied| applied.revision <= desired.revision)
+            })
+            .map(|desired| {
+                let pending = self
+                    .applied
+                    .get(&desired.node.0)
+                    .is_none_or(|applied| applied.revision < desired.revision);
+                (
+                    ConfigPayload::from(desired),
+                    pending,
+                    desired.requested_at_ms,
+                )
+            });
+        let applied = self
+            .applied
+            .values()
+            .filter(|applied| {
+                self.desired
+                    .get(&applied.node.0)
+                    .is_none_or(|desired| desired.revision < applied.revision)
+            })
+            .map(|applied| (ConfigPayload::from(applied), false, applied.applied_at_ms));
+        desired
+            .chain(applied)
+            .filter_map(|(payload, pending, since_ms)| {
+                let config = payload.into_reporting_config().ok()?;
+                settings
+                    .take_due(&config, pending, since_ms, now_ms)
+                    .then_some(config)
+            })
+            .collect()
     }
 
     /// Requests a desired configuration with the §4.6 compare-and-swap rules.
@@ -955,6 +1025,9 @@ async fn post_config(
         .into_reporting_config()
         .map_err(|message| (StatusCode::BAD_REQUEST, message.to_string()))?;
     let mut state = config.lock().await;
+    state
+        .check_limits(&desired)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let result = state
         .request_desired(
             desired.node,
@@ -1014,9 +1087,11 @@ async fn post_config(
 
 async fn configs(State(config): State<SharedConfig>) -> impl axum::response::IntoResponse {
     let state = config.lock().await;
+    let settings = state.settings.lock().expect("settings mutex poisoned");
     let applied = state
         .applied
         .values()
+        .filter(|config| !settings.is_lost(&config.node.0))
         .map(ConfigPayload::from)
         .collect::<Vec<_>>();
     ([(CACHE_CONTROL.as_str(), "no-store")], Json(applied))
@@ -1055,6 +1130,11 @@ async fn handle_applied_config(
         if new { "new" } else { "duplicate" },
     ));
     if config.applied_matches(&applied) {
+        config
+            .settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .confirmed(applied.node, now_unix_ms());
         fleet.note_applied(&applied, now_unix_ms()).await;
     }
     Ok(new)
@@ -1082,6 +1162,33 @@ async fn ingest_applied(
                 sample.key_expr()
             ),
         }
+    }
+}
+
+/// Publishes the settings again to every node that lost or missed them.
+async fn send_due_settings(config: &ConfigState, now_ms: i64) {
+    for due in config.take_due(now_ms) {
+        let mut buffer = [0; 64];
+        let sent = match encode(&Message::DesiredConfig(due), &mut buffer) {
+            Ok(bytes) => config.publisher.put(bytes).await,
+            Err(error) => Err(error.to_string()),
+        };
+        let node = encode_hex(&due.node.0);
+        (config.log)(&match sent {
+            Ok(()) => format!(
+                "Sent desired config again node={node} revision={} interval_ms={}",
+                due.revision, due.interval_ms
+            ),
+            Err(error) => format!("Sending desired config again failed node={node}: {error}"),
+        });
+    }
+}
+
+async fn watch_settings(config: SharedConfig) {
+    let mut ticks = tokio::time::interval(SETTINGS_CHECK);
+    loop {
+        ticks.tick().await;
+        send_due_settings(&*config.lock().await, now_unix_ms()).await;
     }
 }
 
@@ -1230,8 +1337,17 @@ fn validate_gateway_config_request(
             "interval_ms must be greater than zero".to_string(),
         ));
     };
+    let node = NodeId(node_bytes);
+    let limits = state.check_limits(&ReportingConfig {
+        node,
+        revision,
+        interval_ms,
+    });
+    if let Err(detail) = limits {
+        return Err(gateway_config_invalid(state, Some(&request), detail));
+    }
     Ok(ValidatedGatewayConfig {
-        node: NodeId(node_bytes),
+        node,
         base_revision: request.base_revision,
         revision,
         interval_ms,
@@ -2756,6 +2872,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let config = ConfigState::load(
         ConfigPublisher::Zenoh(config_publisher),
         state.storage(),
+        Arc::clone(&state.settings),
         Arc::clone(&log),
     )?;
     let config = Arc::new(Mutex::new(config));
@@ -2780,6 +2897,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         result = serve_config_queries(&session, Arc::clone(&config), &log) => result,
         result = serve_ota_queries(&session, Arc::clone(&ota)) => result,
         () = watch_silence(Arc::clone(&state), &log) => Ok(()),
+        () = watch_settings(Arc::clone(&config)) => Ok(()),
         () = sweep_heartbeats(Arc::clone(&ota)) => Ok(()),
         result = async { axum::serve(listener, app).await } => Ok(result?),
     }
@@ -2788,6 +2906,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_faults::RecordNumber;
     use wire_protocol::{RecordId, VERSION_V2, WireError, decode_v2};
 
     #[test]
@@ -3643,7 +3762,8 @@ mod tests {
 
     fn memory_config_state(log: Logger) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
         let (publisher, published) = recording_publisher();
-        let state = ConfigState::load(publisher, None, log).expect("memory config state loads");
+        let state = ConfigState::load(publisher, None, Arc::default(), log)
+            .expect("memory config state loads");
         (Arc::new(Mutex::new(state)), published)
     }
 
@@ -3653,8 +3773,8 @@ mod tests {
     ) -> (SharedConfig, Arc<StdMutex<Vec<Vec<u8>>>>) {
         let storage = Arc::new(StdMutex::new(Storage::open(path).expect("storage opens")));
         let (publisher, published) = recording_publisher();
-        let state =
-            ConfigState::load(publisher, Some(storage), log).expect("sqlite config state loads");
+        let state = ConfigState::load(publisher, Some(storage), Arc::default(), log)
+            .expect("sqlite config state loads");
         (Arc::new(Mutex::new(state)), published)
     }
 
@@ -4008,10 +4128,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restarted_node_gets_its_settings_again() {
+        use axum::response::IntoResponse;
+
+        async fn listed(config: &SharedConfig) -> Vec<ConfigPayload> {
+            let response = configs(State(Arc::clone(config))).await.into_response();
+            serde_json::from_str(&response_body(response).await.1).unwrap()
+        }
+
+        let (log, lines) = recording_logger();
+        let (config, published) = memory_config_state(Arc::clone(&log));
+        let mut fleet = FleetState::memory(false);
+        fleet.settings = Arc::clone(&config.lock().await.settings);
+        let settings = Arc::clone(&fleet.settings);
+        let boot = |prefix| Reading {
+            node: NodeId([1; 16]),
+            record: RecordNumber {
+                prefix,
+                sequence: 1,
+            }
+            .into(),
+            temperature_centi_c: 2250,
+        };
+
+        let _ = post_config(State(Arc::clone(&config)), Json(config_payload(1, 1, 200)))
+            .await
+            .expect("revision 1 is accepted");
+        handle_telemetry_query(&fleet, &telemetry_frame(boot(1)), None, &log).await;
+        handle_applied_config(
+            &mut *config.lock().await,
+            &fleet,
+            reporting(1, 1, 200),
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed(&config).await, [config_payload(1, 1, 200)]);
+
+        let later = now_unix_ms() + 60_000;
+        settings.lock().unwrap().heard(&boot(2), later, later);
+        assert!(listed(&config).await.is_empty());
+
+        send_due_settings(&*config.lock().await, later + 1).await;
+        send_due_settings(&*config.lock().await, later + 2).await;
+        {
+            let published = published.lock().unwrap();
+            assert_eq!(published.len(), 2);
+            assert_eq!(
+                decode(&published[1]).unwrap(),
+                Message::DesiredConfig(reporting(1, 1, 200))
+            );
+        }
+        assert_eq!(
+            lines.lock().unwrap().last().unwrap(),
+            &format!(
+                "Sent desired config again node={} revision=1 interval_ms=200",
+                hex(1)
+            )
+        );
+
+        handle_applied_config(
+            &mut *config.lock().await,
+            &fleet,
+            reporting(1, 1, 200),
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed(&config).await, [config_payload(1, 1, 200)]);
+    }
+
+    #[tokio::test]
+    async fn settings_out_of_range_change_nothing() {
+        let (log, _lines) = recording_logger();
+        let (config, published) = memory_config_state(log);
+        for (revision, interval_ms) in [(1, 1), (1, u32::MAX), (u32::MAX, 1_000)] {
+            let (status, _) = post_config(
+                State(Arc::clone(&config)),
+                Json(config_payload(1, revision, interval_ms)),
+            )
+            .await
+            .expect_err("out of range");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let request = serde_json::json!({
+                "schema": 1, "node": vec![1; 16], "base_revision": 0,
+                "revision": revision, "interval_ms": interval_ms,
+            });
+            let reply =
+                process_gateway_config_request(&config, request.to_string().as_bytes()).await;
+            assert_eq!(reply.outcome, GatewayConfigOutcome::Invalid);
+        }
+        assert!(published.lock().unwrap().is_empty());
+        assert!(config.lock().await.desired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_server_judges_a_node_by_its_confirmed_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let mut storage = Storage::open(&path).unwrap();
+        storage
+            .record_applied(NodeId([2; 16]), 1, 5_000, 0)
+            .unwrap();
+        let (log, _lines) = recording_logger();
+        let fleet = FleetState::sqlite(storage, false)
+            .watch(read_watches(&[device_path()]).unwrap(), 0)
+            .unwrap();
+        send(&fleet, 1, 2250, &log).await;
+        send(&fleet, 6, 2250, &log).await;
+        assert_eq!(fault_kinds(&fleet).await, ["dropped"]);
+    }
+
+    #[tokio::test]
     async fn memory_config_state_matches_storage_request_rules() {
         let (log, _lines) = recording_logger();
         let (publisher, published) = recording_publisher();
-        let mut state = ConfigState::load(publisher, None, log).unwrap();
+        let mut state = ConfigState::load(publisher, None, Arc::default(), log).unwrap();
         let node = NodeId([1; 16]);
 
         let mismatch = state.request_desired(node, Some(1), 2, 200).await.unwrap();

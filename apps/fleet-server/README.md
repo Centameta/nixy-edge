@@ -41,7 +41,7 @@ last confirmed, or else the one in the description:
 | Kind | Rule |
 | --- | --- |
 | `dropped` | Sequence numbers are missing. One fault covers a run of missing readings. |
-| `delayed` | A reading follows the previous one after more than 1.5 intervals. |
+| `delayed` | A reading follows the previous one after more than 1.95 intervals. |
 | `out_of_range` | The value is outside `sensor.valid_range`. |
 | `silent` | Nothing arrives for more than 3 intervals. It replaces `dropped` and `delayed` for the same gap. |
 
@@ -53,8 +53,9 @@ next to the readings.
 
 Limits: a node that has never reported is not silent. An uplink outage longer
 than 3 intervals also counts as silence, because the server cannot tell the
-two apart. A confirmed interval is held in memory, so after a server restart
-the description's interval applies until the node confirms a new one.
+two apart. With `--db`, the interval that the node confirmed is kept across a
+server restart. When a node restarts, it is judged by the description's
+interval until it confirms its settings again.
 
 ## Reporting configuration
 
@@ -69,8 +70,18 @@ the same state is kept in memory with the same rules.
   `{"node":[16 bytes],"revision":n,"interval_ms":m}` (the existing shape).
   `GET /config/desired` returns the desired configs in the same shape. Both
   send `Cache-Control: no-store`.
-- `POST /config` takes the same JSON object and rejects zero `revision` or
-  `interval_ms` with `400`. It is monotonic and durable: a post is accepted
+- A node keeps its settings in memory only. When the boot prefix in its record
+  IDs shows that it restarted, `GET /config` leaves it out until it confirms
+  its settings again. The server publishes the newest settings again when a
+  node restarted, when it never confirmed them, and up to three times for a
+  node that was already running when the server started. The first repeat waits
+  5 s after the request, each later wait doubles up to 5 minutes, and a node
+  that sends nothing gets none. Each repeat logs
+  `Sent desired config again node=<32 hex> revision=<n> interval_ms=<m>`.
+- `POST /config` takes the same JSON object and rejects with `400` a zero
+  `revision`, an `interval_ms` outside 10 to 86400000 (one day), and a
+  `revision` more than 1000000 above the current one, because a node refuses
+  every later revision that is not higher. It is monotonic and durable: a post is accepted
   only when `revision` is greater than both the stored desired and applied
   revisions. An accepted post persists the desired config, publishes a v1
   `DesiredConfig` on `bench/nodes/config`, and returns the submitted payload.
@@ -99,7 +110,8 @@ the same state is kept in memory with the same rules.
     Nothing is stored or published; the reply carries the current
     desired/applied snapshots.
   - `invalid`: unparseable JSON, an unsupported `schema`, a `node` that is
-    not 16 bytes, or zero `revision`/`interval_ms`. `desired` and `applied`
+    not 16 bytes, or a `revision` or `interval_ms` outside the limits of
+    `POST /config`. `desired` and `applied`
     are null.
   - `error`: storage or publish failure; `desired` and `applied` carry the
     last known snapshot and the phone leaves the request pending and retries.
