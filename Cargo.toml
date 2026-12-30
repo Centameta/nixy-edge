@@ -34,7 +34,7 @@ zenoh = { version = "1.10.2", default-features = false, features = ["transport_t
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/Centameta/nixy-edge"
 
 [workspace.lints.rust]
