@@ -2529,6 +2529,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "inference"
+version = "0.2.0"
+dependencies = [
+ "features",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
