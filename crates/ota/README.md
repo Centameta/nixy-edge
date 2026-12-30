@@ -6,9 +6,10 @@ version rules) and §7.
 
 ## What it provides
 
-* **Build** — `build_pi_os_package` (files + `health_check.argv`) and
-  `build_stm32_node_package` (raw MCU image) compute hashes/sizes, build the
-  schema-1 manifest, validate everything, and sign the container.
+* **Build** — `build_pi_os_package` (files + `health_check.argv`),
+  `build_stm32_node_package` (raw MCU image), and `build_model_package`
+  (exact `model.json` + `model-eval.json` bytes) compute hashes/sizes, build
+  the schema-1 manifest, validate everything, and sign the container.
 * **Parse** — `Package::parse` / `Package::parse_with_limit` split a
   `NIXYOTA1` container into manifest, payload, and signature, enforcing the
   header bounds and exact total length before copying.
@@ -16,9 +17,11 @@ version rules) and §7.
   selects the trusted key by the manifest `key_id`, verifies the container
   Ed25519 signature over `b"nixy-edge-ota-package-v1\0" || manifest_bytes`,
   then checks payload size/SHA-256, `pi-os` file sizes/hashes and
-  `health_check.argv`, or `stm32-node` `image_sha512`/`image_signature`.
-  `Package::verify_for` additionally enforces the device's exact kind and
-  target.
+  `health_check.argv`, `stm32-node` `image_sha512`/`image_signature`, or the
+  `model` two-file hashes and `model.json`/`model-eval.json` consistency
+  rules. `Package::verify_for` additionally enforces the device's exact kind
+  and target; `Package::model_files()` returns the verified `model.json` and
+  `model-eval.json` slices.
 * **Version rules** — `decide_version` implements the §4.2.4 ordered decision
   (`AlreadyInstalled`, `FailedUnchanged`, `Downgrade`, `VersionConflict`,
   `Accept`) over active/previous/failed `VersionRecord`s.
@@ -57,8 +60,8 @@ Common fields (all required; unknown fields are rejected):
 | Field | Type | Rule |
 | --- | --- | --- |
 | `schema` | integer | Must be `1`; unknown schemas rejected. |
-| `kind` | string | `"pi-os"` or `"stm32-node"`. |
-| `target` | string | 1..=64 chars `[a-z0-9-]`; `pi-os` uses `"pi-gateway"`, `stm32-node` uses `"stm32f103rb"`. Device compares exact string. |
+| `kind` | string | `"pi-os"`, `"stm32-node"`, or `"model"`. |
+| `target` | string | 1..=64 chars `[a-z0-9-]`; `pi-os` uses `"pi-gateway"`, `stm32-node` uses `"stm32f103rb"`, `model` defaults to `"fleet-server"` (`"pi-gateway"` reserved for edge inference). Device compares exact string. |
 | `version` | integer | `u32`, `> 0`; monotonic release number. |
 | `label` | string | 1..=64 printable ASCII chars (no control characters), e.g. `"0.3.0"`. |
 | `key_id` | integer | `u32`, `> 0`; selects the trusted key. |
@@ -116,6 +119,55 @@ Example:
 }
 ```
 
+### `model` (M5-5, `docs/m5-scale-analytics.md` §4.5)
+
+| Field | Rule |
+| --- | --- |
+| `model_id` | 1..=64 chars `[a-z0-9-]`; must equal `model.json`'s `model_id`. |
+| `algorithm` | 1..=64 chars `[a-z0-9_-]`; must equal `model.json`'s `algorithm` (`"ewma_control"`). |
+| `feature_schema` | `crates/inference` `FeatureSchema` object; must equal `model.json`'s `feature_schema` and pass its schema-1 validation. |
+| `files` | Exactly two entries in fixed order: `model.json` then `model-eval.json`, each mode `0644` (`420`), non-empty, with `size` and `sha256`. Concatenated sizes equal `payload_size`; paths are fixed (no traversal or extra files). |
+
+The payload is the concatenation `model.json` followed by `model-eval.json`
+(`payload_size` and `payload_sha256` cover the concatenation). `version` must
+equal `model.json`'s `model_version`. `model.json` is parsed with
+`crates/inference::ModelArtifact` (schema 1, valid algorithm/feature schema/
+parameters/training) and `model-eval.json` with
+`crates/inference::EvaluationReport`: it must be schema 1, `passed: true`, and
+`validate_for_model` must confirm the same `model_id`, `model_version`, and
+`model_sha256` (SHA-256 of the exact `model.json` bytes). Default target is
+`fleet-server`; `pi-gateway` is a valid target for the hardware-gated edge
+decision.
+
+Example:
+
+```json
+{
+  "schema": 1,
+  "kind": "model",
+  "target": "fleet-server",
+  "version": 1,
+  "label": "temp-ewma-baseline-v1",
+  "key_id": 1,
+  "payload_sha256": "2cead79b5f6367b3bd6fd97be41a5422faf98d138ba50ea592803a4b2cf5fbac",
+  "payload_size": 1273,
+  "model_id": "temp-ewma-baseline",
+  "algorithm": "ewma_control",
+  "feature_schema": { "schema": 1, "quantity": "temperature", "unit": "celsius", "input": "temperature_centi_c", "alpha_num": 1, "alpha_den": 4, "warmup_readings": 4 },
+  "files": [
+    { "path": "model.json", "size": 630, "sha256": "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d", "mode": 420 },
+    { "path": "model-eval.json", "size": 643, "sha256": "a77a246eeb681c0e4a203d51afaaaa7ab372b91b088909f2eb4676901c9e5bbd", "mode": 420 }
+  ]
+}
+```
+
+`Package::model_files()` returns `OtaResult<(&[u8], &[u8])>` — the verified
+`model.json` and `model-eval.json` slices — after re-checking both slices
+against the manifest `files` sizes and SHA-256 hashes. Call
+`verify_for(&store, PackageKind::Model, "fleet-server")` first to authenticate
+the manifest and container signature; `fleet-server` then parses the two
+slices with `crates/inference`.
+
 ## Trust store (§4.2.3)
 
 `TrustStore::from_json_bytes` parses the `--trusted-keys` JSON array of
@@ -143,7 +195,11 @@ a 32-byte Ed25519 verifying key. An unknown manifest `key_id` is rejected with
 4. Payload size and SHA-256, then kind-specific checks: `pi-os` per-file
    slices in payload order (size + SHA-256) and `health_check.argv[0]`
    presence; `stm32-node` `image_sha512` and `image_signature` over the
-   SHA-512 digest.
+   SHA-512 digest; `model` fixed two-file slices (`model.json`,
+   `model-eval.json`, sizes + SHA-256), `model.json` parse/validation,
+   manifest `model_id`/`algorithm`/`feature_schema`/`version` equality, and
+   `model-eval.json` schema 1, `passed: true`, and `model_id`/`model_version`/
+   `model_sha256` consistency (`InvalidModelPayload` on failure).
 5. `verify_for` compares the manifest `kind` and `target` to the device's
    expected values (`WrongKind` / `WrongTarget`).
 
@@ -168,9 +224,10 @@ of the MCU image bytes, matching Embassy Boot 0.7's `ed25519-dalek`
 `verify_and_mark_updated` convention (`hash::<Sha512>(update_len, ...)` then
 `public_key.verify(&message, &signature)`).
 
-## Signing CLI (`cargo xtask ota-package` / `ota-image`)
+## Signing CLI (`cargo xtask ota-package` / `ota-image` / `model-package`)
 
-M4-2 adds two `xtask` subcommands that wrap the builders above:
+M4-2 adds two `xtask` subcommands that wrap the builders above; M5-5 adds
+`model-package`:
 
 ```sh
 # pi-os package from a payload directory
@@ -182,6 +239,11 @@ cargo xtask ota-package --kind pi-os --target pi-gateway --version <n> \
 # stm32-node package from a raw MCU image
 cargo xtask ota-image --image <bin> --version <n> --label <label> \
   --target stm32f103rb --key-file <seed> --key-id <k> --out <file>
+
+# model package from exact model.json + model-eval.json bytes
+cargo xtask model-package --model <model.json> --eval <model-eval.json> \
+  [--target fleet-server] --version <n> --label <label> \
+  --key-file <seed> --key-id <k> --out <file>
 ```
 
 * `--key-file` is read as **raw bytes** and must be exactly 32 bytes (an
@@ -194,6 +256,11 @@ cargo xtask ota-image --image <bin> --version <n> --label <label> \
   each `--health-arg` is appended to `health_check.argv`.
 * `--version` and `--key-id` must be `> 0`; `--target` and `--label` follow the
   schema-1 rules in §4.2.2. `ota-package` accepts only `--kind pi-os`.
+* `model-package` defaults `--target` to `fleet-server`, requires both
+  `--model` and `--eval` files, and refuses a missing, malformed, failing
+  (`passed: false`), or mismatched evaluation report (wrong `model_sha256`,
+  `model_id`, or `model_version`), or a `--version` that differs from
+  `model.json`'s `model_version`.
 * Output is deterministic: identical inputs produce identical package bytes
   and signature, so re-running the CLI regenerates committed fixtures exactly.
 
@@ -252,16 +319,59 @@ directories/health scripts, and pins each fixture's golden SHA-256.
 `xtask/tests/ota_cli.rs` regenerates every committed fixture byte for byte
 through the CLI, rejects non-32-byte seeds, and rejects invalid CLI inputs.
 
+## Model fixtures (`bench/fixtures/analytics/model-v1*.nixyota`)
+
+M5-5 commits signed `model` packages built from the golden `model.json`,
+`model-eval-v1.json`, and `model-eval-fail-v1.json` fixtures with the same
+test-only seed and trusted keys:
+
+| Fixture | Target | Version | Label | Key | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `model-v1.nixyota` | `fleet-server` | 1 | `temp-ewma-baseline-v1` | 1 | valid `model.json` + `model-eval-v1.json` |
+| `model-v1-tampered.nixyota` | `fleet-server` | 1 | `temp-ewma-baseline-v1` | 1 | last payload byte flipped, signature unchanged → `PayloadHashMismatch` |
+| `model-v1-bad-eval.nixyota` | `fleet-server` | 1 | `temp-ewma-baseline-v1` | 1 | signed with the failing `model-eval-fail-v1.json` → `InvalidModelPayload` (did not pass) |
+| `model-v1-wrong-target.nixyota` | `pi-gateway` | 1 | `temp-ewma-baseline-v1` | 1 | valid package for the wrong target → `WrongTarget` for `fleet-server` |
+
+Regeneration:
+
+```sh
+A=bench/fixtures/analytics
+F=bench/fixtures/ota
+cargo xtask model-package --model $A/model-v1.json --eval $A/model-eval-v1.json \
+  --version 1 --label temp-ewma-baseline-v1 --key-file $F/test-seed.txt --key-id 1 \
+  --out $A/model-v1.nixyota
+cargo xtask model-package --model $A/model-v1.json --eval $A/model-eval-v1.json \
+  --target pi-gateway --version 1 --label temp-ewma-baseline-v1 \
+  --key-file $F/test-seed.txt --key-id 1 --out $A/model-v1-wrong-target.nixyota
+```
+
+`model-v1-tampered.nixyota` is `model-v1.nixyota` with the last payload byte
+XOR `0x01` and the signature unchanged. `model-v1-bad-eval.nixyota` is a
+correctly signed package over `model.json` + `model-eval-fail-v1.json`
+(`xtask model-package` refuses to build it; `tests/model_fixtures.rs`
+reconstructs and checks it byte for byte).
+
+`crates/ota/tests/model_fixtures.rs` verifies the committed fixtures with
+`test-trusted-keys.json`, checks `model_files()` slices against the golden
+analytics JSON, asserts tampered/bad-eval/wrong-target rejection, and pins
+each fixture's golden SHA-256. `xtask/tests/model_cli.rs` regenerates the
+valid and wrong-target fixtures byte for byte through the CLI, checks the
+default `fleet-server` target, and rejects missing/failing/mismatched eval
+reports and invalid inputs.
+
 ## Determinism
 
 Manifest JSON is serialized in the fixed schema-1 field order, Ed25519 signing
 is deterministic, and `golden_package_bytes` asserts exact byte vectors for a
 fixed `pi-os` package and a fixed `stm32-node` package (test-only seed
-`nixy-edge-test-only-seed-0000001`, never valid for a field deployment).
+`nixy-edge-test-only-seed-0000001`, never valid for a field deployment). The
+model fixtures pin golden SHA-256 values and rebuild byte for byte.
 
 ## Dependencies
 
 * `ed25519-dalek 2.2.0` (`default-features = false`, features `["digest"]`)
+* `inference` (path dependency, `crates/inference`) for `ModelArtifact`,
+  `EvaluationReport`, and `FeatureSchema` validation
 * `sha2 0.10`, `serde 1`, `serde_json 1`, `hex 0.4`, `thiserror 1`
 
 All licenses (BSD-3-Clause / Apache-2.0 / MIT) are allowed by `deny.toml`.

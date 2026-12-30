@@ -1,11 +1,14 @@
-//! `ota-package` and `ota-image`: build signed `NIXYOTA1` packages.
+//! `ota-package`, `ota-image`, and `model-package`: build signed `NIXYOTA1`
+//! packages.
 //!
 //! `ota-package` walks a `pi-os` payload directory, turns each file into a
 //! manifest `files` entry in sorted path order, and signs the package with the
 //! 32-byte Ed25519 seed from `--key-file` (§4.2, §7 M4-2). `ota-image` wraps a
 //! raw STM32 image as an `stm32-node` package, adding `image_sha512` and
-//! `image_signature`. Both commands are deterministic: the same inputs produce
-//! the same bytes and signature.
+//! `image_signature`. `model-package` signs a `model` package from exact
+//! `model.json` and `model-eval.json` bytes, refusing a missing, failing, or
+//! mismatched evaluation report (§4.5, §7 M5-5). All commands are
+//! deterministic: the same inputs produce the same bytes and signature.
 
 use std::{
     collections::BTreeMap,
@@ -17,8 +20,8 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use ota::{
-    HealthCheck, MODE_0644, MODE_0755, Package, PiOsFile, build_pi_os_package,
-    build_stm32_node_package,
+    HealthCheck, MODE_0644, MODE_0755, MODEL_DEFAULT_TARGET, Package, PiOsFile,
+    build_model_package, build_pi_os_package, build_stm32_node_package,
 };
 
 /// Length in bytes of the raw Ed25519 seed read from `--key-file` (§4.2.3).
@@ -32,6 +35,11 @@ pub const PACKAGE_USAGE: &str = "usage: cargo xtask ota-package --kind pi-os --t
 /// Usage for `cargo xtask ota-image`.
 pub const IMAGE_USAGE: &str = "usage: cargo xtask ota-image --image <bin> --version <n> \
     --label <label> --target <target> --key-file <32-byte seed> --key-id <k> --out <file>";
+
+/// Usage for `cargo xtask model-package`.
+pub const MODEL_PACKAGE_USAGE: &str = "usage: cargo xtask model-package --model <model.json> \
+    --eval <model-eval.json> [--target fleet-server] --version <n> --label <label> \
+    --key-file <32-byte seed> --key-id <k> --out <file>";
 
 /// Options for `cargo xtask ota-package`.
 #[derive(Debug, PartialEq, Eq)]
@@ -200,6 +208,83 @@ impl ImageOptions {
     }
 }
 
+/// Options for `cargo xtask model-package`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModelOptions {
+    /// Exact `model.json` artifact file.
+    pub model: PathBuf,
+    /// Exact `model-eval.json` evaluation report file.
+    pub eval: PathBuf,
+    /// Device target string (`fleet-server` by default).
+    pub target: String,
+    /// Monotonic release number; must equal `model_version`.
+    pub version: u32,
+    /// Printable ASCII label.
+    pub label: String,
+    /// File holding the raw 32-byte Ed25519 seed.
+    pub key_file: PathBuf,
+    /// Trusted key id selecting the verifying key.
+    pub key_id: u32,
+    /// Output package path.
+    pub out: PathBuf,
+}
+
+impl ModelOptions {
+    /// Parse the arguments after `model-package`.
+    pub fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut model = None;
+        let mut eval = None;
+        let mut target = None;
+        let mut version = None;
+        let mut label = None;
+        let mut key_file = None;
+        let mut key_id = None;
+        let mut out = None;
+        let mut args = args.iter();
+        while let Some(&arg) = args.next() {
+            match arg {
+                "--model" => {
+                    set_once(&mut model, PathBuf::from(next_value(&mut args, arg)?), arg)?;
+                }
+                "--eval" => {
+                    set_once(&mut eval, PathBuf::from(next_value(&mut args, arg)?), arg)?;
+                }
+                "--target" => set_once(&mut target, next_value(&mut args, arg)?, arg)?,
+                "--version" => {
+                    let text = next_value(&mut args, arg)?;
+                    set_once(&mut version, parse_positive_u32(text, arg)?, arg)?;
+                }
+                "--label" => set_once(&mut label, next_value(&mut args, arg)?, arg)?,
+                "--key-file" => {
+                    set_once(
+                        &mut key_file,
+                        PathBuf::from(next_value(&mut args, arg)?),
+                        arg,
+                    )?;
+                }
+                "--key-id" => {
+                    let text = next_value(&mut args, arg)?;
+                    set_once(&mut key_id, parse_positive_u32(text, arg)?, arg)?;
+                }
+                "--out" => {
+                    set_once(&mut out, PathBuf::from(next_value(&mut args, arg)?), arg)?;
+                }
+                _ => return Err(format!("unknown model-package argument {arg:?}")),
+            }
+        }
+        Ok(Self {
+            model: required(model, "--model")?,
+            eval: required(eval, "--eval")?,
+            target: target.unwrap_or(MODEL_DEFAULT_TARGET).to_string(),
+            version: required(version, "--version")?,
+            label: required(label, "--label")?.to_string(),
+            key_file: required(key_file, "--key-file")?,
+            key_id: required(key_id, "--key-id")?,
+            out: required(out, "--out")?,
+        })
+    }
+}
+
 /// Build a signed `pi-os` package from a payload directory.
 pub fn package(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let options =
@@ -240,6 +325,28 @@ pub fn image(args: &[&str]) -> Result<(), Box<dyn Error>> {
         &signing_key,
     )?;
     write_package("ota-image", &options.out, &package)
+}
+
+/// Build a signed `model` package from exact `model.json` and `model-eval.json`
+/// bytes, refusing a missing, failing, or mismatched evaluation report.
+pub fn model_package(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let options =
+        ModelOptions::parse(args).map_err(|error| format!("{error}\n{MODEL_PACKAGE_USAGE}"))?;
+    let signing_key = read_seed(&options.key_file)?;
+    let model_json = fs::read(&options.model)
+        .map_err(|error| format!("cannot read model {}: {error}", options.model.display()))?;
+    let eval_json = fs::read(&options.eval)
+        .map_err(|error| format!("cannot read eval {}: {error}", options.eval.display()))?;
+    let package = build_model_package(
+        &options.target,
+        options.version,
+        &options.label,
+        options.key_id,
+        &model_json,
+        &eval_json,
+        &signing_key,
+    )?;
+    write_package("model-package", &options.out, &package)
 }
 
 fn next_value<'a>(args: &mut std::slice::Iter<'_, &'a str>, flag: &str) -> Result<&'a str, String> {
@@ -651,5 +758,127 @@ mod tests {
                 .to_string()
                 .contains("symlink")
         );
+    }
+
+    #[test]
+    fn parses_model_options_with_default_target() {
+        let options = ModelOptions::parse(&[
+            "--model",
+            "model.json",
+            "--eval",
+            "model-eval.json",
+            "--version",
+            "1",
+            "--label",
+            "temp-ewma-baseline-v1",
+            "--key-file",
+            "seed.txt",
+            "--key-id",
+            "1",
+            "--out",
+            "out.nixyota",
+        ])
+        .unwrap();
+        assert_eq!(options.model, PathBuf::from("model.json"));
+        assert_eq!(options.eval, PathBuf::from("model-eval.json"));
+        assert_eq!(options.target, "fleet-server");
+        assert_eq!(options.version, 1);
+        assert_eq!(options.label, "temp-ewma-baseline-v1");
+        assert_eq!(options.key_file, PathBuf::from("seed.txt"));
+        assert_eq!(options.key_id, 1);
+        assert_eq!(options.out, PathBuf::from("out.nixyota"));
+
+        let options = ModelOptions::parse(&[
+            "--model",
+            "model.json",
+            "--eval",
+            "model-eval.json",
+            "--target",
+            "pi-gateway",
+            "--version",
+            "2",
+            "--label",
+            "temp-ewma-baseline-v2",
+            "--key-file",
+            "seed.txt",
+            "--key-id",
+            "2",
+            "--out",
+            "out.nixyota",
+        ])
+        .unwrap();
+        assert_eq!(options.target, "pi-gateway");
+        assert_eq!(options.version, 2);
+        assert_eq!(options.key_id, 2);
+    }
+
+    #[test]
+    fn rejects_bad_model_options() {
+        let base = [
+            "--model",
+            "model.json",
+            "--eval",
+            "model-eval.json",
+            "--version",
+            "1",
+            "--label",
+            "temp-ewma-baseline-v1",
+            "--key-file",
+            "seed.txt",
+            "--key-id",
+            "1",
+            "--out",
+            "out.nixyota",
+        ];
+
+        assert!(ModelOptions::parse(&base[..base.len() - 2]).is_err());
+        let eval_index = base.iter().position(|arg| *arg == "--eval").unwrap();
+        let mut missing_eval = base.to_vec();
+        missing_eval.drain(eval_index..eval_index + 2);
+        assert!(
+            ModelOptions::parse(&missing_eval)
+                .unwrap_err()
+                .contains("missing required --eval")
+        );
+        let model_index = base.iter().position(|arg| *arg == "--model").unwrap();
+        let mut missing_model = base.to_vec();
+        missing_model.drain(model_index..model_index + 2);
+        assert!(
+            ModelOptions::parse(&missing_model)
+                .unwrap_err()
+                .contains("missing required --model")
+        );
+
+        let mut unknown = base.to_vec();
+        unknown.push("--bogus");
+        assert!(
+            ModelOptions::parse(&unknown)
+                .unwrap_err()
+                .contains("unknown model-package argument")
+        );
+
+        let mut duplicate = base.to_vec();
+        duplicate.extend(["--version", "2"]);
+        assert!(
+            ModelOptions::parse(&duplicate)
+                .unwrap_err()
+                .contains("duplicate --version")
+        );
+
+        for (flag, value) in [
+            ("--version", "0"),
+            ("--version", "abc"),
+            ("--version", "-1"),
+            ("--key-id", "0"),
+            ("--key-id", "x"),
+        ] {
+            let mut args = base.to_vec();
+            let index = args.iter().position(|arg| *arg == flag).unwrap();
+            args[index + 1] = value;
+            assert!(
+                ModelOptions::parse(&args).is_err(),
+                "expected {flag} {value} to be rejected"
+            );
+        }
     }
 }

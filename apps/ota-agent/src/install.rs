@@ -745,6 +745,7 @@ fn reject_reason(error: &ota::OtaError) -> &'static str {
         | ota::OtaError::InvalidField(_, _)
         | ota::OtaError::PathRejected(_)
         | ota::OtaError::BadMode { .. }
+        | ota::OtaError::InvalidModelPayload(_)
         | ota::OtaError::ImageSignatureInvalid => "bad_manifest",
     }
 }

@@ -3652,6 +3652,7 @@ version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
+ "inference",
  "serde",
  "serde_json",
  "sha2",
@@ -6695,10 +6696,12 @@ version = "0.2.0"
 dependencies = [
  "device-description",
  "ed25519-dalek",
+ "hex",
  "ota",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "wire-protocol",
 ]
 
