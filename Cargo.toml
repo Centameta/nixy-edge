@@ -13,6 +13,7 @@ members = [
     "crates/circuit-core",
     "crates/device-description",
     "crates/features",
+    "crates/inference",
     "crates/node-faults",
     "crates/ota",
     "crates/storage",
