@@ -467,6 +467,9 @@ pub struct HeartbeatReport {
     pub state: DeviceState,
     /// Reported detail, stored on the device and rollout device rows.
     pub detail: String,
+    /// SHA-256 of the package a `failed`, `rolled_back`, or `activating` state
+    /// is about; `None` when the agent does not say.
+    pub attempt_sha256: Option<String>,
 }
 
 /// Result of [`Storage::record_ota_heartbeat`].
@@ -1826,13 +1829,20 @@ impl Storage {
     /// One `BEGIN IMMEDIATE` transaction upserts `ota_devices` with
     /// `last_heartbeat_at_ms = now_ms` and `heartbeat_stale = 0`, updates the
     /// device's newest `in_progress` rollout row (`active` at the rollout
-    /// version → `active`, `activating` → `in_progress`, `rolled_back` →
-    /// `rolled_back`, `failed` → `failed`), recomputes the rollout state (any
-    /// `rolled_back`/`failed` → `paused`, all `active` → `completed`, else
-    /// `in_progress`), and offers the rollout package only when the device's
-    /// row is `pending` in an `in_progress` rollout, `installed_version` is
-    /// below the rollout version, and the device is the canary or the canary
-    /// row is `active`; an offer marks the device row `in_progress`.
+    /// version → `active`, or `failed` when the installed package differs;
+    /// `activating` → `in_progress`, `rolled_back` → `rolled_back`, `failed` →
+    /// `failed`), recomputes the rollout state (any `rolled_back`/`failed` →
+    /// `paused`, all `active` → `completed`, else `in_progress`), and offers
+    /// the rollout package only when the device is not `activating`, its row is
+    /// `pending` or `in_progress` in an `in_progress` rollout,
+    /// `installed_version` is below the rollout version, and the device is the
+    /// canary or the canary row is `active`; an offer marks the device row
+    /// `in_progress`.
+    ///
+    /// A device that still polls while its row is `in_progress` lost the offer,
+    /// for example in a restart, so it is offered again. A `failed`,
+    /// `rolled_back`, or `activating` report that names another package than the
+    /// rollout's (`attempt_sha256`) leaves the rollout alone.
     ///
     /// `recovered` is `true` when the device was previously marked
     /// `heartbeat_stale`; this heartbeat clears the flag.
@@ -1903,21 +1913,30 @@ impl Storage {
         })?;
         let rollout_event = apply_device_report_to_rollout(
             &tx,
-            &report.device_id,
-            report.installed_version,
-            report.state,
-            &report.detail,
+            &DeviceReport {
+                device_id: &report.device_id,
+                installed_version: report.installed_version,
+                installed_sha256: report.installed_sha256.as_deref(),
+                state: report.state,
+                detail: &report.detail,
+                attempt_sha256: report.attempt_sha256.as_deref(),
+            },
             now_ms,
         )
         .map_err(|source| StorageError::Sqlite {
             path: path.clone(),
             source,
         })?;
-        let update = offer_update(&tx, &report.device_id, report.installed_version, now_ms)
-            .map_err(|source| StorageError::Sqlite {
-                path: path.clone(),
-                source,
-            })?;
+        let update = if report.state == DeviceState::Activating {
+            None
+        } else {
+            offer_update(&tx, &report.device_id, report.installed_version, now_ms).map_err(
+                |source| StorageError::Sqlite {
+                    path: path.clone(),
+                    source,
+                },
+            )?
+        };
         tx.commit().map_err(|source| StorageError::Sqlite {
             path: path.clone(),
             source,
@@ -1999,10 +2018,14 @@ impl Storage {
         })?;
         let event = apply_device_report_to_rollout(
             &tx,
-            &ack.device_id,
-            ack.active_version,
-            state,
-            &ack.detail,
+            &DeviceReport {
+                device_id: &ack.device_id,
+                installed_version: ack.active_version,
+                installed_sha256: ack.active_sha256.as_deref(),
+                state,
+                detail: &ack.detail,
+                attempt_sha256: Some(&ack.sha256),
+            },
             now_ms,
         )
         .map_err(|source| StorageError::Sqlite {
@@ -2469,6 +2492,54 @@ fn find_identical_rollout(
 struct ActiveRolloutRow {
     rollout_id: i64,
     version: u32,
+    sha256: String,
+}
+
+/// The part of a heartbeat or delivery ack that can move a rollout.
+struct DeviceReport<'a> {
+    device_id: &'a str,
+    installed_version: u32,
+    installed_sha256: Option<&'a str>,
+    state: DeviceState,
+    detail: &'a str,
+    attempt_sha256: Option<&'a str>,
+}
+
+/// Rollout row detail for a device that has another package installed under the
+/// rollout's version.
+const VERSION_CONFLICT_DETAIL: &str = "version_conflict";
+
+/// The rollout row state and detail a report leads to; `None` leaves it as is.
+fn rollout_row_update<'a>(
+    active: &ActiveRolloutRow,
+    report: &DeviceReport<'a>,
+) -> Option<(RolloutDeviceState, &'a str)> {
+    // An old failure is reported again after a restart: it says nothing about
+    // the package this rollout delivers.
+    let other_attempt = report
+        .attempt_sha256
+        .is_some_and(|sha256| sha256 != active.sha256);
+    match report.state {
+        DeviceState::Active if report.installed_version == active.version => {
+            let conflict = report
+                .installed_sha256
+                .is_some_and(|sha256| sha256 != active.sha256);
+            Some(if conflict {
+                (RolloutDeviceState::Failed, VERSION_CONFLICT_DETAIL)
+            } else {
+                (RolloutDeviceState::Active, report.detail)
+            })
+        }
+        DeviceState::Active | DeviceState::Idle => None,
+        DeviceState::Activating | DeviceState::RolledBack | DeviceState::Failed
+            if other_attempt =>
+        {
+            None
+        }
+        DeviceState::Activating => Some((RolloutDeviceState::InProgress, report.detail)),
+        DeviceState::RolledBack => Some((RolloutDeviceState::RolledBack, report.detail)),
+        DeviceState::Failed => Some((RolloutDeviceState::Failed, report.detail)),
+    }
 }
 
 fn newest_active_rollout_row(
@@ -2476,7 +2547,7 @@ fn newest_active_rollout_row(
     device_id: &str,
 ) -> rusqlite::Result<Option<ActiveRolloutRow>> {
     conn.query_row(
-        "SELECT r.id, r.version
+        "SELECT r.id, r.version, r.sha256
          FROM ota_rollouts r
          JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
          WHERE rd.device_id = ?1 AND r.state = 'in_progress'
@@ -2487,6 +2558,7 @@ fn newest_active_rollout_row(
             Ok(ActiveRolloutRow {
                 rollout_id: row.get(0)?,
                 version: row.get(1)?,
+                sha256: row.get(2)?,
             })
         },
     )
@@ -2497,25 +2569,14 @@ fn newest_active_rollout_row(
 /// the rollout state, and returns the rollout transition, if any.
 fn apply_device_report_to_rollout(
     tx: &rusqlite::Transaction<'_>,
-    device_id: &str,
-    installed_version: u32,
-    device_state: DeviceState,
-    detail: &str,
+    report: &DeviceReport<'_>,
     now_ms: i64,
 ) -> rusqlite::Result<Option<RolloutEvent>> {
+    let device_id = report.device_id;
     let Some(active) = newest_active_rollout_row(tx, device_id)? else {
         return Ok(None);
     };
-    let mapped = match device_state {
-        DeviceState::Active if installed_version == active.version => {
-            Some(RolloutDeviceState::Active)
-        }
-        DeviceState::Activating => Some(RolloutDeviceState::InProgress),
-        DeviceState::RolledBack => Some(RolloutDeviceState::RolledBack),
-        DeviceState::Failed => Some(RolloutDeviceState::Failed),
-        DeviceState::Active | DeviceState::Idle => None,
-    };
-    let Some(row_state) = mapped else {
+    let Some((row_state, detail)) = rollout_row_update(&active, report) else {
         return Ok(None);
     };
     tx.execute(
@@ -2573,7 +2634,8 @@ fn apply_device_report_to_rollout(
 }
 
 /// Returns the update offer for `device_id` when the canary gate allows it,
-/// marking its rollout row `in_progress` on offer.
+/// marking its rollout row `in_progress` on offer. A row that already is
+/// `in_progress` is offered again: the device is polling, not updating.
 fn offer_update(
     tx: &rusqlite::Transaction<'_>,
     device_id: &str,
@@ -2585,7 +2647,8 @@ fn offer_update(
             "SELECT r.id, r.version, r.sha256, r.canary_device
              FROM ota_rollouts r
              JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
-             WHERE rd.device_id = ?1 AND rd.state = 'pending' AND r.state = 'in_progress'
+             WHERE rd.device_id = ?1 AND rd.state IN ('pending','in_progress')
+               AND r.state = 'in_progress'
              ORDER BY r.id DESC
              LIMIT 1",
             [device_id],
@@ -3284,6 +3347,7 @@ mod tests {
             installed_sha256: (version > 0).then(|| ota_sha(version as u8)),
             state,
             detail: detail.to_string(),
+            attempt_sha256: None,
         }
     }
 
@@ -3984,6 +4048,118 @@ mod tests {
             )
             .expect("heartbeat");
         assert_eq!(result.update, None);
+    }
+
+    /// A store with one `in_progress` rollout of version 5 to one device.
+    fn one_device_rollout(dir: &TempDir) -> (Storage, OtaPackageMeta) {
+        let mut storage = Storage::open(store_path(dir)).expect("open fresh store");
+        let meta = store_ota(&mut storage, 5, 1_000);
+        let devices = device_list(&["pi-gateway-01"]);
+        storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                5,
+                &meta.sha256,
+                &devices,
+                2_000,
+            )
+            .expect("create rollout");
+        (storage, meta)
+    }
+
+    fn rollout_state(storage: &Storage) -> (RolloutState, RolloutDeviceState, String) {
+        let status = storage.ota_status(9_000, 15_000).expect("status");
+        let rollout = &status.rollouts[0];
+        let device = &rollout.devices[0];
+        (rollout.state, device.state, device.detail.clone())
+    }
+
+    #[test]
+    fn a_device_that_lost_its_offer_is_offered_the_package_again() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, meta) = one_device_rollout(&dir);
+        let offer = Some(OtaUpdateOffer::from(&meta));
+        let polling = ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy");
+        let updating = HeartbeatReport {
+            attempt_sha256: Some(meta.sha256.clone()),
+            ..ota_report("pi-gateway-01", 1, DeviceState::Activating, "updating")
+        };
+        // Offered, downloading, then polling again after a restart.
+        for (report, expected) in [(&polling, &offer), (&updating, &None), (&polling, &offer)] {
+            let result = storage
+                .record_ota_heartbeat(report, 3_000)
+                .expect("heartbeat");
+            assert_eq!(&result.update, expected);
+            assert_eq!(result.rollout_event, None);
+        }
+    }
+
+    #[test]
+    fn a_failure_of_another_package_leaves_the_rollout_alone() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, meta) = one_device_rollout(&dir);
+        for state in [DeviceState::Failed, DeviceState::RolledBack] {
+            let old_failure = HeartbeatReport {
+                attempt_sha256: Some(ota_sha(4)),
+                ..ota_report("pi-gateway-01", 1, state, "health_check_failed")
+            };
+            let result = storage
+                .record_ota_heartbeat(&old_failure, 3_000)
+                .expect("heartbeat");
+            assert_eq!(result.rollout_event, None);
+            assert_eq!(result.update, Some(OtaUpdateOffer::from(&meta)));
+            assert_eq!(rollout_state(&storage).0, RolloutState::InProgress);
+        }
+        let ack = DeliveryAck {
+            sha256: ota_sha(4),
+            ..delivery_ack(
+                "pi-gateway-01",
+                &meta,
+                DeliveryOutcome::RolledBack,
+                1,
+                "health_check_failed",
+            )
+        };
+        let event = storage.record_ota_delivery_ack(&ack, 4_000).expect("ack");
+        assert_eq!(event, None);
+
+        let own_failure = HeartbeatReport {
+            attempt_sha256: Some(meta.sha256.clone()),
+            ..ota_report("pi-gateway-01", 1, DeviceState::Failed, "rejected:x")
+        };
+        storage
+            .record_ota_heartbeat(&own_failure, 5_000)
+            .expect("heartbeat");
+        assert_eq!(
+            rollout_state(&storage),
+            (
+                RolloutState::Paused,
+                RolloutDeviceState::Failed,
+                "rejected:x".into()
+            )
+        );
+    }
+
+    #[test]
+    fn another_package_with_the_rollout_version_is_not_a_success() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, _) = one_device_rollout(&dir);
+        let other = HeartbeatReport {
+            installed_sha256: Some(ota_sha(77)),
+            ..ota_report("pi-gateway-01", 5, DeviceState::Active, "activated")
+        };
+        storage
+            .record_ota_heartbeat(&other, 3_000)
+            .expect("heartbeat");
+        assert_eq!(
+            rollout_state(&storage),
+            (
+                RolloutState::Paused,
+                RolloutDeviceState::Failed,
+                "version_conflict".into()
+            )
+        );
     }
 
     #[test]

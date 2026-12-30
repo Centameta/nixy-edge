@@ -366,8 +366,20 @@ Declared only when fleet-server has both `--db` and `--ota-trusted-keys`.
 ```json
 {"schema":1,"op":"heartbeat","device_id":"pi-gateway-01","kind":"pi-os",
  "target":"pi-gateway","installed_version":1,"installed_sha256":"<64 hex>",
- "state":"active","detail":"healthy"}
+ "state":"active","detail":"healthy","attempt_sha256":null}
 ```
+
+`attempt_sha256` names the package a `failed`, `rolled_back`, or `activating`
+state is about. The fleet ignores such a state for a rollout of another package,
+because an agent reports its last failure again after a restart. Without the
+field, the state counts for the device's current rollout.
+
+While the agent downloads and installs an offer it keeps sending heartbeats with
+`state = "activating"` and `detail = "updating"`, so a download longer than
+`--heartbeat-timeout-ms` does not look like a lost device. A failed chunk is
+retried from the last good offset. After 10 unanswered chunk queries in a row the
+agent returns to polling; after 10 error replies in a row it reports the offer
+as `rejected:download_failed`.
 
 Reply:
 
@@ -785,11 +797,15 @@ Atomic storage methods (each one `IMMEDIATE` transaction):
   (`last_heartbeat_at_ms = now_ms`, `heartbeat_stale = 0`, state/version from
   report); update the device's newest `in_progress` rollout row:
   `active` at rollout version → `active`; `rolled_back` → `rolled_back`;
-  `failed` → `failed`; `activating` → `in_progress`; recompute rollout state
+  `failed` → `failed`; `activating` → `in_progress`; a report whose
+  `attempt_sha256` names another package changes nothing, and `active` at the
+  rollout version with another `installed_sha256` → `failed` with detail
+  `version_conflict`; recompute rollout state
   (any device `rolled_back`/`failed` → `paused`; all `active` → `completed`;
-  else `in_progress`). Offer `update` only when the device has a `pending`
-  rollout row in an `in_progress` rollout, `installed_version <
-  rollout.version`, and either the device is the canary or the canary device
+  else `in_progress`). Offer `update` only when the device is not
+  `activating`, has a `pending` or `in_progress` row in an `in_progress`
+  rollout (a device that polls while its row is `in_progress` lost the offer),
+  `installed_version < rollout.version`, and either the device is the canary or the canary device
   row is `active`; on offer mark the device row `in_progress`. If the device
   was previously `heartbeat_stale`, clear the flag and return
   `recovered: true`.

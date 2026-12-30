@@ -1759,6 +1759,9 @@ struct OtaHeartbeatRequest {
     installed_sha256: Option<String>,
     state: String,
     detail: String,
+    /// Absent in heartbeats from agents that predate the field.
+    #[serde(default)]
+    attempt_sha256: Option<String>,
 }
 
 /// `op: "chunk"` request fields on `bench/gateway/ota`.
@@ -2172,6 +2175,11 @@ fn build_heartbeat_report(request: OtaHeartbeatRequest) -> Result<HeartbeatRepor
     {
         return Err("installed_sha256 must be 64 lowercase hex characters".to_string());
     }
+    if let Some(sha256) = &request.attempt_sha256
+        && !is_lower_hex_64(sha256)
+    {
+        return Err("attempt_sha256 must be 64 lowercase hex characters".to_string());
+    }
     let state = DeviceState::from_str(&request.state)?;
     Ok(HeartbeatReport {
         device_id: request.device_id,
@@ -2181,6 +2189,7 @@ fn build_heartbeat_report(request: OtaHeartbeatRequest) -> Result<HeartbeatRepor
         installed_sha256: request.installed_sha256,
         state,
         detail: request.detail,
+        attempt_sha256: request.attempt_sha256,
     })
 }
 
