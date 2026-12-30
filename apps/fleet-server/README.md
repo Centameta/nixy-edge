@@ -150,7 +150,8 @@ using JSON `schema: 1` envelopes and the same `Storage` mutex as the HTTP
 routes:
 
 - `op:"heartbeat"` — device id, kind, target, installed version/sha256, state,
-  detail. Commits the heartbeat before replying with
+  detail, and optionally `attempt_sha256`, the package a `failed`,
+  `rolled_back`, or `activating` state is about. Commits the heartbeat before replying with
   `{"schema":1,"outcome":"accepted","heartbeat":"online","update":null|{...}}`;
   `update` is non-null only when a rollout is eligible (canary first, or the
   canary row is `active`) and includes `sha256`, `kind`, `target`, `version`,
@@ -168,8 +169,10 @@ The background sweep task runs every `--heartbeat-sweep-ms`, marks silent
 devices stale, pauses `in_progress` rollouts that include a stale device
 (`detail = heartbeat_stale`), and logs transitions only. Rollout rules: the
 first listed device is the canary and non-canary devices are offered the
-package only after the canary reports `active` at the rollout version; any
-`rolled_back`/`failed` report or stale heartbeat pauses the rollout; a
+package only after the canary reports `active` at the rollout version; a
+device that polls again without having installed the package is offered it again;
+any `rolled_back`/`failed` report about the rollout's package or stale heartbeat
+pauses the rollout; a
 rollout completes when every listed device reports `active` at the rollout
 version. Paused and completed rollouts do not block a new rollout.
 

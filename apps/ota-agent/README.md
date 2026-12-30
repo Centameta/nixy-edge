@@ -129,7 +129,7 @@ Every `--heartbeat-interval-ms` the agent queries `bench/gateway/ota` with
 ```json
 {"schema":1,"op":"heartbeat","device_id":"pi-gateway-01","kind":"pi-os",
  "target":"pi-gateway","installed_version":1,"installed_sha256":"<64 hex>",
- "state":"active","detail":"activated"}
+ "state":"active","detail":"activated","attempt_sha256":null}
 ```
 
 `installed_version` is `0` and `installed_sha256` is `null` when no release is
@@ -158,7 +158,12 @@ is in progress. A `failed` or `rolled_back` attempt outcome is reported once
 affected rollout; later heartbeats report the steady state — `active` at the
 installed release, or `idle` — so a later rollout can still be offered. After
 a restart, a persisted `rolled_back`/`failed` state (e.g. interrupted-update
-recovery) is reported once on the first accepted heartbeat.
+recovery) is reported once on the first accepted heartbeat. `attempt_sha256`
+names the package such a state is about, so the fleet does not hold an old
+failure against a new rollout.
+
+While an offer is downloaded and installed, heartbeats go on with
+`state = "activating"` and `detail = "updating"`.
 
 **Update offer.** The offer metadata is checked first (kind/target, size cap,
 and the §4.2.4 version rules). `wrong_target`, `too_large`, `downgrade`,
@@ -184,7 +189,10 @@ SHA-256 equals the offered `sha256`, and installs through the M4-5 state
 machine. The next heartbeat reports the resulting state. Error replies
 (`invalid`, `not_found`, `error`), malformed replies, timeouts, and an
 assembled hash mismatch are retried: chunk errors retry the same offset,
-a hash mismatch restarts the download from offset 0.
+a hash mismatch restarts the download from offset 0. After 10 unanswered
+queries in a row the agent stops the download and returns to polling, and the
+fleet offers the package again. After 10 error replies in a row, or three hash
+mismatches, it reports `rejected:download_failed`.
 
 **Retry and backoff.** Failed heartbeat attempts (transport error, timeout,
 no reply, `invalid`/`error` reply) and failed chunk fetches retry with the

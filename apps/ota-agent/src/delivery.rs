@@ -394,7 +394,7 @@ async fn handle_commit(state: &Arc<Mutex<DeliveryState>>, value: &Value, now_ms:
         }
         InstallOutcomeKind::RolledBack => (
             "rolled_back",
-            "health_check_failed".to_string(),
+            outcome.reason.clone(),
             outcome.detail.clone(),
         ),
         InstallOutcomeKind::Rejected => {

@@ -135,6 +135,7 @@ jobs:
       - run: bash bench/check-mobile-config.sh
       - run: bash bench/check-ota-agent.sh
       - run: bash bench/check-ota-rollout.sh
+      - run: bash bench/check-ota-recovery.sh
       - run: bash bench/check-mobile-ota.sh
       - run: bash bench/check-ota-mcu.sh
 
