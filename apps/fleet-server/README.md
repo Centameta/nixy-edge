@@ -51,7 +51,10 @@ last confirmed, or else the one in the description:
 replayed reading never adds a second record. With `--db`, faults are stored
 next to the readings.
 
-Limits: a node that has never reported is not silent. An uplink outage longer
+A node that sends nothing in the first 60 s after the server started looking
+for it is reported as `silent` once, with sequence number 0.
+
+Limits: an uplink outage longer
 than 3 intervals also counts as silence, because the server cannot tell the
 two apart. With `--db`, the interval that the node confirmed is kept across a
 server restart. When a node restarts, it is judged by the description's
