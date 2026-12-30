@@ -575,9 +575,10 @@ Atomic storage methods (each write in one `IMMEDIATE` transaction):
   - `Advisory model rejected detail=<reason>` (startup error)
 - Without `--db`, advisories are kept in the same bounded 128-entry in-memory
   window style as faults and `GET /advisories` still works; with `--db` they
-  survive restarts. On restart the EWMA per-node state starts cold and
-  warmup suppresses advisories until enough new readings arrive (documented
-  limit; the persisted advisories remain readable).
+  survive restarts. On restart the EWMA per-node state starts cold, so until
+  enough new readings arrive an advisory has `confidence:"low"` and
+  `routing:"needs_human_inspection"` (§4.3.3; the persisted advisories remain
+  readable).
 - `GET /advisories` sends `Cache-Control: no-store` and returns:
 
 ```json
@@ -652,7 +653,7 @@ temperature, every fault ID, and `ota-status` assertions.
 | In-envelope drift (medium/high score) | Advisory emitted with `routing:"advisory"`, confidence `medium`/`high` | `cargo test -p inference`, `bench/check-advisory.sh` |
 | Low confidence (warmup incomplete) or novel anomaly (outside training envelope or ≥ novel threshold) | Advisory emitted with `confidence:"low"`, `routing:"needs_human_inspection"`; dashboard shows `Needs Human Inspection` | `cargo test -p inference`, `bench/check-advisory.sh` |
 | Replayed/duplicate reading | Duplicate acknowledged; not re-scored; no duplicate advisory row | `cargo test -p storage`, `bench/check-advisory.sh` restart/replay |
-| Fleet server restart with `--db` | Readings, faults, advisories, OTA state persist; EWMA state cold-starts and warmup suppresses early advisories | `cargo test -p storage`, `bench/check-advisory.sh` |
+| Fleet server restart with `--db` | Readings, faults, advisories, OTA state persist; EWMA state cold-starts, so early advisories are `low` confidence | `cargo test -p storage`, `bench/check-advisory.sh` |
 | Advisory storage failure | Reading ack still succeeds; `Advisory storage failed ...` logged; advisory may be lost (best-effort derived output) | `cargo test -p fleet-server` (test fault hook), risk in §9 |
 | Readings cap exceeded | Oldest readings evicted in the same transaction; newest retained; `Evicted readings count=...` logged | `cargo test -p storage`, `bench/check-scale.sh` |
 | Canary scope | Only `--advisory-canary-node` is scored/emitted; other nodes produce none until restart without the flag | `cargo test -p fleet-server`, `bench/check-advisory.sh` |
@@ -1283,6 +1284,16 @@ Companion card (task tracker, parent M5-10): add
   may need different thresholds or per-node baselines. Changing them requires
   a new model version and a fresh passing evaluation report; never edit a
   signed package or evaluation report by hand.
+- **One model fits one kind of node.** A model has a single baseline, so a node
+  that normally runs at another temperature scores as abnormal all the time:
+  the example's 21.5 °C baseline against the 2 to 8 °C of
+  `devices/cold-storage-bme280`. Until a model can be chosen per device
+  description, score only nodes of the kind it was trained on, with
+  `--advisory-canary-node`. Decide this before scoring a mixed fleet.
+- **A lasting anomaly fills the store.** Advisories are per reading, so one node
+  at one reading per second adds 86,400 a day against a cap of 100,000, and
+  pushes out the others. An advisory per episode, like the `silent` fault,
+  would avoid that.
 - **Advisory scoring is best-effort after the reading commit.** A storage
   failure while recording an advisory logs `Advisory storage failed` and
   still acknowledges the reading; duplicate replays are not re-scored, so a
@@ -1291,7 +1302,7 @@ Companion card (task tracker, parent M5-10): add
   and advisory together (and re-score on recovery). This is acceptable for
   M5's advisory-only positioning but must be stated honestly.
 - **EWMA state resets on restart.** The per-node EWMA state is in memory; a
-  server restart cold-starts and warmup suppresses advisories until enough
+  server restart cold-starts, and advisories are `low` confidence until enough
   readings arrive. Persisted advisories remain readable. A follow-up could
   warm state from stored recent readings; M5 documents the gap.
 - **New `model` package kind is a format extension.** Existing `crates/ota`

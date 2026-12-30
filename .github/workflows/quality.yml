@@ -29,7 +29,7 @@ jobs:
     steps:
       # Same checkout as ci.yml: newer versions fail on the LabWired subtree's
       # gitlink that has no .gitmodules entry.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
       - id: filter
@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # gitleaks scans the whole history
       # rust-toolchain.toml pins the toolchain and targets; rustup installs them.
@@ -60,7 +60,7 @@ jobs:
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
       - run: python3 scripts/quality.py
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-report
           path: target/quality/report.json

@@ -7,12 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A rejected update offer no longer raises the lowest version a device accepts, so one bad message cannot block later updates ([#117](https://github.com/Centameta/nixy-edge/pull/117)).
+- Rollouts survive an agent restart, a download longer than the heartbeat timeout and an old failure that is reported again ([#118](https://github.com/Centameta/nixy-edge/pull/118)).
+- A phone delivery is retried when the device is busy, and one unreachable device no longer blocks the others ([#121](https://github.com/Centameta/nixy-edge/pull/121)).
+
 ### Changed
 
 - The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before.
 
 ### Added
 
+- M5, in progress: advisory store and row caps, `crates/features`, `crates/inference`, the `model-trainer` commands, signed model packages and dataset replay ([#109](https://github.com/Centameta/nixy-edge/pull/109) to [#114](https://github.com/Centameta/nixy-edge/pull/114), [#119](https://github.com/Centameta/nixy-edge/pull/119)).
+- M4, signed updates: `crates/ota`, `apps/ota-agent`, canary rollouts, delivery through the phone and the `stm32-bootloader` evaluation ([#77](https://github.com/Centameta/nixy-edge/pull/77) to [#107](https://github.com/Centameta/nixy-edge/pull/107)). Checked in containers and the simulator only.
+- M3, phone gateway: `apps/mobile-gateway` and `apps/mobile-ui` with offline readings, upload, deduplication and settings ([#57](https://github.com/Centameta/nixy-edge/pull/57) to [#76](https://github.com/Centameta/nixy-edge/pull/76)). Checked on an Android emulator, not on a phone.
+- Simulated slice S1: `cargo xtask slice --clean` runs the node firmware through to the dashboard, injects faults and checks that they are detected; with device descriptions, a sensor swap, a circuit part swap, an MCP server and firmware debugging ([#40](https://github.com/Centameta/nixy-edge/pull/40) to [#93](https://github.com/Centameta/nixy-edge/pull/93)).
+- Quality checks with a scorecard, and an evidence pack for `wire-protocol` ([#60](https://github.com/Centameta/nixy-edge/pull/60), [#83](https://github.com/Centameta/nixy-edge/pull/83)).
 - `Dockerfile` and `scripts/try.sh`: try nixy-edge in one container (a sensor swap, a circuit part swap and the S1 slice with its eight checks), built from the flake's new `try` shell.
 - `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback.
 

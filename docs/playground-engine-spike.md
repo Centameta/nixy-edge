@@ -26,7 +26,7 @@ excluded from the nixy-edge workspace, version 0.26.0).
 
 ```sh
 cd third_party/labwired
-export CARGO_TARGET_DIR=/workspace/nixy-edge/target/labwired-wasm-spike
+export CARGO_TARGET_DIR="$(git rev-parse --show-toplevel)/target/labwired-wasm-spike"
 wasm-pack build crates/wasm --target nodejs --release --out-dir ../../../../target/wasm-spike/node
 wasm-pack build crates/wasm --target web    --release --out-dir ../../../../target/wasm-spike/web
 ```
@@ -226,7 +226,7 @@ build above (`node exercise_wasm_sim.cjs <waveform.csv>`):
 const fs = require('node:fs');
 const path = require('node:path');
 
-const root = '/workspace/nixy-edge';
+const root = process.cwd(); // run it from the repository root
 const pkg = require(path.join(root, 'target/wasm-spike/node/labwired_wasm.js'));
 
 const systemYaml = fs.readFileSync(

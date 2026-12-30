@@ -61,7 +61,6 @@ Also measured, not gated (run by hand):
 | RUSTSEC-2026-0041 (high) | `lz4_flex` 0.10 | `zenoh-transport` 1.10.2 | The vulnerable decompress code compiles only with zenoh's `transport_compression` feature, which is off | Upgrade when zenoh moves to `lz4_flex` >= 0.11.6 |
 | RUSTSEC-2026-0344 (high) | `ruzstd` 0.5 | `object` 0.32, vendored `labwired-loader` | Only a crafted compressed firmware ELF can trigger it (memory exhaustion in a local tool) | Next LabWired subtree update (`object` >= 0.36) |
 | RUSTSEC-2026-0387 | `crypto-bigint` 0.5 | `p256`, vendored `labwired-core` | Models a crypto peripheral in simulation; no real secrets | Next LabWired subtree update |
-| RUSTSEC-2026-0620 | `curve25519-dalek` 4.1.4 | `ed25519-dalek` 2.2.0 via `crates/ota` | AVX-512 IFMA scalar-mult bug; 4.1.4 is the security backport for issue #934, advisory-db patched range still only lists >= 5.1.0; AVX-512 backend not compiled on stable | Keep ed25519-dalek 2.2.0 per plan §2.1; Embassy Boot 0.7 needs ed25519-dalek ^2 |
 
 ## Not used, and why
 
