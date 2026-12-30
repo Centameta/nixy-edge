@@ -274,21 +274,19 @@ impl MemoryHistory {
     }
 
     /// Inserts an advisory into the bounded window, returning whether its ID
-    /// was new and how many entries were evicted.
-    fn insert_advisory(&mut self, advisory: &AdvisoryRecord, max_rows: usize) -> (bool, u64) {
+    /// was new.
+    fn insert_advisory(&mut self, advisory: &AdvisoryRecord, max_rows: usize) -> bool {
         if self.advisory_seen.contains(&advisory.advisory_id) {
-            return (false, 0);
+            return false;
         }
         self.advisory_seen.insert(advisory.advisory_id.clone());
         self.advisories.push_back(advisory.clone());
-        let mut evicted = 0;
         while self.advisories.len() > max_rows.max(1) {
             if let Some(oldest) = self.advisories.pop_front() {
                 self.advisory_seen.remove(&oldest.advisory_id);
-                evicted += 1;
             }
         }
-        (true, evicted)
+        true
     }
 
     /// Inserts a fault, returning whether its ID is new.
@@ -670,11 +668,15 @@ impl FleetState {
             }
         }
         match &self.backend {
-            Backend::Memory(history) => Ok(history
-                .lock()
-                .await
-                .insert_advisory(&advisory, HISTORY_LIMIT)
-                .1),
+            Backend::Memory(history) => {
+                // The 128-entry memory window evicts silently like the fault
+                // window; only the SQLite table caps log evictions.
+                history
+                    .lock()
+                    .await
+                    .insert_advisory(&advisory, HISTORY_LIMIT);
+                Ok(0)
+            }
             Backend::Sqlite(storage) => {
                 let storage = Arc::clone(storage);
                 let counts = Arc::clone(&self.row_counts);
@@ -7592,6 +7594,7 @@ mod tests {
         assert_eq!(stored.len(), HISTORY_LIMIT);
         assert_eq!(stored.first().unwrap().record.0, [22; 16]);
         assert_eq!(stored.last().unwrap().record.0, [149; 16]);
+        assert!(!log_has(&lines, "Evicted advisories"));
         let (_, _, _, value) = advisories_response(&state).await;
         assert_eq!(value["enabled"], true);
         assert_eq!(value["scope"]["kind"], "all");
