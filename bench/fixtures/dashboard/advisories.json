@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "enabled": true,
+  "model": {
+    "model_id": "temp-ewma-baseline",
+    "model_version": 1,
+    "model_sha256": "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d",
+    "algorithm": "ewma_control"
+  },
+  "scope": {"kind": "all", "node": null},
+  "advisories": [
+    {
+      "advisory_id": "advisory-temp-ewma-baseline-1-02020202020202020202020202020202-0000000000000000000000000000000c",
+      "model_id": "temp-ewma-baseline",
+      "model_version": 1,
+      "model_sha256": "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d",
+      "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+      "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12],
+      "detected_at_ms": 1798585001200,
+      "score_milli_sigma": 4666,
+      "confidence": "medium",
+      "routing": "advisory",
+      "detail": "EWMA 22.20 °C is 4666 milli-sigma from baseline 21.50 °C"
+    },
+    {
+      "advisory_id": "advisory-temp-ewma-baseline-1-02020202020202020202020202020202-0000000000000000000000000000000d",
+      "model_id": "temp-ewma-baseline",
+      "model_version": 1,
+      "model_sha256": "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d",
+      "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+      "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13],
+      "detected_at_ms": 1798585001300,
+      "score_milli_sigma": 5833,
+      "confidence": "high",
+      "routing": "advisory",
+      "detail": "EWMA 22.37 °C is 5833 milli-sigma from baseline 21.50 °C"
+    },
+    {
+      "advisory_id": "advisory-temp-ewma-baseline-1-02020202020202020202020202020202-0000000000000000000000000000000e",
+      "model_id": "temp-ewma-baseline",
+      "model_version": 1,
+      "model_sha256": "c7cd5eba4ece52547dc8172419ff56a72dc6a207641476498af168a121f0317d",
+      "node": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+      "record": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14],
+      "detected_at_ms": 1798585001400,
+      "score_milli_sigma": 10000,
+      "confidence": "low",
+      "routing": "needs_human_inspection",
+      "detail": "EWMA 23.00 °C is 10000 milli-sigma from baseline 21.50 °C"
+    }
+  ]
+}

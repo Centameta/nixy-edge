@@ -1,7 +1,8 @@
 //! Browser dashboard for the local fleet bench.
 //!
-//! Polls `/readings`, `/faults`, and `/ota/status` once a second and renders
-//! the telemetry chart, detected faults, and the read-only OTA status panel.
+//! Polls `/readings`, `/faults`, `/ota/status`, and `/advisories` once a
+//! second and renders the telemetry chart, detected faults, the read-only OTA
+//! status panel, and the read-only advisory alerts panel.
 
 mod simulator;
 
@@ -100,6 +101,43 @@ struct OtaRolloutDevice {
     detail: String,
 }
 
+/// `GET /advisories` response (schema 1).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct AdvisoriesStatus {
+    schema: u32,
+    enabled: bool,
+    model: Option<AdvisoryModel>,
+    scope: Option<AdvisoryScope>,
+    advisories: Vec<Advisory>,
+}
+
+/// Model metadata in `GET /advisories`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct AdvisoryModel {
+    model_id: String,
+    model_version: u32,
+    algorithm: String,
+}
+
+/// Canary scope in `GET /advisories`: `kind` is `all` or `canary`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct AdvisoryScope {
+    kind: String,
+    node: Option<[u8; 16]>,
+}
+
+/// One advisory entry in `GET /advisories`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Advisory {
+    advisory_id: String,
+    node: [u8; 16],
+    record: [u8; 16],
+    score_milli_sigma: u64,
+    confidence: String,
+    routing: String,
+    detail: String,
+}
+
 async fn load_readings() -> Result<Snapshot, String> {
     let response = Request::get("/readings")
         .send()
@@ -135,6 +173,17 @@ async fn load_faults() -> Result<Vec<Fault>, String> {
 
 async fn load_ota() -> Result<OtaStatus, String> {
     let response = Request::get("/ota/status")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response.json().await.map_err(|error| error.to_string())
+}
+
+async fn load_advisories() -> Result<AdvisoriesStatus, String> {
+    let response = Request::get("/advisories")
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -269,6 +318,76 @@ fn ota_status_view(status: OtaStatus) -> impl IntoView {
     }
 }
 
+/// Formats a 16-byte identifier as 32 lowercase hex characters.
+fn hex_id(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Operator-facing routing label for one advisory.
+fn advisory_routing(routing: &str) -> &str {
+    match routing {
+        "needs_human_inspection" => "Needs Human Inspection",
+        "advisory" => "Advisory",
+        other => other,
+    }
+}
+
+/// Scope line for the advisory alerts panel.
+fn advisory_scope_text(scope: &AdvisoryScope) -> String {
+    if scope.kind == "canary" {
+        match &scope.node {
+            Some(node) => format!("canary {}…", &hex_id(node)[..8]),
+            None => "canary".to_string(),
+        }
+    } else {
+        "all nodes".to_string()
+    }
+}
+
+/// Read-only view of the advisory model, scope, and latest advisories.
+fn advisory_alerts_view(status: AdvisoriesStatus) -> impl IntoView {
+    let model = status.model.map(|model| {
+        format!(
+            "Model {} · version {} · {}",
+            model.model_id, model.model_version, model.algorithm
+        )
+    });
+    let scope = status.scope.as_ref().map(advisory_scope_text);
+    let header = match (model, scope) {
+        (Some(model), Some(scope)) => format!("{model} · scope {scope}"),
+        (Some(model), None) => model,
+        (None, Some(scope)) => format!("scope {scope}"),
+        (None, None) => String::new(),
+    };
+    let advisories = status
+        .advisories
+        .iter()
+        .map(|advisory| {
+            view! {
+                <li>
+                    <strong>{format!("{} · confidence {}", advisory_routing(&advisory.routing), advisory.confidence)}</strong>
+                    <span>{format!(
+                        "node {} · record {} · score {} milli-sigma · {}",
+                        hex_id(&advisory.node),
+                        hex_id(&advisory.record),
+                        advisory.score_milli_sigma,
+                        advisory.detail
+                    )}</span>
+                    <code>{advisory.advisory_id.clone()}</code>
+                </li>
+            }
+        })
+        .collect::<Vec<_>>();
+    view! {
+        <p class="muted">{header}</p>
+        {if advisories.is_empty() {
+            view! { <p class="muted">"No advisories."</p> }.into_any()
+        } else {
+            view! { <ul class="advisory-list">{advisories}</ul> }.into_any()
+        }}
+    }
+}
+
 fn temperature(centi_c: i16) -> String {
     format!("{:.2} °C", f64::from(centi_c) / 100.0)
 }
@@ -328,11 +447,13 @@ fn Dashboard() -> impl IntoView {
     let readings = RwSignal::new(None);
     let faults = RwSignal::new(None);
     let ota = RwSignal::new(None);
+    let advisories = RwSignal::new(None);
     spawn_local(async move {
         loop {
             readings.set(Some(load_readings().await));
             faults.set(Some(load_faults().await));
             ota.set(Some(load_ota().await));
+            advisories.set(Some(load_advisories().await));
             TimeoutFuture::new(1_000).await;
         }
     });
@@ -404,6 +525,21 @@ fn Dashboard() -> impl IntoView {
                             <p role="status" class="muted">"OTA updates unavailable"</p>
                         }.into_any(),
                         Some(Ok(status)) => ota_status_view(status).into_any(),
+                    }}
+                </div>
+            </section>
+            <section aria-labelledby="advisories">
+                <h2 id="advisories">"Advisory alerts"</h2>
+                <div id="advisory-alerts">
+                    {move || match advisories.get() {
+                        None => view! { <p role="status">"Loading advisory analytics..."</p> }.into_any(),
+                        Some(Err(error)) => view! {
+                            <p role="status" class="error">{format!("Advisory analytics unavailable: {error}. Retrying.")}</p>
+                        }.into_any(),
+                        Some(Ok(status)) if !status.enabled => view! {
+                            <p role="status" class="muted">"Advisory analytics unavailable"</p>
+                        }.into_any(),
+                        Some(Ok(status)) => advisory_alerts_view(status).into_any(),
                     }}
                 </div>
             </section>
