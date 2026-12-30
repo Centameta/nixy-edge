@@ -50,7 +50,8 @@ bundles, so the whole directory is deployable as-is.
   512×512 icons under `icons/`; linked as `/manifest.webmanifest`.
 - `sw.js` — precaches the app shell (`/`, `/index.html`, the manifest, and the
   icons), caches same-origin static assets at runtime, and never caches
-  `/api/*`. After `navigator.serviceWorker.ready`, `<html data-sw="registered">`.
+  `/api/*`. The page is loaded from the gateway whenever it answers, so an
+  updated gateway shows its new page at once; the saved copy is for offline use. After `navigator.serviceWorker.ready`, `<html data-sw="registered">`.
 
 ## Checks
 

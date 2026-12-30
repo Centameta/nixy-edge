@@ -110,6 +110,7 @@ crates/
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   device-description/src/lib.rs  Device description parser and supported targets (implemented)
   node-faults/src/lib.rs     Fault IDs, scenarios, and the field-link injector (implemented)
+  local-web/src/lib.rs       Keeps web pages from other sites away from the local HTTP APIs (implemented)
   storage/src/lib.rs         SQLite reading, fault, config, and OTA state store with versioned migrations (implemented)
   ota/src/lib.rs             Signed NIXYOTA1 package format, manifest, Ed25519 verification, MCU image signature (implemented)
   features/src/lib.rs        Shared feature extraction

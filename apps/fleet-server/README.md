@@ -56,6 +56,14 @@ than 3 intervals also counts as silence, because the server cannot tell the
 two apart. A confirmed interval is held in memory, so after a server restart
 the description's interval applies until the node confirms a new one.
 
+## Who may use the HTTP API
+
+The API listens on a loopback address and has no login. It answers `403` to a
+request for any host name but `localhost` or a loopback address, and to a change
+that comes from another site's web page, so a page the user has open cannot
+reach it ([`local-web`](../../crates/local-web/README.md)). The mobile gateway
+and the update agent have the same check.
+
 ## Reporting configuration
 
 Desired configuration is what the cloud (or an accepted phone request) asked
