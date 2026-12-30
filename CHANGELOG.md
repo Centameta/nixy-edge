@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Local pre-commit hooks (`.pre-commit-config.yaml`): `cargo fmt --all --check` and the CI clippy command (`cargo clippy --workspace --locked --all-targets -- -D warnings`) run on commit and push. Install with `pre-commit install --hook-type pre-commit --hook-type pre-push` or `helpers/scripts/install_hooks.sh --repo <path>` from `agent_tracker`.
 - A paused rollout can be resumed or cancelled ([#123](https://github.com/Centameta/nixy-edge/pull/123)), and the update agent can restart the gateway after an update ([#126](https://github.com/Centameta/nixy-edge/pull/126)).
 - M5, in progress: advisory store and row caps, `crates/features`, `crates/inference`, the `model-trainer` commands, signed model packages and dataset replay ([#109](https://github.com/Centameta/nixy-edge/pull/109) to [#114](https://github.com/Centameta/nixy-edge/pull/114), [#119](https://github.com/Centameta/nixy-edge/pull/119)).
 - M4, signed updates: `crates/ota`, `apps/ota-agent`, canary rollouts, delivery through the phone and the `stm32-bootloader` evaluation ([#77](https://github.com/Centameta/nixy-edge/pull/77) to [#107](https://github.com/Centameta/nixy-edge/pull/107)). Checked in containers and the simulator only.
