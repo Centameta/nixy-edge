@@ -10,6 +10,7 @@ repository.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 device-description = { path = "../../crates/device-description" }
+inference = { path = "../../crates/inference" }
 local-web.workspace = true
 node-faults = { path = "../../crates/node-faults" }
 ota = { path = "../../crates/ota" }

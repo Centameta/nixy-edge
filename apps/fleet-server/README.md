@@ -2,8 +2,10 @@
 
 Receives forwarded Zenoh telemetry, acknowledges durable commits, serves
 native-to-native config control on `bench/gateway/config`, serves the signed
-OTA package/rollout API and `bench/gateway/ota` queryable, and serves recent
-readings, reporting configuration, and OTA status over a loopback HTTP API.
+OTA package/rollout API and `bench/gateway/ota` queryable, optionally scores
+committed readings with a signed advisory model, and serves recent readings,
+reporting configuration, OTA status, and advisory alerts over a loopback HTTP
+API.
 
 ## Ingest and acknowledgment
 
@@ -223,6 +225,67 @@ Logs:
 - `OTA delivery ack device=<id> version=<v> outcome=<installed|rolled_back|failed>`
 - `OTA update offered device=<id> version=<v> sha256=<hex>`
 
+## Advisory inference
+
+Advisory inference is disabled unless `--advisory-model-package <path>` names a
+signed `NIXYOTA1` `model` package. When it is set, `--ota-trusted-keys` is
+required and startup verifies the package with the same trust store as OTA:
+
+- `Package::parse_with_limit` → `verify_for(PackageKind::Model, "fleet-server")`
+  → `model_files()`, then `model.json`/`model-eval.json` are parsed with
+  `crates/inference`. The evaluation report must have `passed: true` and match
+  the model `model_id`, `model_version`, and exact `model.json` SHA-256; the
+  signed manifest must agree on `model_id`, `version`, `algorithm`, and
+  `target`.
+- On success the server logs
+  `Advisory model loaded id=<id> version=<v> sha256=<hex> algorithm=<alg> target=fleet-server`.
+  A tampered, wrong-target, unknown-key, or failing-eval package, or missing
+  trusted keys, logs `Advisory model rejected detail=<reason>` and exits
+  non-zero before the HTTP API or Zenoh queryables start.
+- `--advisory-canary-node <32 hex>` requires `--advisory-model-package`. It
+  logs `Advisory canary scope node=<32 hex>` and only readings from that node
+  are scored and emitted; other nodes are stored and acknowledged but not
+  scored until the server is restarted without the flag.
+
+Ingest order is unchanged: the reading is committed first (through
+`Storage::ingest_capped` with `--db`, or the in-memory window otherwise), and
+only an `Inserted` reading is scored. Duplicate/replayed readings are
+acknowledged as before and produce no advisory. Each node has its own
+`EwmaState` inside the inference `Engine`, guarded by a state lock. An emitted
+advisory logs
+
+`Advisory alert advisory_id=<id> node=<32 hex> record=<32 hex> confidence=<high|medium|low> routing=<advisory|needs_human_inspection> score_milli_sigma=<n>`
+
+and is recorded through `Storage::record_advisory_capped` with `--db` (or the
+bounded 128-entry in-memory window without `--db`). Advisory recording is
+best-effort derived output: a failure logs
+`Advisory storage failed advisory_id=<id> detail=<error>` and the reading is
+still acknowledged. Advisories are never written to the `faults` table, and
+`GET /faults` and the deterministic fault rules are unchanged.
+
+`GET /advisories` sends `Cache-Control: no-store` and returns schema 1:
+
+- disabled: `{"schema":1,"enabled":false,"model":null,"scope":null,"advisories":[]}`
+- enabled:
+  `{"schema":1,"enabled":true,"model":{"model_id":...,"model_version":n,"model_sha256":"<64 hex>","algorithm":"ewma_control"},"scope":{"kind":"all","node":null},"advisories":[...]}`
+  (with `--advisory-canary-node`, `scope` is
+  `{"kind":"canary","node":[16 bytes]}`)
+- each advisory carries `advisory_id`, `model_id`, `model_version`,
+  `model_sha256`, `node`, `record`, `detected_at_ms`, `score_milli_sigma`,
+  `confidence`, `routing`, and `detail`. The endpoint returns the latest 128
+  advisories, oldest first (the same bound as `/faults`); the SQLite table
+  retains up to `--advisories-max-rows`.
+
+With `--db`, the `readings` and `advisories` tables are capped at
+`--readings-max-rows` and `--advisories-max-rows`. Each new insert evicts the
+oldest rows beyond the cap in the same transaction and logs
+`Evicted readings count=<n> (readings max_rows=<m>)` or
+`Evicted advisories count=<n> (advisories max_rows=<m>)`; duplicate inserts
+evict nothing. Advisories survive restarts with `--db`. The per-node EWMA
+state starts cold after a restart, so advisories emitted before the warmup
+readings complete are `low` confidence and route to
+`needs_human_inspection`.
+
 ## Configuration
 
 | Flag | Environment | Default |
@@ -235,12 +298,22 @@ Logs:
 | `--chunk-size <n>` | — | `16384` (`1..=65536`) |
 | `--heartbeat-timeout-ms <n>` | — | `15000` |
 | `--heartbeat-sweep-ms <n>` | — | `1000` |
+| `--advisory-model-package <path>` / `--advisory-model-package=<path>` | — | unset: advisory inference disabled |
+| `--advisory-canary-node <32 hex>` / `--advisory-canary-node=<32 hex>` | — | unset: all nodes scored; requires `--advisory-model-package` |
+| `--readings-max-rows <n>` / `--readings-max-rows=<n>` | `NIXY_READINGS_MAX_ROWS` | `10000000` (must be > 0) |
+| `--advisories-max-rows <n>` / `--advisories-max-rows=<n>` | `NIXY_ADVISORIES_MAX_ROWS` | `100000` (must be > 0) |
 
-- `--db` stores readings, faults, desired configs and node-confirmed applied
-  configs in SQLite through `crates/storage` so they survive restarts. When
-  unset the server keeps the latest 128 readings and the desired/applied
-  config state in memory. Flags win over environment variables; empty flag
-  values and unknown flags are rejected.
+- `--db` stores readings, faults, desired configs, node-confirmed applied
+  configs, OTA state, and advisories in SQLite through `crates/storage` so they
+  survive restarts. When unset the server keeps the latest 128 readings, the
+  desired/applied config state, and the latest 128 advisories in memory.
+  Flags win over environment variables; empty flag values and unknown flags
+  are rejected.
+- `--readings-max-rows` and `--advisories-max-rows` cap the SQLite `readings`
+  and `advisories` tables with oldest-first eviction in the same transaction
+  as the insert (see [Advisory inference](#advisory-inference)). Without
+  `--db` the bounded in-memory windows stay at 128 entries and the SQLite caps
+  do not apply.
 - `--drop-first-ack` is bench-only fault injection: the first telemetry query
   after startup is committed and then its ack reply is dropped. A single-record
   query logs `Bench fault: dropped ack node=<32 hex> record=<32 hex>`; a batch
@@ -263,7 +336,8 @@ across restarts within a run.
 `/readings` serves the latest 128 readings as JSON with `Cache-Control:
 no-store` and `x-telemetry-status` (`waiting`/`live`/`stale` at 5 s). See
 [Reporting configuration](#reporting-configuration) for `/config` and
-`/config/desired`.
+`/config/desired`, and [Advisory inference](#advisory-inference) for
+`/advisories`.
 
 See the
 [local bench guide](../../docs/development.md#running-the-local-bench).
