@@ -49,6 +49,7 @@ bash bench/check-ota-recovery.sh
 bash bench/check-mobile-ota.sh
 bash bench/check-ota-mcu.sh
 bash bench/check-mobile-arm.sh
+bash bench/check-advisory.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -384,6 +385,30 @@ in `GET /faults` and once on the dashboard rendered from the running server,
 with no extras, and the temperature shown must be one from `/readings`. It
 takes about 25 seconds with the reference device and needs the same browser.
 The time limits suit reporting intervals from 200 ms to 3 s.
+
+`bash bench/check-advisory.sh` exercises signed advisory inference end to end
+with `edge-gateway` hosting the bench router, `fleet-server --db <path>
+--device devices/stm32-bme280/device.yaml --ota-trusted-keys
+bench/fixtures/ota/test-trusted-keys.json --advisory-model-package
+bench/fixtures/analytics/model-v1.nixyota`, and `node-sim --replay
+bench/fixtures/analytics/advisory-replay-v1.jsonl --interval-ms 20`. It
+requires the `Advisory model loaded` line with the fixture model id, version,
+and SHA-256; a normal-prefix replay that commits no advisories; medium/high
+`advisory` and low `needs_human_inspection` alerts; `GET /advisories` schema,
+model, scope, entries, and deterministic advisory IDs matching the advisory
+log; an empty `GET /faults` with `--device` watched; the rendered
+`advisory-alerts` panel showing the model and `Needs Human Inspection`; a
+`kill -9` restart with the same `--db` that keeps the advisories while
+replaying the same records logs `outcome=duplicate` with no duplicate
+advisories; a `--advisory-canary-node` server that scores only the canary node
+and promotes the second node after a restart without the flag; and tampered,
+bad-eval, wrong-target, and missing-trusted-keys packages rejected at startup
+with `Advisory model rejected`. It needs the built dashboard (`(cd
+apps/dashboard && trunk build --locked)`) and a browser (`$CHROME`,
+`google-chrome`, or `chromium`). It prints `Advisory bench passed: signed
+model verified, N advisories (medium/high advisory, low
+needs_human_inspection), faults unchanged, dashboard rendered, restart
+durable, canary scope gated, tampered/bad-eval/wrong-target rejected`.
 
 `bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
 twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
