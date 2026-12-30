@@ -343,6 +343,11 @@ staging):
 The device is the final authority on the version floor; fleet-server gating
 never bypasses device verification.
 
+Only an activation that failed raises `failed_version`. By then the package has
+passed the signature, kind, and target checks. A rejected offer never raises it:
+`begin` and fleet offers are checked before any signature is, so an unsigned
+message naming a high version could otherwise block every later update.
+
 ### 4.3 Transport and protocols
 
 All OTA control messages are JSON `schema: 1` on Zenoh (native-to-native,
@@ -561,7 +566,7 @@ are rejected. Startup logs:
 removes leftover `staging/*.tmp` and `incoming/*` files (uncommitted work) and
 then runs interrupted-update recovery (§4.4.3).
 
-State DB `ota.db` (`PRAGMA user_version = 1`, `journal_mode=WAL`,
+State DB `ota.db` (`PRAGMA user_version = 2`, `journal_mode=WAL`,
 `synchronous=FULL`, `busy_timeout=5000`):
 
 ```sql
@@ -574,6 +579,8 @@ CREATE TABLE ota_state (
     previous_sha256  TEXT,
     failed_version   INTEGER,
     failed_sha256    TEXT,
+    attempt_version  INTEGER,
+    attempt_sha256   TEXT,
     state            TEXT    NOT NULL CHECK (state IN ('idle','activating','active','rolled_back','failed')),
     detail           TEXT    NOT NULL,
     updated_at_ms    INTEGER NOT NULL
@@ -592,7 +599,10 @@ CREATE TABLE ota_releases (
 
 One row in `ota_state` holds the active/previous/failed versions and the
 current state; `ota_releases` keeps every extracted release for diagnostics
-and status.
+and status. `attempt_version`/`attempt_sha256` name the package behind the
+latest `activating`, `rolled_back`, or `failed` state and take no part in the
+version rules. Opening a version 1 database adds them and removes a floor that
+version 1 recorded for a rejected offer.
 
 #### 4.4.2 Activation state machine and health check
 
@@ -641,13 +651,16 @@ check pending), `active`, `rolled_back`, `failed`. An update attempt:
 Rejected packages (before staging) never change `current` or `active_version`:
 the agent sets `state = 'failed'` with `detail = "rejected:<reason>"`, logs
 `OTA package rejected version=<v> sha256=<hex> reason=<reason>`, and
-replies/reports the reason. `failed_version`/`failed_sha256` are set only
-when the rejected version is greater than the current floor, so a rejected
-downgrade never lowers the floor; the same rejected version stays recorded
-and is not retried in a loop. This includes `wrong_target`, `downgrade`,
-`version_conflict`, `failed_unchanged`, `invalid_signature`, `unknown_key`,
-`hash_mismatch`, `too_large`, and `bad_manifest`. A higher version is
-accepted normally.
+reports the reason. The refused package is recorded as the attempt, never as
+`failed_version`, so the version floor does not move (§4.2.4). Nothing retries it
+in a loop: the fleet pauses the rollout and a phone marks its delivery `failed`.
+This includes `wrong_target`, `downgrade`, `version_conflict`,
+`failed_unchanged`, `invalid_signature`, `unknown_key`, `hash_mismatch`,
+`too_large`, `bad_manifest`, and `stage_failed`. After a `stage_failed`, such as
+a full disk, the same package can be installed again.
+
+A phone `begin` that is refused is logged and answered only; it changes no
+state, because its metadata is unverified.
 
 Idempotent re-delivery: `already_installed` (active same version+hash) logs
 `OTA already installed version=<v> sha256=<hex>`, sets `state = 'active'`

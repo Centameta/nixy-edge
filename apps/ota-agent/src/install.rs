@@ -183,7 +183,20 @@ impl Agent {
         self.install_package_with_sha(&package, &sha256, now_ms)
     }
 
-    /// Reject an offered package at metadata-check time (before chunks are
+    /// Log a refused phone `begin` without recording it: the metadata is
+    /// unverified and anyone who reaches the device key can send it, so it
+    /// must not change the state the fleet and `/api/status` report.
+    pub(crate) fn decline_offer(&self, version: u32, sha256: &str, reason: &str) {
+        self.log_rejected(version, sha256, reason);
+    }
+
+    fn log_rejected(&self, version: u32, sha256: &str, reason: &str) {
+        (self.log)(&format!(
+            "OTA package rejected version={version} sha256={sha256} reason={reason}"
+        ));
+    }
+
+    /// Reject a fleet offer at metadata-check time (before chunks are
     /// downloaded), logging and recording the rejection (§4.4.2).
     pub(crate) fn reject_offer(
         &mut self,
@@ -323,6 +336,9 @@ impl Agent {
                     "OTA staging failed version={}: {detail}",
                     record.version
                 ));
+                // Give the space back: a full disk is a common reason.
+                let staging = self.config.root.join("staging");
+                let _ = remove_path(&staging.join(format!("{}.tmp", record.version)));
                 Err(self.reject(record.version, sha256, "stage_failed", now_ms))
             }
         }
@@ -505,9 +521,7 @@ impl Agent {
     }
 
     fn reject(&mut self, version: u32, sha256: &str, reason: &str, now_ms: i64) -> InstallOutcome {
-        (self.log)(&format!(
-            "OTA package rejected version={version} sha256={sha256} reason={reason}"
-        ));
+        self.log_rejected(version, sha256, reason);
         if let Err(error) = self.store.record_rejection(version, sha256, reason, now_ms) {
             (self.log)(&format!("OTA state store error: {error}"));
         }
@@ -1321,6 +1335,27 @@ mod tests {
     }
 
     #[test]
+    fn staging_failure_does_not_blacklist_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _) = make_agent(&dir);
+        // A file where the staging directory belongs makes every write fail,
+        // as a full disk would.
+        let staging = dir.path().join("staging");
+        let _ = fs::remove_dir_all(&staging);
+        fs::write(&staging, b"").unwrap();
+        let v1 = package_from_fixture("pi-os-v1.nixyota");
+        let outcome = agent.install_package(&v1, 1000);
+        assert_eq!(outcome.outcome, InstallOutcomeKind::Rejected);
+        assert_eq!(outcome.reason, "stage_failed");
+
+        fs::remove_file(&staging).unwrap();
+        assert_eq!(
+            agent.install_package(&v1, 2000).outcome,
+            InstallOutcomeKind::Installed
+        );
+    }
+
+    #[test]
     fn rejected_downgrade_after_rollback_keeps_failed_floor() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, _) = make_agent(&dir);
@@ -1634,9 +1669,30 @@ mod tests {
             OfferDecision::Rejected("version_conflict")
         );
         let s9 = sha(9);
+        // A rejection leaves the floor alone; a failed activation raises it.
         agent
             .store
             .record_rejection(9, &s9, "wrong_target", 2000)
+            .unwrap();
+        assert_eq!(
+            agent
+                .check_offer(&OfferMeta {
+                    kind: PackageKind::PiOs,
+                    target,
+                    version: 2,
+                    sha256: &sha(2),
+                    size: 100,
+                })
+                .unwrap(),
+            OfferDecision::Ready
+        );
+        let release = ReleaseVersion {
+            version: 9,
+            sha256: s9.clone(),
+        };
+        agent
+            .store
+            .rollback_failed(&release, "health_check_failed", 2000)
             .unwrap();
         assert_eq!(
             agent
