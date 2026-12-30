@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
+local-web.workspace = true
 ota = { path = "../../crates/ota" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

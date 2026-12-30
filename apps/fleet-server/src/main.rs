@@ -2771,7 +2771,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .merge(readings_app)
         .merge(config_app)
         .merge(ota_router(Arc::clone(&ota)))
-        .fallback_service(ServeDir::new(dashboard_dir));
+        .fallback_service(ServeDir::new(dashboard_dir))
+        .layer(axum::middleware::from_fn(local_web::require_local));
     eprintln!("Fleet HTTP API listening on {}", listener.local_addr()?);
 
     tokio::select! {

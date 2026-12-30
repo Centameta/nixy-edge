@@ -405,6 +405,7 @@ pub(crate) fn router(state: ApiState, ui_dir: impl AsRef<Path>) -> Router {
         .route("/api/ota/deliveries/{id}", delete(cancel_ota_delivery))
         .with_state(state)
         .fallback_service(ServeDir::new(ui_dir))
+        .layer(axum::middleware::from_fn(local_web::require_local))
 }
 
 /// Rejects any HTTP bind address that is not loopback.

@@ -74,6 +74,7 @@ pub(crate) fn router(state: Arc<StatusState>) -> Router {
     Router::new()
         .route("/api/status", get(status_handler))
         .with_state(state)
+        .layer(axum::middleware::from_fn(local_web::require_local))
 }
 
 async fn status_handler(State(state): State<Arc<StatusState>>) -> Response {
@@ -202,6 +203,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -259,6 +261,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -347,6 +350,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -419,6 +423,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -449,6 +454,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
