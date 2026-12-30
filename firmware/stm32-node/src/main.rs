@@ -102,9 +102,17 @@ fn sleep_slice(SensorDelay(delay): SensorDelay) -> SensorDelay {
     SensorDelay(Delay::new(syst, CORE_HZ))
 }
 
+/// Sleep for `ms`, in slices.
+fn sleep(mut delay: SensorDelay, ms: u32) -> SensorDelay {
+    for _ in 0..ms / SLEEP_SLICE_MS {
+        delay = sleep_slice(delay);
+    }
+    delay
+}
+
 /// Start over without having emitted anything on the field link.
-fn reset_later(delay: &mut SensorDelay) -> ! {
-    delay.delay_ms(FLASH_RETRY_MS);
+fn reset_later(delay: SensorDelay) -> ! {
+    sleep(delay, FLASH_RETRY_MS);
     SCB::sys_reset();
 }
 
@@ -242,17 +250,17 @@ fn main() -> ! {
         )
         .is_err()
     {
-        delay.delay_ms(RETRY_MS);
+        delay = sleep(delay, RETRY_MS);
     }
 
     // Record identity must be durable before the first telemetry frame: a
     // failed write or read-back verification starts over instead of reusing a
     // prefix that could collide with an earlier boot's records.
     let Some(plan) = boot_plan() else {
-        reset_later(&mut delay)
+        reset_later(delay)
     };
     if flash::persist(&plan.write).is_err() {
-        reset_later(&mut delay);
+        reset_later(delay);
     }
     let boot_prefix = plan.current;
     not_reporting.set_low();
