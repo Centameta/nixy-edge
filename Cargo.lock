@@ -3421,6 +3421,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-trainer"
+version = "0.2.0"
+dependencies = [
+ "features",
+ "hex",
+ "inference",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "nanorand"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

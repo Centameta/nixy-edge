@@ -1,0 +1,23 @@
+[package]
+name = "model-trainer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline dataset export, baseline training, and evaluation CLI for schema-1 EWMA models"
+
+[dependencies]
+features = { path = "../../crates/features" }
+inference = { path = "../../crates/inference" }
+hex = "0.4"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
