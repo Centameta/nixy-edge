@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rejected update offer no longer raises the lowest version a device accepts, so one bad message cannot block later updates ([#117](https://github.com/Centameta/nixy-edge/pull/117)).
 - Rollouts survive an agent restart, a download longer than the heartbeat timeout and an old failure that is reported again ([#118](https://github.com/Centameta/nixy-edge/pull/118)).
 - A phone delivery is retried when the device is busy, and one unreachable device no longer blocks the others ([#121](https://github.com/Centameta/nixy-edge/pull/121)).
+- A node gets its settings back after a restart, and a node that never reports is flagged ([#122](https://github.com/Centameta/nixy-edge/pull/122)).
+- The node firmware receives settings by interrupt and keeps its boot prefix through a power cut; tested in the simulator only ([#120](https://github.com/Centameta/nixy-edge/pull/120)).
+- The local web servers refuse requests from other sites, and the phone app shows the gateway's current page ([#124](https://github.com/Centameta/nixy-edge/pull/124)).
 
 ### Changed
 
@@ -19,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A paused rollout can be resumed or cancelled ([#123](https://github.com/Centameta/nixy-edge/pull/123)), and the update agent can restart the gateway after an update ([#126](https://github.com/Centameta/nixy-edge/pull/126)).
 - M5, in progress: advisory store and row caps, `crates/features`, `crates/inference`, the `model-trainer` commands, signed model packages and dataset replay ([#109](https://github.com/Centameta/nixy-edge/pull/109) to [#114](https://github.com/Centameta/nixy-edge/pull/114), [#119](https://github.com/Centameta/nixy-edge/pull/119)).
 - M4, signed updates: `crates/ota`, `apps/ota-agent`, canary rollouts, delivery through the phone and the `stm32-bootloader` evaluation ([#77](https://github.com/Centameta/nixy-edge/pull/77) to [#107](https://github.com/Centameta/nixy-edge/pull/107)). Checked in containers and the simulator only.
 - M3, phone gateway: `apps/mobile-gateway` and `apps/mobile-ui` with offline readings, upload, deduplication and settings ([#57](https://github.com/Centameta/nixy-edge/pull/57) to [#76](https://github.com/Centameta/nixy-edge/pull/76)). Checked on an Android emulator, not on a phone.
