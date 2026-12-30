@@ -448,4 +448,19 @@ wait_until 10 "canary continues after fleet restart" agent1_status_is \
 wait_until 10 "follower continues after fleet restart" agent2_status_is \
     "doc['state'] == 'active' and doc['active_version'] == 1 and doc['active_sha256'] == '$sha1' and doc['failed_version'] is None"
 
-echo "OTA rollout bench passed: canary gated, rollout completed, failed health paused, stale heartbeat alerted and paused, fleet restart durable, 0 bypasses"
+# The follower is back, so its paused rollout can go on; the rollout whose
+# package failed can only be ended.
+fleet_http="$(server_addr server2)"
+change_rollout() {
+    curl --noproxy '*' --silent --show-error --max-time 10 -X POST -o "$logs/rollout.log" \
+        -w '%{http_code}' "http://$fleet_http/ota/rollouts/$1/$2"
+}
+status="$(change_rollout "$rollout5" resume)"
+[[ "$status" == 200 ]] || fail "Resuming rollout $rollout5 returned HTTP $status: $(<"$logs/rollout.log")"
+wait_log server2 "OTA rollout completed id=$rollout5 version=5" 20
+status="$(change_rollout "$rollout4" cancel)"
+[[ "$status" == 200 ]] || fail "Cancelling rollout $rollout4 returned HTTP $status: $(<"$logs/rollout.log")"
+status="$(change_rollout "$rollout4" resume)"
+[[ "$status" == 409 ]] || fail "Resuming a cancelled rollout returned HTTP $status"
+
+echo "OTA rollout bench passed: canary gated, rollout completed, failed health paused, stale heartbeat alerted and paused, fleet restart durable, resumed after the device returned, 0 bypasses"

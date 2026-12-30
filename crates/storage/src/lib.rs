@@ -41,6 +41,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0005_advisories",
         include_str!("../migrations/0005_advisories.sql"),
     ),
+    (
+        "0006_rollout_cancel",
+        include_str!("../migrations/0006_rollout_cancel.sql"),
+    ),
 ];
 
 /// Busy timeout for SQLite lock contention, in milliseconds.
@@ -215,6 +219,8 @@ pub enum RolloutState {
     Paused,
     /// Every listed device is active at the rollout version.
     Completed,
+    /// Ended by a request; it offers nothing any more.
+    Cancelled,
 }
 
 impl RolloutState {
@@ -224,6 +230,7 @@ impl RolloutState {
             Self::InProgress => "in_progress",
             Self::Paused => "paused",
             Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -242,6 +249,7 @@ impl FromStr for RolloutState {
             "in_progress" => Ok(Self::InProgress),
             "paused" => Ok(Self::Paused),
             "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(format!("unknown rollout state {other:?}")),
         }
     }
@@ -857,6 +865,12 @@ pub enum RolloutError {
     DeviceBusy(String),
     /// An identical `in_progress` or `paused` rollout already exists.
     Existing(Box<Rollout>),
+    /// No rollout has the requested id.
+    UnknownRollout(i64),
+    /// The rollout's state does not allow the requested change.
+    WrongState(RolloutState),
+    /// A listed device that is not updated yet sends no heartbeats.
+    DeviceOffline(String),
     /// A SQLite operation failed.
     Storage(StorageError),
 }
@@ -886,6 +900,11 @@ impl fmt::Display for RolloutError {
                 rollout.id,
                 rollout.state.as_str()
             ),
+            Self::UnknownRollout(id) => write!(f, "unknown OTA rollout {id}"),
+            Self::WrongState(state) => write!(f, "the rollout is {}", state.as_str()),
+            Self::DeviceOffline(device_id) => {
+                write!(f, "device {device_id} sends no heartbeats")
+            }
             Self::Storage(error) => write!(f, "{error}"),
         }
     }
@@ -899,7 +918,10 @@ impl Error for RolloutError {
             | Self::PackageMismatch { .. }
             | Self::InvalidDevices(_)
             | Self::DeviceBusy(_)
-            | Self::Existing(_) => None,
+            | Self::Existing(_)
+            | Self::UnknownRollout(_)
+            | Self::WrongState(_)
+            | Self::DeviceOffline(_) => None,
         }
     }
 }
@@ -919,6 +941,10 @@ impl From<StorageError> for RolloutError {
 pub struct Storage {
     conn: Connection,
     path: PathBuf,
+    /// Row counts of the capped tables, counted once and then kept up to
+    /// date, because counting a full table for each insert is slow.
+    reading_rows: Option<u64>,
+    advisory_rows: Option<u64>,
 }
 
 impl Storage {
@@ -952,7 +978,12 @@ impl Storage {
             path: path.clone(),
             source,
         })?;
-        let mut storage = Self { conn, path };
+        let mut storage = Self {
+            conn,
+            path,
+            reading_rows: None,
+            advisory_rows: None,
+        };
         let current = storage.schema_version()?;
         let supported = MIGRATIONS.len() as u32;
         if current > supported {
@@ -1060,12 +1091,12 @@ impl Storage {
         } else {
             IngestOutcome::Inserted
         };
-        if outcome == IngestOutcome::Inserted
-            && let Some(max_rows) = max_rows
-        {
-            evict_oldest(&tx, "readings", max_rows).map_err(&sqlite)?;
+        let mut rows = self.reading_rows;
+        if outcome == IngestOutcome::Inserted {
+            rows = after_insert(&tx, "readings", rows, max_rows).map_err(&sqlite)?;
         }
         tx.commit().map_err(&sqlite)?;
+        self.reading_rows = rows;
         Ok(outcome)
     }
 
@@ -1260,10 +1291,12 @@ impl Storage {
             )
             .map_err(&sqlite)?;
         let new = changed > 0;
-        if new && let Some(max_rows) = max_rows {
-            evict_oldest(&tx, "advisories", max_rows).map_err(&sqlite)?;
+        let mut rows = self.advisory_rows;
+        if new {
+            rows = after_insert(&tx, "advisories", rows, max_rows).map_err(&sqlite)?;
         }
         tx.commit().map_err(&sqlite)?;
+        self.advisory_rows = rows;
         Ok(new)
     }
 
@@ -1824,6 +1857,105 @@ impl Storage {
         })
     }
 
+    /// Continues a `paused` rollout where it stopped.
+    ///
+    /// Devices that failed or rolled back become `pending` again with the
+    /// detail `resumed`, and are offered the package once more. A device that
+    /// rolled this package back refuses it, which pauses the rollout again;
+    /// it needs a new version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RolloutError::UnknownRollout`], [`RolloutError::WrongState`]
+    /// when the rollout is not `paused`, [`RolloutError::DeviceBusy`] when a
+    /// device is in another `in_progress` rollout,
+    /// [`RolloutError::DeviceOffline`] when a device that is not updated yet
+    /// went silent, and [`RolloutError::Storage`] for SQLite failures.
+    pub fn resume_ota_rollout(&mut self, id: i64, now_ms: i64) -> Result<Rollout, RolloutError> {
+        self.change_rollout(id, &[RolloutState::Paused], |tx, rollout| {
+            let devices: Vec<String> = rollout
+                .devices
+                .iter()
+                .map(|device| device.device_id.clone())
+                .collect();
+            if let Some(device) = busy_rollout_device(tx, &devices)? {
+                return Ok(Err(RolloutError::DeviceBusy(device)));
+            }
+            let offline = tx
+                .query_row(
+                    "SELECT rd.device_id
+                     FROM ota_rollout_devices rd
+                     JOIN ota_devices d ON d.device_id = rd.device_id
+                     WHERE rd.rollout_id = ?1 AND rd.state <> 'active' AND d.heartbeat_stale = 1
+                     ORDER BY rd.position
+                     LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(device) = offline {
+                return Ok(Err(RolloutError::DeviceOffline(device)));
+            }
+            tx.execute(
+                "UPDATE ota_rollout_devices
+                 SET state = 'pending', detail = ?1, updated_at_ms = ?2
+                 WHERE rollout_id = ?3 AND state <> 'active'",
+                params![RESUMED_DETAIL, now_ms, id],
+            )?;
+            set_rollout_state(tx, id, RolloutState::InProgress, now_ms)?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// Ends an `in_progress` or `paused` rollout for good.
+    ///
+    /// Nothing is offered any more. A device that already has the package may
+    /// still finish installing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RolloutError::UnknownRollout`], [`RolloutError::WrongState`]
+    /// when the rollout already ended, and [`RolloutError::Storage`] for
+    /// SQLite failures.
+    pub fn cancel_ota_rollout(&mut self, id: i64, now_ms: i64) -> Result<Rollout, RolloutError> {
+        let from = [RolloutState::InProgress, RolloutState::Paused];
+        self.change_rollout(id, &from, |tx, _| {
+            set_rollout_state(tx, id, RolloutState::Cancelled, now_ms).map(Ok)
+        })
+    }
+
+    /// Runs `change` on a rollout in one of the states in `from` and returns
+    /// the rollout as it is afterwards. A refused change leaves no trace.
+    fn change_rollout(
+        &mut self,
+        id: i64,
+        from: &[RolloutState],
+        change: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &Rollout,
+        ) -> rusqlite::Result<Result<(), RolloutError>>,
+    ) -> Result<Rollout, RolloutError> {
+        let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(&sqlite)?;
+        let Some(rollout) = load_rollout(&tx, id).map_err(&sqlite)? else {
+            return Err(RolloutError::UnknownRollout(id));
+        };
+        if !from.contains(&rollout.state) {
+            return Err(RolloutError::WrongState(rollout.state));
+        }
+        change(&tx, &rollout).map_err(&sqlite)??;
+        let changed = load_rollout(&tx, id).map_err(&sqlite)?;
+        tx.commit().map_err(&sqlite)?;
+        changed.ok_or(RolloutError::UnknownRollout(id))
+    }
+
     /// Records a device heartbeat atomically and returns any update offer.
     ///
     /// One `BEGIN IMMEDIATE` transaction upserts `ota_devices` with
@@ -2248,29 +2380,44 @@ where
     })
 }
 
-/// Deletes the oldest rows of `table` (ordered by `id`) until at most
-/// `max_rows` remain.
+/// Accounts for one new row in `table` and, with a cap, deletes the oldest rows
+/// (ordered by `id`) until at most `max_rows` remain.
+///
+/// `rows` is the row count before the insert, if known. Returns the count now;
+/// it stays unknown until a cap needs it.
 ///
 /// `table` is always one of this module's internal table names (`readings` or
 /// `advisories`); it is never caller input, so formatting it into the
 /// statement cannot inject SQL.
-fn evict_oldest(conn: &Connection, table: &str, max_rows: u64) -> rusqlite::Result<()> {
-    let max_rows = i64::try_from(max_rows).unwrap_or(i64::MAX);
-    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })?;
-    let excess = count - max_rows;
-    if excess <= 0 {
-        return Ok(());
+fn after_insert(
+    conn: &Connection,
+    table: &str,
+    rows: Option<u64>,
+    max_rows: Option<u64>,
+) -> rusqlite::Result<Option<u64>> {
+    let rows = rows.map(|rows| rows + 1);
+    let Some(max_rows) = max_rows else {
+        return Ok(rows);
+    };
+    let count = match rows {
+        Some(rows) => rows,
+        None => conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            // SQLite returns COUNT(*) as a non-negative integer.
+            row.get::<_, i64>(0).map(|count| count as u64)
+        })?,
+    };
+    let excess = count.saturating_sub(max_rows);
+    if excess == 0 {
+        return Ok(Some(count));
     }
-    conn.execute(
+    let deleted = conn.execute(
         &format!(
             "DELETE FROM {table}
              WHERE id IN (SELECT id FROM {table} ORDER BY id ASC LIMIT ?1)"
         ),
-        [excess],
+        [i64::try_from(excess).unwrap_or(i64::MAX)],
     )?;
-    Ok(())
+    Ok(Some(count - deleted as u64))
 }
 
 /// Decodes the metadata columns shared by package queries (columns 0..=6).
@@ -2304,6 +2451,38 @@ fn decode_rollout(row: &rusqlite::Row<'_>) -> rusqlite::Result<Rollout> {
         updated_at_ms: row.get(8)?,
         devices: Vec::new(),
     })
+}
+
+fn load_rollout(conn: &Connection, id: i64) -> rusqlite::Result<Option<Rollout>> {
+    let rollout = conn
+        .query_row(
+            "SELECT id, kind, target, version, sha256, state, canary_device,
+                    created_at_ms, updated_at_ms
+             FROM ota_rollouts
+             WHERE id = ?1",
+            [id],
+            decode_rollout,
+        )
+        .optional()?;
+    rollout
+        .map(|mut rollout| {
+            rollout.devices = load_rollout_devices(conn, id)?;
+            Ok(rollout)
+        })
+        .transpose()
+}
+
+fn set_rollout_state(
+    conn: &Connection,
+    id: i64,
+    state: RolloutState,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE ota_rollouts SET state = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![state.as_str(), now_ms, id],
+    )?;
+    Ok(())
 }
 
 fn load_rollout_devices(
@@ -2493,6 +2672,8 @@ struct ActiveRolloutRow {
     rollout_id: i64,
     version: u32,
     sha256: String,
+    /// The rollout was resumed and has not offered the device the package since.
+    resumed: bool,
 }
 
 /// The part of a heartbeat or delivery ack that can move a rollout.
@@ -2504,6 +2685,9 @@ struct DeviceReport<'a> {
     detail: &'a str,
     attempt_sha256: Option<&'a str>,
 }
+
+/// Detail of a rollout row that waits for its first offer after a resume.
+const RESUMED_DETAIL: &str = "resumed";
 
 /// Rollout row detail for a device that has another package installed under the
 /// rollout's version.
@@ -2531,6 +2715,8 @@ fn rollout_row_update<'a>(
             })
         }
         DeviceState::Active | DeviceState::Idle => None,
+        // This failure is the one that paused the rollout.
+        DeviceState::RolledBack | DeviceState::Failed if active.resumed => None,
         DeviceState::Activating | DeviceState::RolledBack | DeviceState::Failed
             if other_attempt =>
         {
@@ -2547,18 +2733,19 @@ fn newest_active_rollout_row(
     device_id: &str,
 ) -> rusqlite::Result<Option<ActiveRolloutRow>> {
     conn.query_row(
-        "SELECT r.id, r.version, r.sha256
+        "SELECT r.id, r.version, r.sha256, rd.state = 'pending' AND rd.detail = ?2
          FROM ota_rollouts r
          JOIN ota_rollout_devices rd ON rd.rollout_id = r.id
          WHERE rd.device_id = ?1 AND r.state = 'in_progress'
          ORDER BY r.id DESC
          LIMIT 1",
-        [device_id],
+        [device_id, RESUMED_DETAIL],
         |row| {
             Ok(ActiveRolloutRow {
                 rollout_id: row.get(0)?,
                 version: row.get(1)?,
                 sha256: row.get(2)?,
+                resumed: row.get(3)?,
             })
         },
     )
@@ -2610,10 +2797,7 @@ fn apply_device_report_to_rollout(
     if new_state == RolloutState::InProgress {
         return Ok(None);
     }
-    tx.execute(
-        "UPDATE ota_rollouts SET state = ?1, updated_at_ms = ?2 WHERE id = ?3",
-        params![new_state.as_str(), now_ms, active.rollout_id],
-    )?;
+    set_rollout_state(tx, active.rollout_id, new_state, now_ms)?;
     Ok(Some(match new_state {
         RolloutState::Paused => RolloutEvent::Paused {
             rollout_id: active.rollout_id,
@@ -2629,7 +2813,7 @@ fn apply_device_report_to_rollout(
             rollout_id: active.rollout_id,
             version: active.version,
         },
-        RolloutState::InProgress => return Ok(None),
+        RolloutState::InProgress | RolloutState::Cancelled => return Ok(None),
     }))
 }
 
@@ -2720,7 +2904,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open fresh store");
 
         assert!(path.exists());
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
         assert_eq!(storage.count().expect("count"), 0);
         assert!(storage.recent(10).expect("recent").is_empty());
         let index_count: i64 = storage
@@ -2747,11 +2931,11 @@ mod tests {
                 storage.ingest(stored, 1_000).expect("first ingest"),
                 IngestOutcome::Inserted
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 5);
+            assert_eq!(storage.schema_version().expect("schema version"), 6);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 5);
+        assert_eq!(reopened.schema_version().expect("schema version"), 6);
         assert_eq!(reopened.count().expect("count"), 1);
         assert_eq!(reopened.recent(10).expect("recent"), vec![stored]);
         assert_eq!(
@@ -2824,7 +3008,7 @@ mod tests {
         let path = store_path(&dir);
         {
             let conn = Connection::open(&path).expect("create raw database");
-            conn.pragma_update(None, "user_version", 6u32)
+            conn.pragma_update(None, "user_version", 7u32)
                 .expect("set newer schema version");
         }
 
@@ -2837,8 +3021,8 @@ mod tests {
                 supported,
             } => {
                 assert_eq!(error_path, &path);
-                assert_eq!(*found, 6);
-                assert_eq!(*supported, 5);
+                assert_eq!(*found, 7);
+                assert_eq!(*supported, 6);
             }
             other => panic!("expected UnsupportedSchema, got {other:?}"),
         }
@@ -2848,11 +3032,11 @@ mod tests {
             "message names path: {message}"
         );
         assert!(
-            message.contains("schema version 6"),
+            message.contains("schema version 7"),
             "message names found version: {message}"
         );
         assert!(
-            message.contains("supported version 5"),
+            message.contains("supported version 6"),
             "message names supported version: {message}"
         );
 
@@ -2860,7 +3044,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read version");
-        assert_eq!(version, 6, "failed open must not change user_version");
+        assert_eq!(version, 7, "failed open must not change user_version");
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'readings'",
@@ -3055,7 +3239,7 @@ mod tests {
     fn request_desired_with_base_zero_matches_absent_desired() {
         let dir = TempDir::new().expect("create temp dir");
         let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
 
         match storage
             .request_desired(config_node(), Some(0), 1, 1000, 1_000)
@@ -3249,7 +3433,7 @@ mod tests {
         }
 
         let reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 5);
+        assert_eq!(reopened.schema_version().expect("schema version"), 6);
         assert_eq!(
             reopened
                 .desired_config(config_node())
@@ -3267,10 +3451,10 @@ mod tests {
     }
 
     #[test]
-    fn config_tables_exist_at_schema_version_5_with_checks() {
+    fn config_tables_exist_at_the_newest_schema_version_with_checks() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
 
         let count: i64 = storage
             .conn
@@ -3391,7 +3575,7 @@ mod tests {
         }
 
         let storage = Storage::open(&path).expect("migrate store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
         assert_eq!(
             storage
                 .desired_config(config_node())
@@ -3413,10 +3597,10 @@ mod tests {
     }
 
     #[test]
-    fn ota_tables_exist_with_checks_at_schema_version_5() {
+    fn ota_tables_exist_with_checks_at_the_newest_schema_version() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
 
         let count: i64 = storage
             .conn
@@ -4142,6 +4326,203 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_rollout_offers_the_package_again() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, meta) = one_device_rollout(&dir);
+        let failed = HeartbeatReport {
+            attempt_sha256: Some(meta.sha256.clone()),
+            ..ota_report(
+                "pi-gateway-01",
+                1,
+                DeviceState::Failed,
+                "rejected:download_failed",
+            )
+        };
+        storage.record_ota_heartbeat(&failed, 3_000).expect("fail");
+        assert_eq!(rollout_state(&storage).0, RolloutState::Paused);
+
+        let resumed = storage.resume_ota_rollout(1, 4_000).expect("resume");
+        assert_eq!(resumed.state, RolloutState::InProgress);
+        assert_eq!(resumed.devices[0].state, RolloutDeviceState::Pending);
+
+        // The device still reports the old failure when it polls.
+        let result = storage.record_ota_heartbeat(&failed, 5_000).expect("poll");
+        assert_eq!(result.rollout_event, None);
+        assert_eq!(result.update, Some(OtaUpdateOffer::from(&meta)));
+
+        // Failing again after the offer pauses the rollout again.
+        storage.record_ota_heartbeat(&failed, 6_000).expect("fail");
+        assert_eq!(rollout_state(&storage).0, RolloutState::Paused);
+
+        storage.resume_ota_rollout(1, 7_000).expect("resume");
+        let active = ota_report("pi-gateway-01", 5, DeviceState::Active, "activated");
+        storage
+            .record_ota_heartbeat(&active, 8_000)
+            .expect("active");
+        assert_eq!(rollout_state(&storage).0, RolloutState::Completed);
+        assert!(matches!(
+            storage.resume_ota_rollout(1, 9_000),
+            Err(RolloutError::WrongState(RolloutState::Completed))
+        ));
+    }
+
+    #[test]
+    fn a_rollout_does_not_resume_without_its_devices() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, meta) = one_device_rollout(&dir);
+        let polling = ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy");
+        storage
+            .record_ota_heartbeat(&polling, 3_000)
+            .expect("heartbeat");
+        storage
+            .sweep_stale_heartbeats(60_000, 15_000)
+            .expect("sweep");
+        assert_eq!(rollout_state(&storage).0, RolloutState::Paused);
+        assert!(matches!(
+            storage.resume_ota_rollout(1, 61_000),
+            Err(RolloutError::DeviceOffline(device)) if device == "pi-gateway-01"
+        ));
+
+        storage
+            .record_ota_heartbeat(&polling, 62_000)
+            .expect("heartbeat");
+        storage.resume_ota_rollout(1, 63_000).expect("resume");
+        storage
+            .sweep_stale_heartbeats(63_001, 15_000)
+            .expect("sweep");
+        assert_eq!(rollout_state(&storage).0, RolloutState::InProgress);
+
+        // Another rollout took the device while this one was paused.
+        storage
+            .sweep_stale_heartbeats(99_000, 15_000)
+            .expect("sweep");
+        let next = store_ota(&mut storage, 6, 99_000);
+        storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                next.version,
+                &next.sha256,
+                &device_list(&["pi-gateway-01"]),
+                99_000,
+            )
+            .expect("create rollout");
+        assert!(matches!(
+            storage.resume_ota_rollout(1, 99_001),
+            Err(RolloutError::DeviceBusy(_))
+        ));
+        assert!(matches!(
+            storage.resume_ota_rollout(9, 99_002),
+            Err(RolloutError::UnknownRollout(9))
+        ));
+        assert_eq!(meta.version, 5);
+    }
+
+    #[test]
+    fn a_cancelled_rollout_offers_nothing_and_can_be_created_again() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut storage, meta) = one_device_rollout(&dir);
+        let cancelled = storage.cancel_ota_rollout(1, 3_000).expect("cancel");
+        assert_eq!(cancelled.state, RolloutState::Cancelled);
+        assert_eq!(cancelled.updated_at_ms, 3_000);
+
+        let polling = ota_report("pi-gateway-01", 1, DeviceState::Active, "healthy");
+        let result = storage
+            .record_ota_heartbeat(&polling, 4_000)
+            .expect("heartbeat");
+        assert_eq!(result.update, None);
+        for error in [
+            storage.cancel_ota_rollout(1, 5_000),
+            storage.resume_ota_rollout(1, 5_000),
+        ] {
+            assert!(matches!(
+                error,
+                Err(RolloutError::WrongState(RolloutState::Cancelled))
+            ));
+        }
+
+        let again = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                meta.version,
+                &meta.sha256,
+                &device_list(&["pi-gateway-01"]),
+                6_000,
+            )
+            .expect("create rollout");
+        assert_eq!(again.id, 2);
+    }
+
+    #[test]
+    fn version_5_store_keeps_its_rollouts() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        {
+            let conn = Connection::open(&path).expect("create raw database");
+            for &(_, sql) in MIGRATIONS.iter().take(5) {
+                conn.execute_batch(sql).expect("apply older migration");
+            }
+            conn.pragma_update(None, "user_version", 5u32)
+                .expect("set schema version 5");
+            conn.execute(
+                "INSERT INTO ota_packages
+                     (sha256, kind, target, version, label, size, manifest_json, package, uploaded_at_ms)
+                 VALUES (?1, 'pi-os', 'pi-gateway', 5, '0.5.0', 1, '{}', x'00', 1)",
+                [ota_sha(5)],
+            )
+            .expect("insert package");
+            conn.execute(
+                "INSERT INTO ota_rollouts
+                     (id, kind, target, version, sha256, state, canary_device, created_at_ms, updated_at_ms)
+                 VALUES (7, 'pi-os', 'pi-gateway', 5, ?1, 'paused', 'pi-gateway-01', 1, 2)",
+                [ota_sha(5)],
+            )
+            .expect("insert rollout");
+            conn.execute(
+                "INSERT INTO ota_rollout_devices
+                     (rollout_id, device_id, position, state, detail, updated_at_ms)
+                 VALUES (7, 'pi-gateway-01', 0, 'failed', 'x', 2)",
+                [],
+            )
+            .expect("insert rollout device");
+        }
+
+        let mut storage = Storage::open(&path).expect("migrate store");
+        assert_eq!(
+            rollout_state(&storage),
+            (RolloutState::Paused, RolloutDeviceState::Failed, "x".into())
+        );
+        let cancelled = storage.cancel_ota_rollout(7, 3).expect("cancel");
+        assert_eq!(cancelled.devices.len(), 1);
+        let broken: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .expect("foreign key check");
+        assert_eq!(broken, 0);
+        // The device rows still refer to the rollouts, and ids are not reused.
+        assert!(
+            storage
+                .conn
+                .execute("DELETE FROM ota_rollouts WHERE id = 7", [])
+                .is_err()
+        );
+        let next = storage
+            .create_ota_rollout(
+                OtaKind::PiOs,
+                "pi-gateway",
+                5,
+                &ota_sha(5),
+                &device_list(&["pi-gateway-01"]),
+                4,
+            )
+            .expect("create rollout");
+        assert_eq!(next.id, 8);
+    }
+
+    #[test]
     fn another_package_with_the_rollout_version_is_not_a_success() {
         let dir = TempDir::new().expect("create temp dir");
         let (mut storage, _) = one_device_rollout(&dir);
@@ -4580,7 +4961,7 @@ mod tests {
         };
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 5);
+        assert_eq!(reopened.schema_version().expect("schema version"), 6);
         let package = reopened
             .ota_package(&meta.sha256)
             .expect("read")
@@ -4647,10 +5028,10 @@ mod tests {
     }
 
     #[test]
-    fn advisory_migration_creates_tables_and_checks_at_schema_version_5() {
+    fn advisory_migration_creates_tables_and_checks_at_the_newest_schema_version() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
         assert_eq!(storage.count_advisories().expect("count"), 0);
         assert!(
             storage
@@ -4814,7 +5195,7 @@ mod tests {
         }
 
         let mut storage = Storage::open(&path).expect("migrate store");
-        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.schema_version().expect("schema version"), 6);
         assert_eq!(storage.count().expect("count"), 1);
         assert_eq!(storage.count_advisories().expect("count"), 0);
         let stored = advisory("0004", 10);
@@ -4971,6 +5352,16 @@ mod tests {
             );
         }
         assert_eq!(storage.count().expect("count"), 7);
+
+        // A lower cap applies from the next new reading on.
+        storage
+            .ingest_capped(reading(3, 1, 2_000), 9_000, Some(2))
+            .expect("ingest");
+        assert_eq!(storage.count().expect("count"), 2);
+        storage
+            .ingest_capped(reading(3, 2, 2_000), 9_000, Some(2))
+            .expect("ingest");
+        assert_eq!(storage.count().expect("count"), 2);
     }
 
     #[test]
@@ -4997,11 +5388,11 @@ mod tests {
                     .record_advisory_capped(&third, Some(2))
                     .expect("third")
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 5);
+            assert_eq!(storage.schema_version().expect("schema version"), 6);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 5);
+        assert_eq!(reopened.schema_version().expect("schema version"), 6);
         assert_eq!(reopened.count_advisories().expect("count"), 2);
         assert_eq!(
             reopened.recent_advisories(10).expect("advisories"),

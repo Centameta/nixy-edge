@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path as UrlPath, State,
         rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
     },
     http::{StatusCode, header::CACHE_CONTROL},
@@ -1498,6 +1498,9 @@ async fn readings(
 struct OtaState {
     trust_store: Option<TrustStore>,
     storage: Option<Arc<StdMutex<Storage>>>,
+    /// The package that devices are downloading now, so that a chunk does not
+    /// read the whole package from the database.
+    sending: StdMutex<Option<Sending>>,
     max_package_bytes: usize,
     chunk_size: usize,
     heartbeat_timeout_ms: i64,
@@ -1508,7 +1511,64 @@ struct OtaState {
     storage_fault: StdMutex<Option<String>>,
 }
 
+/// How long a package stays in memory after the last chunk was read from it.
+const SENDING_IDLE: Duration = Duration::from_secs(60);
+
+/// A package held in memory while devices download it.
+struct Sending {
+    sha256: String,
+    bytes: Arc<Vec<u8>>,
+    used_at: Instant,
+}
+
 impl OtaState {
+    /// Returns the bytes of a stored package, from memory if it is the one that
+    /// was read last.
+    async fn package_bytes(&self, sha256: &str) -> Result<Option<Arc<Vec<u8>>>, String> {
+        {
+            let mut sending = self.lock_sending();
+            if let Some(sending) = sending.as_mut().filter(|held| held.sha256 == sha256) {
+                sending.used_at = Instant::now();
+                return Ok(Some(Arc::clone(&sending.bytes)));
+            }
+        }
+        let wanted = sha256.to_string();
+        let package = self
+            .storage_call(move |storage| {
+                storage
+                    .ota_package(&wanted)
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+        let Some(package) = package else {
+            return Ok(None);
+        };
+        let bytes = Arc::new(package.bytes);
+        *self.lock_sending() = Some(Sending {
+            sha256: sha256.to_string(),
+            bytes: Arc::clone(&bytes),
+            used_at: Instant::now(),
+        });
+        Ok(Some(bytes))
+    }
+
+    /// Frees the package in memory once no device has asked for it for a while.
+    fn drop_idle_package(&self, now: Instant) {
+        let mut sending = self.lock_sending();
+        if sending
+            .as_ref()
+            .is_some_and(|held| now.saturating_duration_since(held.used_at) >= SENDING_IDLE)
+        {
+            *sending = None;
+        }
+    }
+
+    fn lock_sending(&self) -> std::sync::MutexGuard<'_, Option<Sending>> {
+        self.sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// OTA is enabled only when both `--db` and `--ota-trusted-keys` are set.
     fn enabled(&self) -> bool {
         self.trust_store.is_some() && self.storage.is_some()
@@ -2064,6 +2124,15 @@ fn rollout_error_response(error: RolloutError) -> Response {
         RolloutError::DeviceBusy(_) => {
             ota_http_error(StatusCode::CONFLICT, "device_busy", error.to_string())
         }
+        RolloutError::DeviceOffline(_) => {
+            ota_http_error(StatusCode::CONFLICT, "device_offline", error.to_string())
+        }
+        RolloutError::WrongState(_) => {
+            ota_http_error(StatusCode::CONFLICT, "wrong_state", error.to_string())
+        }
+        RolloutError::UnknownRollout(_) => {
+            ota_http_error(StatusCode::NOT_FOUND, "unknown_rollout", error.to_string())
+        }
         RolloutError::Storage(_) => ota_http_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage",
@@ -2125,6 +2194,45 @@ async fn post_ota_rollout(
     }
 }
 
+/// `POST /ota/rollouts/{id}/resume`: continues a paused rollout.
+async fn resume_ota_rollout(State(ota): State<SharedOta>, UrlPath(id): UrlPath<i64>) -> Response {
+    change_ota_rollout(&ota, "resumed", move |storage| {
+        storage.resume_ota_rollout(id, now_unix_ms())
+    })
+    .await
+}
+
+/// `POST /ota/rollouts/{id}/cancel`: ends a rollout that has not completed.
+async fn cancel_ota_rollout(State(ota): State<SharedOta>, UrlPath(id): UrlPath<i64>) -> Response {
+    change_ota_rollout(&ota, "cancelled", move |storage| {
+        storage.cancel_ota_rollout(id, now_unix_ms())
+    })
+    .await
+}
+
+/// Runs one change to an existing rollout and returns the rollout.
+async fn change_ota_rollout(
+    ota: &OtaState,
+    done: &str,
+    change: impl FnOnce(&mut Storage) -> Result<Rollout, RolloutError> + Send + 'static,
+) -> Response {
+    if !ota.enabled() {
+        return ota_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ota_disabled",
+            OTA_DISABLED_DETAIL,
+        );
+    }
+    match ota.storage_call(move |storage| Ok(change(storage))).await {
+        Err(detail) => ota_http_error(StatusCode::INTERNAL_SERVER_ERROR, "storage", detail),
+        Ok(Ok(rollout)) => {
+            ota.log_line(&format!("OTA rollout {done} id={}", rollout.id));
+            ota_json_response(StatusCode::OK, OtaRolloutPayload::from(&rollout))
+        }
+        Ok(Err(error)) => rollout_error_response(error),
+    }
+}
+
 /// Builds the `/ota/status` snapshot for `now_ms` (or the disabled shape).
 async fn build_ota_status(ota: &OtaState, now_ms: i64) -> Result<OtaStatusPayload, String> {
     if !ota.enabled() {
@@ -2158,6 +2266,8 @@ fn ota_router(ota: SharedOta) -> Router {
             post(post_ota_package).layer(DefaultBodyLimit::max(max_package_bytes)),
         )
         .route("/ota/rollouts", post(post_ota_rollout))
+        .route("/ota/rollouts/{id}/resume", post(resume_ota_rollout))
+        .route("/ota/rollouts/{id}/cancel", post(cancel_ota_rollout))
         .route("/ota/status", get(get_ota_status))
         .with_state(ota)
 }
@@ -2255,22 +2365,14 @@ async fn handle_ota_chunk(ota: &OtaState, value: serde_json::Value) -> OtaQueryR
     if !is_lower_hex_64(&request.sha256) {
         return ota_query_error("invalid", "sha256 must be 64 lowercase hex characters");
     }
-    let sha256 = request.sha256.clone();
-    let fetched = ota
-        .storage_call(move |storage| {
-            storage
-                .ota_package(&sha256)
-                .map_err(|error| error.to_string())
-        })
-        .await;
-    let package = match fetched {
+    let package = match ota.package_bytes(&request.sha256).await {
         Ok(Some(package)) => package,
         Ok(None) => {
             return ota_query_error("not_found", format!("unknown package {}", request.sha256));
         }
         Err(detail) => return ota_query_error("error", detail),
     };
-    let Ok(total_size) = u64::try_from(package.bytes.len()) else {
+    let Ok(total_size) = u64::try_from(package.len()) else {
         return ota_query_error("error", "package size overflow");
     };
     if request.offset >= total_size {
@@ -2285,10 +2387,8 @@ async fn handle_ota_chunk(ota: &OtaState, value: serde_json::Value) -> OtaQueryR
     let Ok(start) = usize::try_from(request.offset) else {
         return ota_query_error("invalid", "offset is out of range");
     };
-    let end = start
-        .saturating_add(ota.chunk_size)
-        .min(package.bytes.len());
-    let Some(slice) = package.bytes.get(start..end) else {
+    let end = start.saturating_add(ota.chunk_size).min(package.len());
+    let Some(slice) = package.get(start..end) else {
         return ota_query_error("error", "chunk range is out of bounds");
     };
     OtaQueryReply::Chunk(OtaChunkReply {
@@ -2529,6 +2629,7 @@ async fn sweep_heartbeats(ota: SharedOta) {
     loop {
         ticks.tick().await;
         sweep_once(&ota, now_unix_ms()).await;
+        ota.drop_idle_package(Instant::now());
     }
 }
 
@@ -2742,6 +2843,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let ota = Arc::new(OtaState {
         trust_store: if ota_enabled { trust_store } else { None },
         storage: if ota_enabled { state.storage() } else { None },
+        sending: StdMutex::new(None),
         max_package_bytes: config.ota_max_package_bytes,
         chunk_size: config.chunk_size,
         heartbeat_timeout_ms: i64::try_from(config.heartbeat_timeout_ms).unwrap_or(i64::MAX),
@@ -4718,6 +4820,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store,
             storage: Some(storage),
+            sending: StdMutex::new(None),
             max_package_bytes,
             chunk_size,
             heartbeat_timeout_ms,
@@ -4745,6 +4848,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store,
             storage: None,
+            sending: StdMutex::new(None),
             max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
             chunk_size: DEFAULT_CHUNK_SIZE,
             heartbeat_timeout_ms: 15_000,
@@ -5489,6 +5593,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ota_rollout_can_be_resumed_and_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let sha = ota_fixture_sha("pi-os-v1.nixyota");
+        let request = rollout_request("pi-os", "pi-gateway", 1, &sha, &["pi-gateway-01"]);
+        let (status, _, _) = ota_response_json(create_rollout(&ota, request).await).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let resume = || resume_ota_rollout(State(Arc::clone(&ota)), UrlPath(1));
+        let (status, _, body) = ota_response_json(resume().await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "wrong_state");
+
+        let failed = serde_json::json!({
+            "schema": 1, "op": "heartbeat", "device_id": "pi-gateway-01",
+            "kind": "pi-os", "target": "pi-gateway", "installed_version": 0,
+            "installed_sha256": null, "state": "failed",
+            "detail": "rejected:download_failed", "attempt_sha256": sha,
+        });
+        ota_query(&ota, failed.clone()).await;
+        let (status, _, body) = ota_response_json(resume().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "in_progress");
+        assert_eq!(ota_query(&ota, failed).await["update"]["version"], 1);
+
+        let cancel = |id| cancel_ota_rollout(State(Arc::clone(&ota)), UrlPath(id));
+        let (status, _, body) = ota_response_json(cancel(1).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "cancelled");
+        let (status, _, body) = ota_response_json(cancel(2).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "unknown_rollout");
+
+        let lines = lines.lock().unwrap();
+        for line in ["OTA rollout resumed id=1", "OTA rollout cancelled id=1"] {
+            assert!(lines.iter().any(|logged| logged == line), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chunks_read_the_package_once_and_free_it_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ota, _lines) = enabled_ota_state(&dir);
+        let _ = ota_response_json(upload_fixture(&ota, "pi-os-v1.nixyota").await).await;
+        let chunk = serde_json::json!({
+            "schema": 1, "op": "chunk", "offset": 0,
+            "sha256": ota_fixture_sha("pi-os-v1.nixyota"),
+        });
+        let first = ota_query(&ota, chunk.clone()).await;
+        assert_eq!(first["outcome"], "chunk");
+
+        // The second chunk does not touch the database.
+        *ota.storage_fault.lock().unwrap() = Some("database read".to_string());
+        assert_eq!(ota_query(&ota, chunk.clone()).await, first);
+
+        ota.drop_idle_package(Instant::now());
+        assert!(ota.sending.lock().unwrap().is_some());
+        ota.drop_idle_package(Instant::now() + SENDING_IDLE);
+        assert_eq!(ota_query(&ota, chunk).await["outcome"], "error");
+    }
+
+    #[tokio::test]
     async fn ota_query_chunk_serves_base64_slices_and_errors() {
         let dir = tempfile::tempdir().unwrap();
         let (ota, _lines) = ota_state_with(
@@ -5547,6 +5714,8 @@ mod tests {
         .await;
         assert_eq!(missing["outcome"], "not_found");
 
+        // The package is read from the database again once it left memory.
+        ota.drop_idle_package(Instant::now() + SENDING_IDLE);
         *ota.storage_fault.lock().unwrap() = Some("injected failure".to_string());
         let reply = ota_query(
             &ota,
@@ -5981,6 +6150,7 @@ mod tests {
             let ota = Arc::new(OtaState {
                 trust_store: Some(ota_trust_store()),
                 storage: Some(storage),
+                sending: StdMutex::new(None),
                 max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
                 chunk_size: DEFAULT_CHUNK_SIZE,
                 heartbeat_timeout_ms: 15_000,
@@ -6000,6 +6170,7 @@ mod tests {
         let ota = Arc::new(OtaState {
             trust_store: Some(ota_trust_store()),
             storage: Some(storage),
+            sending: StdMutex::new(None),
             max_package_bytes: DEFAULT_OTA_MAX_PACKAGE_BYTES,
             chunk_size: DEFAULT_CHUNK_SIZE,
             heartbeat_timeout_ms: 15_000,

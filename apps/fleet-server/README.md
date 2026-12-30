@@ -137,13 +137,23 @@ All OTA HTTP responses send `Cache-Control: no-store`:
   identical `in_progress`/`paused` rollout, `400` invalid or package
   mismatch, `404` unknown package, `409` a listed device already has an
   `in_progress` rollout.
+- `POST /ota/rollouts/<id>/resume` — continues a `paused` rollout. Devices that
+  are not updated yet become `pending` again and are offered the package once
+  more. A device that rolled this package back refuses it, which pauses the
+  rollout again: it needs a package with a higher version. `409` with
+  `wrong_state` when the rollout is not paused, `device_offline` when a device
+  that is not updated yet sends no heartbeats, or `device_busy` when another
+  rollout has taken a device.
+- `POST /ota/rollouts/<id>/cancel` — ends an `in_progress` or `paused` rollout.
+  Nothing more is offered; a device that already has the package may still
+  install it. Both return `200` with the rollout, or `404` for an unknown id.
 - `GET /ota/status` —
   `{"schema":1,"enabled":true,"packages":[...],"devices":[...],"rollouts":[...]}`.
   Packages carry `sha256`, `kind`, `target`, `version`, `label`, and `size`;
   devices carry `installed_version`, `installed_sha256`, `state`, `detail`,
   `last_heartbeat_at_ms`, and `heartbeat:"online"|"stale"` computed from
-  `--heartbeat-timeout-ms`; rollouts carry `state:"in_progress"|"paused"|"completed"`,
-  `canary`, timestamps, and per-device rows in list order.
+  `--heartbeat-timeout-ms`; rollouts carry
+  `state:"in_progress"|"paused"|"completed"|"cancelled"`, `canary`, timestamps, and per-device rows in list order.
 
 `bench/gateway/ota` is a Zenoh queryable (declared only when OTA is enabled)
 using JSON `schema: 1` envelopes and the same `Storage` mutex as the HTTP
@@ -174,7 +184,7 @@ device that polls again without having installed the package is offered it again
 any `rolled_back`/`failed` report about the rollout's package or stale heartbeat
 pauses the rollout; a
 rollout completes when every listed device reports `active` at the rollout
-version. Paused and completed rollouts do not block a new rollout.
+version. Only `in_progress` rollouts block a new rollout for their devices.
 
 Logs:
 
@@ -183,6 +193,7 @@ Logs:
 - `OTA rollout created id=<id> version=<v> sha256=<hex> devices=<n> canary=<id>`
 - `OTA rollout paused id=<id> device=<id> reason=<rolled_back|failed|heartbeat_stale>`
 - `OTA rollout completed id=<id> version=<v>`
+- `OTA rollout resumed id=<id>` and `OTA rollout cancelled id=<id>`
 - `OTA heartbeat device=<id> version=<v> state=<state>`
 - `OTA heartbeat stale device=<id> age_ms=<n>`
 - `OTA heartbeat recovered device=<id>`

@@ -507,8 +507,11 @@ is back on the previous release).
   `201` with the rollout JSON, `200` for an identical existing in-progress or
   paused rollout, `400` invalid/package mismatch, `404` unknown package,
   `409` a device already has an `in_progress` rollout, `503` OTA disabled.
+- **`POST /ota/rollouts/<id>/resume`** and **`POST /ota/rollouts/<id>/cancel`** —
+  continue a `paused` rollout, or end one that has not completed. The rules are
+  in the [fleet server README](../apps/fleet-server/README.md#signed-ota).
 - **`GET /ota/status`** — returns
-  `{"schema":1,"enabled":true|false,"packages":[{"sha256","kind","target","version","label","size"}],"devices":[{"device_id","kind","target","installed_version","installed_sha256","state","detail","last_heartbeat_at_ms","heartbeat":"online"|"stale"}],"rollouts":[{"id","kind","target","version","sha256","state":"in_progress"|"paused"|"completed","canary","created_at_ms","updated_at_ms","devices":[{"device_id","position","state":"pending"|"in_progress"|"active"|"rolled_back"|"failed","detail","updated_at_ms"}]}]}`.
+  `{"schema":1,"enabled":true|false,"packages":[{"sha256","kind","target","version","label","size"}],"devices":[{"device_id","kind","target","installed_version","installed_sha256","state","detail","last_heartbeat_at_ms","heartbeat":"online"|"stale"}],"rollouts":[{"id","kind","target","version","sha256","state":"in_progress"|"paused"|"completed"|"cancelled","canary","created_at_ms","updated_at_ms","devices":[{"device_id","position","state":"pending"|"in_progress"|"active"|"rolled_back"|"failed","detail","updated_at_ms"}]}]}`.
   When OTA is disabled, `enabled` is `false` and the arrays are empty.
 
 #### 4.3.4 `ota-agent` HTTP API and CLI
