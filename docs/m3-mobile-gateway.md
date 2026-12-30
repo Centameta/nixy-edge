@@ -10,6 +10,9 @@ collect and plot data locally, upload it when connected, deduplicate across
 phone and Pi, and manage local configuration without silently overriding cloud
 changes.
 
+That roadmap is background only: the built stack replaces its component choices
+([decision 16](decisions.md#16-the-built-stack-replaces-older-roadmaps)).
+
 The slice splits in two:
 
 - **Container-verifiable (M3-1 .. M3-13):** a second gateway peer

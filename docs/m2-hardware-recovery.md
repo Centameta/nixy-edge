@@ -14,6 +14,9 @@ additional field link with a real device, test field-link loss separately from
 uplink loss, plus reboot, capacity limits, and recovery, and decide whether
 nodes retain readings with neither gateway available.
 
+That roadmap is background only: the built stack replaces its component choices
+([decision 16](decisions.md#16-the-built-stack-replaces-older-roadmaps)).
+
 The slice splits in two:
 
 - **Container-verifiable (M2-1 .. M2-12):** firmware periodic reporting and

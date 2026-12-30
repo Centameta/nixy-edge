@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before.
+- Older roadmaps no longer overrule the built stack (Rust, Zenoh, SQLite, Leptos); see decision 16 in `docs/decisions.md`.
 
 ### Added
 

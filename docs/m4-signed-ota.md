@@ -11,6 +11,9 @@ It closes the **M4 outcome**: prove verified installation, failed-update
 recovery and rollback, rollout status, and mobile-assisted delivery. Treat Pi
 OS and MCU firmware updates separately.
 
+That roadmap is background only: the built stack replaces its component choices
+([decision 16](decisions.md#16-the-built-stack-replaces-older-roadmaps)).
+
 The slice splits in two:
 
 - **Container-verifiable (M4-1 .. M4-14):** a signed update package format and

@@ -171,7 +171,10 @@ real product under all conditions. This work does not block durable replay.
 ## Blueprint alignment
 
 The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
-describes the target stack, not the current release. This repo proves offline
+describes a direction, not the current release. Where it or an older roadmap
+names another component than the one built here, the built one stays
+([decision 16](decisions.md#16-the-built-stack-replaces-older-roadmaps)).
+This repo proves offline
 collection and replay, the container-verifiable signed OTA slice, and the M5
 container analytics slice (fixed-point EWMA baseline, signed model packages,
 and server-side advisory alerts); Pi edge inference, field accuracy, and

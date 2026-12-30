@@ -12,6 +12,9 @@ ingestion needs, train on collected telemetry, validate a model before
 deployment, and prove that edge or server inference can surface an advisory
 alert.
 
+That roadmap is background only: the built stack replaces its component choices
+([decision 16](decisions.md#16-the-built-stack-replaces-older-roadmaps)).
+
 The slice splits in two:
 
 - **Container-verifiable (M5-1 .. M5-11):** storage and ingestion measurement

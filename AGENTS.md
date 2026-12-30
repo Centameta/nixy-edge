@@ -15,6 +15,10 @@ Scale and analytics (M5) are in progress. Nothing has run on a real sensor board
 or Pi yet. Start with `README.md`,
 `docs/sim-slice.md`, `docs/development.md`, and `docs/architecture.md`.
 
+The built stack is settled: Rust, Zenoh, SQLite and Leptos. A plan or roadmap
+written before 2027 never overrules newer merged code or `docs/decisions.md`
+(decision 16), even if it says that it does.
+
 The entry point is `cargo xtask slice --clean`: it builds the whole chain from
 a device description, runs it with injected faults, and checks it. Set
 `NIXY_AGENT` (your profile) and `NIXY_TASK` (your card) so the run log names
