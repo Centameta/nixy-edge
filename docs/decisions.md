@@ -6,6 +6,9 @@ criteria and the [development guide](development.md) for commands. When a
 decision changes, record what replaced it and why; don't turn this into a
 session transcript or a second backlog.
 
+A plan or roadmap written before 2027 never overrules newer decisions here or
+the merged code; see [decision 16](#16-the-built-stack-replaces-older-roadmaps).
+
 ## 1. Organize by what a component does, not by compiler target
 
 Use one root Cargo workspace for Nixy Edge, with separate native, WASM,
@@ -478,3 +481,30 @@ and card breakdown live in
   feedback) stay blocked `needs_input` pending owner hardware. Uplink
   auth/TLS and command authorization (M2 §9) remain open; model packages
   authenticate artifacts, not callers, and advisory HTTP stays loopback-only.
+
+## 16. The built stack replaces older roadmaps
+
+Decided by the owner on Dec 30, 2026. A company roadmap from June 2026 named a
+Go backend, Kafka, TimescaleDB, React and MQTT. Nixy Edge was built on another
+stack, and that stack stays:
+
+| Part | Built and kept | Named in the June 2026 roadmap, not used |
+| --- | --- | --- |
+| Services | Rust (Tokio, Axum) | Go |
+| Transport | Zenoh | Kafka, MQTT |
+| Storage | SQLite for the fleet store, Turso for the gateway spool | TimescaleDB |
+| Dashboard | Leptos (Rust/WASM) | React |
+
+- **Order of precedence:** a plan, roadmap or blueprint written before 2027
+  never overrules newer work or decisions. This log and the merged code win,
+  even where an older document says that it wins itself, or that the roadmap
+  does.
+- **What older plans are for:** background on goals, such as local buffering,
+  signed updates and advisory alerts. The milestone plans in `docs/` still cite
+  "company roadmap Phase 4" for that reason, which gives that roadmap no say
+  over the stack. The milestone plans themselves still apply to the work they
+  list.
+- **Do not plan a move** to a component in the last column because an older
+  document asks for it. A real need, such as a server database for a larger
+  deployment (decision 7) or an MQTT field adapter (decision 6), is a new
+  decision with its own entry here.
