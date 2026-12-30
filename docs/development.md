@@ -535,6 +535,10 @@ listed in the matching version-2 ack; unlisted rows stay pending.
 | `--chunk-size <n>` / `--chunk-size=<n>` (fleet server) | — | `16384` (allowed `1..=65536`) |
 | `--heartbeat-timeout-ms <n>` / `--heartbeat-timeout-ms=<n>` (fleet server) | — | `15000` |
 | `--heartbeat-sweep-ms <n>` / `--heartbeat-sweep-ms=<n>` (fleet server) | — | `1000` |
+| `--advisory-model-package <path>` / `--advisory-model-package=<path>` (fleet server) | — | unset: advisory inference disabled |
+| `--advisory-canary-node <32 hex>` / `--advisory-canary-node=<32 hex>` (fleet server) | — | unset: all nodes scored; requires `--advisory-model-package` |
+| `--readings-max-rows <n>` / `--readings-max-rows=<n>` (fleet server) | `NIXY_READINGS_MAX_ROWS` | `10000000` (must be > 0) |
+| `--advisories-max-rows <n>` / `--advisories-max-rows=<n>` (fleet server) | `NIXY_ADVISORIES_MAX_ROWS` | `100000` (must be > 0) |
 | `--store <path>` / `--store=<path>` (mobile gateway) | `NIXY_MOBILE_STORE` | `nixy-mobile.db` |
 | `--store-max-rows <n>` / `--store-max-rows=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_ROWS` | `10000` (pending rows) |
 | `--store-max-bytes <n>` / `--store-max-bytes=<n>` (mobile gateway) | `NIXY_MOBILE_STORE_MAX_BYTES` | `16777216` (pending payload bytes) |
@@ -554,6 +558,8 @@ listed in the matching version-2 ack; unlisted rows stay pending.
 | `--health-timeout-ms <n>` / `--health-timeout-ms=<n>` (ota-agent) | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
 | `--heartbeat-interval-ms <n>` / `--heartbeat-interval-ms=<n>` (ota-agent) | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
 | positional `ADDR` (ota-agent) | — | `127.0.0.1:8084` (loopback only) |
+| `--replay <dataset.jsonl>` / `--replay=<dataset.jsonl>` (node-sim) | — | unset: publish the repeatable temperature sequence |
+| `--interval-ms <n>` / `--interval-ms=<n>` (node-sim) | `NIXY_INTERVAL_MS` | `1000` (must be > 0; overrides `NIXY_INTERVAL_MS`) |
 
 Flags win over environment variables; empty flag values, zero `max_rows` or
 `max_bytes`, batch sizes outside `1..=16` (zero, above 16, or non-integer),
@@ -578,6 +584,12 @@ rules: `--trusted-keys` is required and validated at startup, every cap and
 timeout must be positive, and its positional `ADDR` must be a loopback address.
 The fleet-server OTA flags are described in
 [`apps/fleet-server/README.md`](../apps/fleet-server/README.md#signed-ota).
+The fleet-server advisory and growth-cap flags are described in
+[`apps/fleet-server/README.md`](../apps/fleet-server/README.md#advisory-inference):
+`--advisory-canary-node` requires `--advisory-model-package`,
+`--advisory-model-package` requires `--ota-trusted-keys` at startup, and both
+`--readings-max-rows` and `--advisories-max-rows` must be positive. `node-sim`
+rejects unknown flags and a non-positive `--interval-ms`.
 
 To reproduce the outage and replay path by hand with the three terminals
 above:
@@ -604,8 +616,10 @@ live display. Use
 original 16-byte `node` and `record` IDs and `temperature_centi_c`. The
 simulator starts its sequence again when restarted; `/readings` serves only
 the latest 128 readings (from SQLite when `--db` is set, otherwise from the
-in-process window). The bundled configurations bind to loopback and are for
-local testing, not deployment.
+in-process window). With `--advisory-model-package` configured,
+`curl --fail http://127.0.0.1:8080/advisories` returns the advisory alerts
+(see [Advisory analytics](#advisory-analytics-m5)). The bundled configurations
+bind to loopback and are for local testing, not deployment.
 
 If the browser refuses the connection after a successful smoke check, start
 the manual bench above: the check uses a temporary HTTP port and stops its
@@ -695,9 +709,10 @@ adds the signed update path:
   `id="ota-status"` panel from `GET /ota/status` (no rollout trigger while
   command authorization is open).
 - `cargo xtask ota-package` builds a signed `pi-os` package from a payload
-  directory and `cargo xtask ota-image` builds a signed `stm32-node` package
-  from a raw MCU image; see
-  [`crates/ota/README.md`](../crates/ota/README.md#signing-cli-cargo-xtask-ota-package--ota-image).
+  directory, `cargo xtask ota-image` builds a signed `stm32-node` package
+  from a raw MCU image, and `cargo xtask model-package` builds a signed
+  `model` package (see [Advisory analytics](#advisory-analytics-m5)); see
+  [`crates/ota/README.md`](../crates/ota/README.md#signing-cli-cargo-xtask-ota-package--ota-image--model-package).
 - `bench/fixtures/ota/` holds the deterministic, non-sensitive test fixtures
   used by the checks: `test-seed.txt` (explicit test-only 32-byte seed, never
   valid for deployment), `test-trusted-keys.json` (key ids 1–3), tiny
@@ -711,6 +726,89 @@ adds the signed update path:
   [`apps/mobile-gateway/README.md`](../apps/mobile-gateway/README.md#ota-package-cache-and-mobile-assisted-delivery-srcotars),
   [`crates/storage/README.md`](../crates/storage/README.md#ota-state), and
   [`firmware/stm32-bootloader/README.md`](../firmware/stm32-bootloader/README.md).
+
+### Advisory analytics (M5)
+
+The M5 container slice ([M5 scale and analytics plan](m5-scale-analytics.md),
+[decision 15](decisions.md#15-m5-scale-and-analytics-fixed-point-ewma-baseline-signed-model-packages-advisory-alerts-and-growth-caps))
+adds the fixed-point EWMA baseline and server-side advisory alerts:
+
+- `crates/features` holds the shared schema-1 temperature feature contract
+  (`ALGORITHM = "ewma_control"`, `temperature_centi_c` → milli-Celsius) and
+  the integer `EwmaState` update. It is `no_std`/`core`-only; check it with
+  `cargo check --locked -p features --target thumbv7em-none-eabihf`.
+- `crates/inference` parses and validates canonical `model.json` and
+  `model-eval.json` schema-1 artifacts and scores readings per node into
+  `high`/`medium`/`low` confidence bands and `advisory` or
+  `needs_human_inspection` routing. It does not link the training stack.
+- `model-trainer` exports fleet readings and trains/evaluates the baseline:
+
+  ```sh
+  model-trainer export --db <fleet.db> [--node <32 hex>] --out <dataset.jsonl>
+  model-trainer train --dataset <dataset.jsonl> --model-id <id> --model-version <n> \
+    --out <model.json> [--allow-unlabeled]
+  model-trainer eval --model <model.json> --dataset <file.jsonl> \
+    --out <model-eval.json> [--gate]
+  ```
+
+  Datasets are schema-1 JSONL rows (`node`, `record`, `received_at_ms`,
+  `temperature_centi_c`, `label`, `source`); `train` fits only `normal` rows
+  (plus `unlabeled` with `--allow-unlabeled`), and `eval --gate` exits
+  non-zero when the §4.4 thresholds are not met. `model-trainer export` writes
+  `label: "unlabeled"`, `source: "recorded"` rows.
+- `cargo xtask model-package` builds a signed `model` package from the exact
+  `model.json` and `model-eval.json` bytes (default target `fleet-server`;
+  `pi-gateway` is reserved for the hardware-gated edge decision):
+
+  ```sh
+  cargo xtask model-package --model <model.json> --eval <model-eval.json> \
+    [--target fleet-server] --version <n> --label <label> \
+    --key-file <seed> --key-id <k> --out <file.nixyota>
+  ```
+
+  The CLI refuses a missing, failing, or mismatched evaluation report; see
+  [`crates/ota/README.md`](../crates/ota/README.md#model-m5-5-docsm5-scale-analyticsmd-45).
+- `fleet-server` enables advisory inference only with
+  `--advisory-model-package <path>` and `--ota-trusted-keys <path>`; startup
+  verifies the signed `model` package for target `fleet-server`, logs
+  `Advisory model loaded ...`, and rejects tampered, bad-eval, wrong-target,
+  or unknown-key packages with `Advisory model rejected`. Only inserted
+  readings are scored; advisories log `Advisory alert ...` and are stored in
+  `advisories` (never in `/faults`). `--advisory-canary-node <32 hex>`
+  restricts scoring to that node until a restart without the flag.
+- `GET /advisories` returns schema-1 JSON: `enabled`, the loaded `model`
+  (`model_id`, `model_version`, `model_sha256`, `algorithm`), `scope` (`all`
+  or `canary` with the node), and the latest 128 advisories oldest first.
+  Each advisory carries `advisory_id`, `model_id`, `model_version`,
+  `model_sha256`, `node`, `record`, `detected_at_ms`, `score_milli_sigma`,
+  `confidence`, `routing`, and `detail`. With `--db`,
+  `--readings-max-rows` (default `10000000`) and `--advisories-max-rows`
+  (default `100000`) cap the SQLite tables with oldest-first eviction and
+  `Evicted readings`/`Evicted advisories` log lines.
+- `node-sim --replay <dataset.jsonl> [--interval-ms <n>]` publishes each
+  dataset row once as an ordinary v1 `Telemetry` frame in file order, logs
+  `Replayed N readings`, and exits; `--interval-ms` (default `1000`)
+  overrides `NIXY_INTERVAL_MS`.
+- `apps/dashboard` polls `GET /advisories` and renders the read-only
+  `id="advisory-alerts"` panel (model/version/scope, confidence, routing,
+  `Needs Human Inspection`, `Advisory analytics unavailable`).
+- `bench/fixtures/analytics/` holds the deterministic synthetic fixtures:
+  `dataset-normal-v1.jsonl`, `dataset-eval-v1.jsonl`,
+  `dataset-eval-fail-v1.jsonl`, golden `model-v1.json`, `model-eval-v1.json`,
+  `model-eval-fail-v1.json`, `advisory-replay-v1.jsonl` for `node-sim
+  --replay`, and the signed `model-v1*.nixyota` packages built with the
+  test-only seed in `bench/fixtures/ota/`.
+  `bench/fixtures/dashboard/advisories.json` feeds the dashboard check.
+- `bash bench/check-advisory.sh` and `bash bench/check-scale.sh` exercise the
+  advisory path and the storage/ingestion measurements described above.
+- Full contracts:
+  [`crates/features/README.md`](../crates/features/README.md),
+  [`crates/inference/README.md`](../crates/inference/README.md),
+  [`apps/model-trainer/README.md`](../apps/model-trainer/README.md),
+  [`apps/fleet-server/README.md`](../apps/fleet-server/README.md#advisory-inference),
+  [`apps/dashboard/README.md`](../apps/dashboard/README.md#advisory-alerts),
+  [`apps/node-sim/README.md`](../apps/node-sim/README.md#replay-mode), and
+  [`crates/storage/README.md`](../crates/storage/README.md#advisories-and-caps).
 
 ## Running the browser-controlled bench
 

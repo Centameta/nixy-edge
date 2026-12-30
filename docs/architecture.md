@@ -33,7 +33,12 @@ workspace; `cargo xtask` orchestrates checks that use both.
   configuration and SQL migrations can use their native formats.
 - The trainer exports a versioned model artifact. The Pi or server can load
   and score it without linking the training stack. Share feature definitions
-  so training and inference interpret telemetry the same way.
+  so training and inference interpret telemetry the same way. **M5 container
+  slice landed**: `apps/model-trainer` exports, trains, and evaluates the
+  schema-1 EWMA baseline, `crates/features` holds the shared fixed-point
+  feature contract, `crates/inference` validates and scores the artifact, and
+  `fleet-server` performs server-side scoring with signed `model` packages;
+  edge inference on a Pi remains gated on M5-H1.
 - Before enabling remote management, define who may issue a configuration
   and how the target is authenticated. OTA artifact verification is a
   separate trust boundary.
@@ -99,11 +104,11 @@ Neither the codec nor source IDs provide authentication.
 | S1. Simulated slice | Prove the workflow in simulation before the hardware cards: one command builds firmware from a device description, runs node, gateway, server and dashboard, injects four fault types, and shows each one as detected. **Done**; see [the simulated slice](sim-slice.md). The hardware cards M2-13..M2-16 come next. |
 | M3. Mobile gateway | Collect and plot data locally, upload it when connected, deduplicate across phone and Pi, and manage local configuration without silently overriding cloud changes. See [M3 mobile gateway plan](m3-mobile-gateway.md) (container-verifiable slice M3-1..M3-13, physical-phone split M3-H1..M3-H2). **Container slice landed**: `apps/mobile-gateway`, the `apps/mobile-ui` PWA, phone/Pi dedupe, and the durable config conflict policy are merged; physical phone validation (M3-H1, M3-H2) is hardware-gated and records evidence in [hosts/mobile/README.md](../hosts/mobile/README.md). |
 | M4. Signed OTA | Prove verified installation, failed-update recovery and rollback, rollout status, and mobile-assisted delivery. Treat Pi OS and MCU firmware updates separately. See [M4 signed OTA plan](m4-signed-ota.md) (container-verifiable slice M4-1..M4-14, physical-hardware split M4-H1..M4-H3). **Container slice landed**: `crates/ota`, `apps/ota-agent`, fleet-server rollouts and heartbeats, the mobile Updates view, the dashboard read-only status panel, and the `firmware/stm32-bootloader` Embassy Boot evaluation are merged; physical OTA validation (M4-H1..M4-H3) is hardware-gated and records evidence in [hosts/rpi/README.md](../hosts/rpi/README.md) and [firmware/stm32-node/README.md](../firmware/stm32-node/README.md). |
-| M5. Scale and analytics | Measure storage and ingestion needs. Train on collected telemetry, validate a model before deployment, and prove that edge or server inference can surface an advisory alert. See [M5 scale and analytics plan](m5-scale-analytics.md) (container-verifiable slice M5-1..M5-11, physical-hardware split M5-H1..M5-H3). |
+| M5. Scale and analytics | Measure storage and ingestion needs. Train on collected telemetry, validate a model before deployment, and prove that edge or server inference can surface an advisory alert. See [M5 scale and analytics plan](m5-scale-analytics.md) (container-verifiable slice M5-1..M5-11, physical-hardware split M5-H1..M5-H3). **Container slice landed**: storage/ingestion measurement and caps (`bench/check-scale.sh`), `crates/features`, `crates/inference`, `apps/model-trainer`, signed `model` packages (`crates/ota`, `cargo xtask model-package`), fleet-server advisory scoring with `GET /advisories`, `node-sim --replay`, and the dashboard advisory alerts panel are merged; Pi inference measurement, field telemetry capture, and fleet canary validation (M5-H1..M5-H3) are hardware-gated and record evidence in [hosts/rpi/README.md](../hosts/rpi/README.md). |
 
 ## Simulation and device management roadmap
 
-The first slice is implemented locally, and the M4 container slice is
+The first slice is implemented locally, and the M4 and M5 container slices are
 implemented; later slices are planned.
 
 1. **Process controls.** The [browser-controlled bench](development.md#running-the-browser-controlled-bench)
@@ -125,7 +130,9 @@ implemented; later slices are planned.
    OTA rollout and heartbeat status panel (`id="ota-status"`) to the dashboard;
    triggering signed OTA rollouts from the dashboard remains open until
    command authorization exists. Keep Pi OS and STM32 firmware updates
-   separate.
+   separate. M5 adds a read-only advisory alerts panel
+   (`id="advisory-alerts"`) from `GET /advisories`; advisories are decision
+   support only and trigger no device command.
 4. **Device and circuit debugging.** Start with repeatable sensor input and
    fault injection. Add register inspection, peripheral inputs, and circuit
    interactions for supported STM32 targets using a board emulator or
@@ -165,12 +172,15 @@ real product under all conditions. This work does not block durable replay.
 
 The [Centameta blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html)
 describes the target stack, not the current release. This repo proves offline
-collection and replay and the container-verifiable signed OTA slice; AI is
-still planned.
+collection and replay, the container-verifiable signed OTA slice, and the M5
+container analytics slice (fixed-point EWMA baseline, signed model packages,
+and server-side advisory alerts); Pi edge inference, field accuracy, and
+fleet canary validation are hardware-gated, and the blueprint's cloud layers
+remain planned.
 
 | Rust-first blog goal | Repo milestones and decisions |
 | --- | --- |
 | 1. Cargo/Nix monorepo and binary cache | M0 provides the pinned workspace and Postcard codec. Keep `rust-overlay` for now; Fenix/Crane, Attic, and Headscale/WireGuard are not configured here. Add stream framing for the M2 UART link: line-delimited ASCII frames (`encode_uart_line`/`decode_uart_line` in `crates/wire-protocol`); COBS binary framing is deferred until a link proves line framing insufficient. |
 | 2. Cross-platform edge and offline OTA | M1/M2 prove the gateway and offline recovery; M3 adds the phone-side Rust gateway and Leptos/WASM PWA served on loopback ([decision 13](decisions.md#13-m3-mobile-gateway-pwa-client-phone-gateway-store-and-config-conflict-policy); container slice, physical phone validation pending); M4 adds signed `pi-os`/`stm32-node` packages, `ota-agent` activation with health-checked rollback, fleet rollouts and heartbeats, and mobile-assisted delivery ([decision 14](decisions.md#14-m4-signed-ota-package-format-separate-pi-os-and-mcu-paths-rollbackheartbeats-and-mobile-assisted-delivery); container slice landed, physical Pi validation M4-H1 pending). The 8 GB image and update-size budgets are targets to measure on hardware, not verified capabilities; M4 proves a signed host software bundle, not a full OS image. |
-| 3. Cloud, dashboard, and AI | M1 targets durable ingestion and dashboard visibility before M5 adds analytics. The [stack decision](decisions.md#7-select-rust-components-by-milestone) selects Turso for the gateway spool and SQLite for the fleet store rather than adopting the blueprint's PostgreSQL stack. |
+| 3. Cloud, dashboard, and AI | M1 targets durable ingestion and dashboard visibility; the M5 container slice adds the fixed-point EWMA baseline, signed `model` packages, server-side advisory scoring with confidence bands and `Needs Human Inspection` routing, `GET /advisories`, and a read-only dashboard advisory panel ([decision 15](decisions.md#15-m5-scale-and-analytics-fixed-point-ewma-baseline-signed-model-packages-advisory-alerts-and-growth-caps); container slice landed, Pi edge inference and field accuracy hardware-gated in M5-H1/M5-H2). The [stack decision](decisions.md#7-select-rust-components-by-milestone) selects Turso for the gateway spool and SQLite for the fleet store rather than adopting the blueprint's PostgreSQL stack. |
 | 4. Embassy on STM32 | M2 covers physical telemetry; M4 covers signed MCU firmware updates separately from Pi OS updates: `firmware/stm32-bootloader` is a compile/link-verified Embassy Boot evaluation with host-tested §4.7.2 layout constants, while swap/revert/power-loss behavior is hardware-gated (M4-H2, M4-H3) and recorded in [firmware/stm32-bootloader/README.md](../firmware/stm32-bootloader/README.md). Compiling the codec for Cortex-M does not validate STM32 firmware. |

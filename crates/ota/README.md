@@ -129,8 +129,10 @@ Example:
 | `files` | Exactly two entries in fixed order: `model.json` then `model-eval.json`, each mode `0644` (`420`), non-empty, with `size` and `sha256`. Concatenated sizes equal `payload_size`; paths are fixed (no traversal or extra files). |
 
 The payload is the concatenation `model.json` followed by `model-eval.json`
-(`payload_size` and `payload_sha256` cover the concatenation). `version` must
-equal `model.json`'s `model_version`. `model.json` is parsed with
+(`payload_size` and `payload_sha256` cover the concatenation). The kind-specific
+manifest is `ModelManifest`; `build_model_package` builds it and
+`Package::verify_for(&store, PackageKind::Model, target)` validates it.
+`version` must equal `model.json`'s `model_version`. `model.json` is parsed with
 `crates/inference::ModelArtifact` (schema 1, valid algorithm/feature schema/
 parameters/training) and `model-eval.json` with
 `crates/inference::EvaluationReport`: it must be schema 1, `passed: true`, and

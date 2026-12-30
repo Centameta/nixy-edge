@@ -6,7 +6,7 @@ automotive prototype. The [Centameta blueprint](https://centameta.com/blogs/2026
 informs the roadmap.
 
 **Current status: the simulated slice (S1) and the container-verifiable M2,
-M3, and M4 slices work end to end.** STM32 firmware built from a device
+M3, M4, and M5 slices work end to end.** STM32 firmware built from a device
 description runs in LabWired with a modeled BME280. Its readings go through
 the edge gateway and fleet server to the Rust/WASM dashboard, which also lists
 detected node faults. Storage is durable: the gateway spools telemetry in
@@ -20,9 +20,18 @@ Ed25519 OTA packages (`crates/ota`), the `apps/ota-agent` install and rollback
 agent, fleet-server rollouts and heartbeats with a read-only dashboard status
 panel, mobile-assisted delivery from the phone PWA, and the
 `firmware/stm32-bootloader` Embassy Boot evaluation for the STM32 MCU path.
+M5 adds storage and ingestion measurement with readings and advisory growth
+caps (`bench/check-scale.sh`), the schema-1 fixed-point EWMA baseline shared by
+`crates/features`, `crates/inference`, and `apps/model-trainer`, signed `model`
+packages (`crates/ota`, `cargo xtask model-package`), server-side advisory
+scoring with confidence bands and `GET /advisories` in the fleet server, a
+read-only dashboard advisory alerts panel, and deterministic
+`node-sim --replay` datasets (`bench/check-advisory.sh`).
 All of it is simulation or container checks; physical hardware
-(M2-13..M2-16), physical phone validation (M3-H1, M3-H2), and physical OTA
-validation (M4-H1..M4-H3) are still pending.
+(M2-13..M2-16), physical phone validation (M3-H1, M3-H2), physical OTA
+validation (M4-H1..M4-H3), and the M5 hardware steps (M5-H1..M5-H3: Pi
+inference measurement, field telemetry capture, and fleet canary rollout) are
+still pending.
 
 ## Try it in one container
 
@@ -89,7 +98,7 @@ firmware, with a page to stop and restart its processes, see
 
 nixy-edge implements the edge tier of Centameta's [Unified Rust-First Fleet & AI Architectural Blueprint](https://centameta.com/blogs/2026/12/09_unified_rust_devices.html). Collection and the safety-critical runtime stay in Rust and NixOS, with the local bench and a shared versioned wire codec proving the data path end to end.
 
-The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. The phone-side mobile gateway stores and plots readings locally and syncs through the same fleet server, and the M4 container slice adds signed OTA packages, rollouts, and mobile-assisted delivery. MQTT/J1939 vehicle buses and the blueprint's cloud and AI layers remain roadmap work, and physical OTA validation on a Pi and NUCLEO-F103RB is hardware-gated; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
+The current stack is Rust + NixOS + Zenoh: the node simulator publishes telemetry, the edge gateway relays it over Zenoh, the fleet server exposes the HTTP readings API, and the Rust/WASM dashboard renders the live readings. The phone-side mobile gateway stores and plots readings locally and syncs through the same fleet server; the M4 container slice adds signed OTA packages, rollouts, and mobile-assisted delivery; and the M5 container slice adds the fixed-point EWMA baseline, signed `model` packages, and server-side advisory alerts with confidence bands (`GET /advisories`). MQTT/J1939 vehicle buses and the blueprint's cloud layers remain roadmap work; Pi edge inference, field accuracy, and fleet canary validation (M5-H1..M5-H3) and physical OTA validation on a Pi and NUCLEO-F103RB are hardware-gated; [Architecture and roadmap](docs/architecture.md#blueprint-alignment) maps each blueprint layer to its milestone.
 
 ## Monorepo layout
 
@@ -99,31 +108,31 @@ apps/
   node-sim/src/main.rs       Simulated node (implemented)
   edge-gateway/src/main.rs   Zenoh relay with Turso spool and replay (implemented)
   labwired-node/src/main.rs  Device firmware in LabWired, connected to the gateway (implemented)
-  fleet-server/src/main.rs   HTTP readings, config, and OTA API with SQLite store (implemented)
-  dashboard/src/main.rs      Rust/WASM live bench dashboard with read-only OTA status (implemented)
+  fleet-server/src/main.rs   HTTP readings, config, OTA, and advisory API with SQLite store (implemented)
+  dashboard/src/main.rs      Rust/WASM live bench dashboard with read-only OTA status and advisory alerts (implemented)
   mobile-gateway/src/main.rs Phone-side Turso store, upload, config queue, OTA cache/delivery, HTTP API (implemented)
   mobile-ui/src/main.rs      Leptos/WASM PWA local plot, config view, and OTA Updates (implemented)
   ota-agent/src/main.rs      Signed OTA verify/stage/activate/rollback agent with loopback status API (implemented)
-  model-trainer/src/main.rs  Offline training and model export
+  model-trainer/src/main.rs  Dataset export, EWMA baseline training, and evaluation CLI (implemented)
 crates/
   circuit-core/src/lib.rs    Circuit Netlist 1.0 JSON schema, canonical JSON, ERC (implemented)
   wire-protocol/src/lib.rs   Shared versioned no_std codec (implemented)
   device-description/src/lib.rs  Device description parser and supported targets (implemented)
   node-faults/src/lib.rs     Fault IDs, scenarios, and the field-link injector (implemented)
   local-web/src/lib.rs       Keeps web pages from other sites away from the local HTTP APIs (implemented)
-  storage/src/lib.rs         SQLite reading, fault, config, and OTA state store with versioned migrations (implemented)
-  ota/src/lib.rs             Signed NIXYOTA1 package format, manifest, Ed25519 verification, MCU image signature (implemented)
-  features/src/lib.rs        Shared feature extraction
-  inference/src/lib.rs       Model loading and scoring on edge or server
+  storage/src/lib.rs         SQLite reading, fault, config, OTA, and advisory state store with versioned migrations (implemented)
+  ota/src/lib.rs             Signed NIXYOTA1 package format, manifest, Ed25519 verification, MCU image signature, model packages (implemented)
+  features/src/lib.rs        Schema-1 fixed-point temperature feature constants and EWMA state, no_std (implemented)
+  inference/src/lib.rs       Model artifact and evaluation report validation, scoring, confidence bands, and routing (implemented)
 firmware/
   stm32-node/src/main.rs     Embassy firmware: periodic telemetry, UART field-link protocol, boot-prefix identity, signed MCU package path (LabWired smoke; physical validation pending)
   stm32-bootloader/          Embassy Boot evaluation for the STM32F103RB OTA layout, memory.x, host layout tests (compile/link only; hardware-gated)
 hosts/
-  rpi/                       Pi gateway deployment notes and OTA root/systemd placeholder (M4-H1 hardware-gated)
+  rpi/                       Pi gateway deployment notes, OTA root/systemd, and M4/M5 hardware-gated evidence sections
   ubuntu/                    Server and database deployment
   mobile/                    Phone build, device check and runbook (M3-H1a, M3-H1b, M3-H2)
 docs/                        Architecture, roadmap, and contributor guides
-bench/                       Local Zenoh config, fixtures, and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-swap-part.sh, check-debug.py, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh, check-ota-agent.sh, check-ota-rollout.sh, check-ota-recovery.sh, check-mobile-ota.sh, check-ota-mcu.sh)
+bench/                       Local Zenoh config, fixtures, and bench checks (check.sh, check-controller.sh, check-replay.sh, check-field-link.sh, check-sim-link.sh, check-dashboard.sh, check-faults.sh, check-swap.sh, check-swap-part.sh, check-debug.py, check-mcp.py, check-capacity.sh, check-batch.sh, check-restart.sh, check-mobile-ui.sh, check-mobile-gateway.sh, check-mobile-dedupe.sh, check-mobile-config.sh, check-ota-agent.sh, check-ota-rollout.sh, check-ota-recovery.sh, check-mobile-ota.sh, check-ota-mcu.sh, check-advisory.sh, check-scale.sh)
 third_party/labwired/        LabWired source subtree and separate Cargo workspace
 xtask/                       Rust orchestration for cross-workspace checks
 ```

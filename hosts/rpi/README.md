@@ -1,9 +1,9 @@
 # Raspberry Pi deployment (planned; hardware-gated)
 
 Own the Pi gateway service definitions and, later, the offline NixOS image and
-signed OS update configuration. The container-verifiable M4 slice
-(M4-1..M4-14) is checked without hardware; the procedures below need a
-Raspberry Pi and are hardware-gated.
+signed OS update configuration. The container-verifiable M4 (M4-1..M4-14) and
+M5 (M5-1..M5-11) slices are checked without hardware; the procedures below
+need a Raspberry Pi and are hardware-gated.
 
 First deploy the gateway as a restartable service with a persistent
 [Turso spool](../../docs/decisions.md#7-select-rust-components-by-milestone)
@@ -67,3 +67,72 @@ record Pi-side UART/gateway observations here.
 Physical evidence stays in these sections only and is never mixed into the
 container results in the [M4 plan](../../docs/m4-signed-ota.md) or the bench
 checks.
+
+## Advisory inference notes (M5)
+
+The [M5 scale and analytics plan](../../docs/m5-scale-analytics.md) selects
+server-side inference in `fleet-server` for M5; the Pi deployment stays the
+`edge-gateway` spool plus `ota-agent`, and no Pi runtime or new Zenoh message
+is required. Signed `model` packages are built on the signing host with
+`cargo xtask model-package` (target `fleet-server`, or `pi-gateway` if the
+edge decision selects it) and loaded with:
+
+```sh
+fleet-server --db <path> --ota-trusted-keys <keys> \
+  --advisory-model-package <model-v1.nixyota> 127.0.0.1:0
+curl --fail http://127.0.0.1:8080/advisories
+```
+
+Startup verifies the package against the operator trust list (public keys
+only; never copy a private seed to the Pi); `--advisory-canary-node <32 hex>`
+restricts scoring to one node. Offline training and evaluation run on the host
+with `model-trainer` (`export`, `train`, `eval --gate`); see
+[`apps/model-trainer/README.md`](../../apps/model-trainer/README.md) and the
+[plan §4.2 and §4.4](../../docs/m5-scale-analytics.md#42-training-data-dataset-schema-and-storageingestion-measurement).
+Edge inference on the Pi is only selected after M5-H1 measures it.
+
+## Physical validation (M5-H1)
+
+Not yet recorded — hardware-gated. The exact hardware, procedure, and values
+to record are in the
+[M5 scale and analytics plan §6.1](../../docs/m5-scale-analytics.md#61-pi-inference-latency-memory-cpu-and-storage-measurement-m5-h1):
+release `model-trainer`/`fleet-server`/`edge-gateway` wall/CPU/RSS,
+per-reading scoring latency, and binary size; the server path on the Pi with
+`--advisory-model-package` and `GET /advisories`; storage bytes/row and
+WAL/spool measurements on the Pi filesystem; the comparison against the budget
+(model load ≤100 ms, per-reading score ≤1 ms, incremental RSS ≤16 MiB,
+binary-size increase ≤5 MiB); and an explicit edge-vs-server eligibility
+decision.
+
+Append the M5-H1 run here with the date, commit SHA, Pi model/OS/kernel and
+filesystem, target triple, binary and artifact SHA-256s, dataset SHA-256,
+trusted public keys/key ids (never private keys), raw measurements, budget
+comparison, and decision.
+
+## Physical evidence (M5-H2)
+
+Not yet recorded — hardware-gated. The real field telemetry capture, labeling,
+and baseline accuracy procedure is in the
+[M5 scale and analytics plan §6.2](../../docs/m5-scale-analytics.md#62-real-field-telemetry-capture-and-baseline-accuracy-evaluation-m5-h2):
+capture window and hardware, `model-trainer export --db <fleet.db> --out
+field-v1.jsonl`, the technician-labeled dataset with SHA-256 and label counts,
+and the `model-trainer eval --model <model.json> --dataset field-v1.jsonl --out
+field-eval-v1.json --gate` report with limitations. Record MCU-side
+observations in [`firmware/stm32-node/README.md`](../../firmware/stm32-node/README.md);
+keep synthetic fixture metrics separate from field metrics.
+
+## Physical evidence (M5-H3)
+
+Not yet recorded — hardware-gated. The real fleet canary model rollout and
+technician feedback procedure is in the
+[M5 scale and analytics plan §6.3](../../docs/m5-scale-analytics.md#63-real-fleet-canary-model-rollout-and-technician-feedback-m5-h3):
+pre-rollout historical-label evaluation reports, signed package hashes, public
+keys/key ids (never private keys), canary scope (`--advisory-canary-node` or an
+M4 ordered-device rollout with the Pi first), advisory alerts shown,
+technician feedback outcomes (`Confirmed Fault`, `False Positive`, `Actual
+Root Cause / Part Replaced`), the promotion decision (restart without
+`--advisory-canary-node` or complete the M4 rollout), and any discrepancies.
+
+Physical evidence stays in these sections only and is never mixed into the
+container results in the [M5 plan](../../docs/m5-scale-analytics.md) or the
+bench checks.
