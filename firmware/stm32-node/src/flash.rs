@@ -1,8 +1,8 @@
 //! STM32F103 flash programming controller (FPEC) sequence for the boot-prefix
-//! page.
+//! pages.
 //!
 //! [`persist`] performs the sequence from `docs/m2-hardware-recovery.md`
-//! §4.2.1 on the last 1 KiB flash page: unlock `KEYR`, clear the status
+//! §4.2.1 on the page of one slot: unlock `KEYR`, clear the status
 //! flags, erase the page with `PER`/`AR`/`STRT` when the plan asks for it,
 //! program the 20-byte record as 16-bit half-words with `PG`, wait for each
 //! operation, lock the controller, and read the slot back to verify magic,
@@ -14,7 +14,7 @@ use core::ptr::{read_volatile, write_volatile};
 use embassy_stm32::pac;
 
 use crate::identity::{
-    PAGE_BASE, RECORD_LEN, SLOT_SIZE, Slot, SlotState, WriteAction, encode_record, slot_state,
+    RECORD_LEN, SLOT_SIZE, Slot, SlotState, WriteAction, encode_record, slot_state,
 };
 
 /// First FPEC unlock key (RM0008 §3.4.5).
@@ -46,7 +46,7 @@ pub enum FlashError {
 pub fn read_slot(slot: Slot) -> [u8; SLOT_SIZE] {
     let mut image = [0; SLOT_SIZE];
     for (offset, byte) in image.iter_mut().enumerate() {
-        // SAFETY: `slot.address()` is inside the boot-prefix flash page, which
+        // SAFETY: `slot.address()` is the base of a boot-prefix flash page, which
         // is mapped readable, and `offset` stays inside the 32-byte slot.
         *byte = unsafe { read_volatile((slot.address() + offset as u32) as *const u8) };
     }
@@ -76,7 +76,7 @@ fn write_record(slot: Slot, prefix: u64, erase_first: bool) -> Result<(), FlashE
     unlock()?;
     clear_status_flags();
     if erase_first {
-        erase_page()?;
+        erase_page(slot.address())?;
     }
     program_record(slot.address(), &encode_record(prefix))
 }
@@ -125,11 +125,11 @@ fn wait_ready() -> Result<(), FlashError> {
     Err(FlashError::Timeout)
 }
 
-/// Erase the whole boot-prefix page (`PER` + `AR` + `STRT`).
-fn erase_page() -> Result<(), FlashError> {
+/// Erase the flash page at `base` (`PER` + `AR` + `STRT`).
+fn erase_page(base: u32) -> Result<(), FlashError> {
     clear_status_flags();
     pac::FLASH.cr().modify(|w| w.set_per(true));
-    pac::FLASH.ar().write(|w| w.set_far(PAGE_BASE));
+    pac::FLASH.ar().write(|w| w.set_far(base));
     pac::FLASH.cr().modify(|w| w.set_strt(true));
     // Reading CR after STRT covers the one-cycle BSY assertion delay before
     // the status poll (RM0008 §3.4.5).

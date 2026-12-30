@@ -72,11 +72,11 @@ programming), from `docs/m4-signed-ota.md` §4.7.2:
 | Bootloader | `0x0800_0000..0x0800_4000` | 16 KiB | Linked ELF uses 12,656 bytes. |
 | Active | `0x0800_4000..0x0800_F000` | 44 KiB | Running `stm32-node` application. |
 | DFU | `0x0800_F000..0x0801_A800` | 46 KiB | Staged update; at least Active + 1 page (45 KiB). |
+| Boot-prefix identity (B) | `0x0801_F400..0x0801_F800` | 1 KiB | Slot B of the `NIXYBOOT` record. |
 | State | `0x0801_F800..0x0801_FC00` | 1 KiB | Embassy Boot state words: 178 × 4 bytes = 712 bytes ≤ 1 KiB. |
-| Boot-prefix identity | `0x0801_FC00..0x0802_0000` | 1 KiB | Existing `NIXYBOOT` two-slot record page; disjoint from State. |
+| Boot-prefix identity (A) | `0x0801_FC00..0x0802_0000` | 1 KiB | Slot A of the `NIXYBOOT` record; disjoint from State. |
 
-The table leaves 20 KiB between DFU end and State start unassigned (as in the
-plan); the host tests assert the regions are disjoint and page-aligned.
+The table leaves 19 KiB after DFU end unassigned (as in the plan); the host tests assert the regions are disjoint and page-aligned.
 
 `memory.x` defines the `FLASH` region as the 16 KiB bootloader partition plus
 the linker symbols `__bootloader_{active,dfu,state}_{start,end}` that

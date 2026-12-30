@@ -1,8 +1,9 @@
 //! Pure two-slot boot-prefix record logic for the STM32 node.
 //!
-//! The last 1 KiB flash page (`0x0801_FC00..0x0801_FFFF`) holds two 32-byte
-//! slots at `0x0801_FC00` (A) and `0x0801_FC20` (B). Each slot carries a
-//! 20-byte record: the ASCII magic `NIXYBOOT`, the 8-byte boot prefix in
+//! Two 32-byte slots start the 1 KiB flash pages at `0x0801_FC00` (A) and
+//! `0x0801_F400` (B). Each slot has a page of its own: the F1 erases whole
+//! pages, so with both slots in one page a power cut between the erase and the
+//! write would lose both. Each slot carries a 20-byte record: the ASCII magic `NIXYBOOT`, the 8-byte boot prefix in
 //! little-endian order, and the IEEE CRC-32 of magic+prefix in little-endian
 //! order.
 //!
@@ -11,9 +12,12 @@
 //! sequence that persists the chosen record lives in `crate::flash` on the
 //! firmware target.
 
-/// Base address of the last 1 KiB flash page that holds both slots.
-pub const PAGE_BASE: u32 = 0x0801_FC00;
-/// Size of the boot-prefix flash page in bytes.
+/// Base address of slot A's flash page, the last one.
+pub const PAGE_A_BASE: u32 = 0x0801_FC00;
+/// Base address of slot B's flash page. The page between the two belongs to the
+/// bootloader's state in the signed-update layout.
+pub const PAGE_B_BASE: u32 = 0x0801_F400;
+/// Size of a flash page in bytes.
 pub const PAGE_SIZE: u32 = 1024;
 /// Size of one slot in bytes.
 pub const SLOT_SIZE: usize = 32;
@@ -24,21 +28,21 @@ pub const MAGIC: [u8; 8] = *b"NIXYBOOT";
 /// Value of an erased flash byte.
 pub const ERASED_BYTE: u8 = 0xFF;
 
-/// One of the two record slots in the boot-prefix page.
+/// One of the two record slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    /// Slot at [`PAGE_BASE`] (`0x0801_FC00`).
+    /// Slot at [`PAGE_A_BASE`] (`0x0801_FC00`).
     A,
-    /// Slot at `0x0801_FC20`, right after slot A.
+    /// Slot at [`PAGE_B_BASE`] (`0x0801_F400`).
     B,
 }
 
 impl Slot {
-    /// Absolute flash address of the slot.
+    /// Absolute flash address of the slot, which is the base of its page.
     pub const fn address(self) -> u32 {
         match self {
-            Self::A => PAGE_BASE,
-            Self::B => PAGE_BASE + SLOT_SIZE as u32,
+            Self::A => PAGE_A_BASE,
+            Self::B => PAGE_B_BASE,
         }
     }
 }
@@ -58,14 +62,14 @@ pub enum SlotState {
 /// Flash action that persists the next boot prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteAction {
-    /// Program the record into a blank slot without erasing the page.
+    /// Program the record into a blank slot without erasing its page.
     Program {
         /// Slot to program.
         slot: Slot,
         /// Prefix to persist.
         prefix: u64,
     },
-    /// Erase the whole page, then program the record into the slot.
+    /// Erase the slot's page, then program the record into the slot.
     EraseAndProgram {
         /// Slot to program after the erase.
         slot: Slot,
@@ -150,14 +154,13 @@ pub fn slot_state(slot: &[u8; SLOT_SIZE]) -> SlotState {
 
 /// Choose this boot's prefix and the write that persists the next one.
 ///
-/// `current` is the highest valid prefix, or 0 when neither slot holds a
-/// valid record; `next` is `current + 1`. Two valid slots erase the page and
-/// restart at slot A. One valid slot writes `next` into the other slot when
-/// that slot is blank. A torn slot is not blank and the F1 FPEC cannot
-/// program over non-erased half-words, so a torn slot is reclaimed by erasing
-/// the page and programming slot A; the valid slot's prefix stays this boot's
-/// `current`, and the next boot alternates from a clean page. Blank flash
-/// programs `1` into slot A without an erase.
+/// `current` is the highest valid prefix, or 0 when neither slot holds a valid
+/// record; `next` is `current + 1`. The write goes to the slot that does not
+/// hold `current`, so `current` stays readable however the write ends: a torn
+/// or missing `next` makes the following boot plan `current` again, and this
+/// boot emits nothing before its write is verified. A slot that is not blank,
+/// also a torn one, needs its page erased first. Blank flash programs `1` into
+/// slot A.
 ///
 /// # Errors
 ///
@@ -168,48 +171,25 @@ pub fn plan_boot(
 ) -> Result<BootPlan, IdentityError> {
     let state_a = slot_state(slot_a);
     let state_b = slot_state(slot_b);
-    let current = match (state_a, state_b) {
-        (SlotState::Valid(a), SlotState::Valid(b)) => a.max(b),
-        (SlotState::Valid(a), _) => a,
-        (_, SlotState::Valid(b)) => b,
-        _ => 0,
+    let (current, slot, replaced) = match (state_a, state_b) {
+        (SlotState::Valid(a), SlotState::Valid(b)) if a >= b => (a, Slot::B, state_b),
+        (_, SlotState::Valid(b)) => (b, Slot::A, state_a),
+        (SlotState::Valid(a), _) => (a, Slot::B, state_b),
+        _ => (0, Slot::A, state_a),
     };
-    let next = current
+    let prefix = current
         .checked_add(1)
         .ok_or(IdentityError::PrefixExhausted)?;
-    let write = match (state_a, state_b) {
-        (SlotState::Valid(_), SlotState::Valid(_)) => WriteAction::EraseAndProgram {
-            slot: Slot::A,
-            prefix: next,
-        },
-        (SlotState::Valid(_), other) => plan_other(Slot::B, other, next),
-        (other, SlotState::Valid(_)) => plan_other(Slot::A, other, next),
-        (SlotState::Blank, _) => WriteAction::Program {
-            slot: Slot::A,
-            prefix: next,
-        },
-        (SlotState::Invalid, _) => WriteAction::EraseAndProgram {
-            slot: Slot::A,
-            prefix: next,
-        },
+    let write = if replaced == SlotState::Blank {
+        WriteAction::Program { slot, prefix }
+    } else {
+        WriteAction::EraseAndProgram { slot, prefix }
     };
     Ok(BootPlan {
         current,
-        next,
+        next: prefix,
         write,
     })
-}
-
-/// Persist `next` into `slot` when it is blank, otherwise reclaim the page
-/// and write slot A.
-fn plan_other(slot: Slot, state: SlotState, next: u64) -> WriteAction {
-    match state {
-        SlotState::Blank => WriteAction::Program { slot, prefix: next },
-        _ => WriteAction::EraseAndProgram {
-            slot: Slot::A,
-            prefix: next,
-        },
-    }
 }
 
 #[cfg(test)]
@@ -227,10 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn slots_live_in_the_last_page() {
+    fn slots_live_in_separate_pages() {
         assert_eq!(Slot::A.address(), 0x0801_FC00);
-        assert_eq!(Slot::B.address(), 0x0801_FC20);
-        assert_eq!(PAGE_BASE + PAGE_SIZE, 0x0802_0000);
+        assert_eq!(PAGE_A_BASE + PAGE_SIZE, 0x0802_0000);
+        // A page each, on both sides of the bootloader's state page.
+        assert_eq!(Slot::B.address(), 0x0801_F400);
+        assert_eq!(PAGE_B_BASE % PAGE_SIZE, 0);
+        assert_eq!(PAGE_A_BASE - PAGE_B_BASE, 2 * PAGE_SIZE);
+        // The linker keeps code out of both.
+        let flash_kib = (PAGE_B_BASE - 0x0800_0000) / 1024;
+        assert_eq!(flash_kib, 125);
+        assert!(include_str!("../memory.x").contains("ORIGIN = 0x08000000, LENGTH = 125K"));
     }
 
     #[test]
@@ -316,57 +303,40 @@ mod tests {
     }
 
     #[test]
-    fn two_valid_slots_erase_the_page_and_program_slot_a() {
-        let ascending = plan_boot(&record(3), &record(4)).expect("two valid slots plan");
-        assert_eq!((ascending.current, ascending.next), (4, 5));
-        assert_eq!(
-            ascending.write,
-            WriteAction::EraseAndProgram {
-                slot: Slot::A,
-                prefix: 5,
-            }
-        );
-
-        let descending = plan_boot(&record(9), &record(4)).expect("two valid slots plan");
-        assert_eq!((descending.current, descending.next), (9, 10));
-        assert_eq!(
-            descending.write,
-            WriteAction::EraseAndProgram {
-                slot: Slot::A,
-                prefix: 10,
-            }
-        );
-
-        let equal = plan_boot(&record(6), &record(6)).expect("two valid slots plan");
-        assert_eq!((equal.current, equal.next), (6, 7));
-        assert_eq!(
-            equal.write,
-            WriteAction::EraseAndProgram {
-                slot: Slot::A,
-                prefix: 7,
-            }
-        );
+    fn two_valid_slots_replace_the_older_one() {
+        for (a, b, current, slot) in [
+            (3, 4, 4, Slot::A),
+            (9, 4, 9, Slot::B),
+            (6, 6, 6, Slot::B),
+            (7, 41, 41, Slot::A),
+        ] {
+            let plan = plan_boot(&record(a), &record(b)).expect("two valid slots plan");
+            assert_eq!((plan.current, plan.next), (current, current + 1));
+            assert_eq!(
+                plan.write,
+                WriteAction::EraseAndProgram {
+                    slot,
+                    prefix: current + 1,
+                }
+            );
+        }
     }
 
     #[test]
-    fn torn_slot_keeps_the_valid_prefix_and_reclaims_the_page() {
+    fn torn_slot_keeps_the_valid_prefix_and_is_erased_first() {
         // Slot B torn after a failed write of prefix 6; slot A still holds 5.
-        let mut torn_b = blank();
-        torn_b[..16].copy_from_slice(&encode_record(6)[..16]);
-        let plan = plan_boot(&record(5), &torn_b).expect("torn slot plans");
+        let plan = plan_boot(&record(5), &torn(6)).expect("torn slot plans");
         assert_eq!((plan.current, plan.next), (5, 6));
         assert_eq!(
             plan.write,
             WriteAction::EraseAndProgram {
-                slot: Slot::A,
+                slot: Slot::B,
                 prefix: 6,
             }
         );
 
         // Slot A torn; slot B is the valid one.
-        let mut torn_a = record(11);
-        torn_a[19] ^= 0x80;
-        let plan = plan_boot(&torn_a, &record(11)).expect("torn slot plans");
+        let plan = plan_boot(&torn(12), &record(11)).expect("torn slot plans");
         assert_eq!((plan.current, plan.next), (11, 12));
         assert_eq!(
             plan.write,
@@ -378,50 +348,62 @@ mod tests {
     }
 
     #[test]
-    fn no_valid_slot_after_a_torn_slot_programs_slot_a() {
-        // Both slots invalid: prefix 0, and slot A must be erased first.
-        let mut torn_a = blank();
-        torn_a[..8].copy_from_slice(&MAGIC);
-        let mut torn_b = blank();
-        torn_b[..16].copy_from_slice(&encode_record(3)[..16]);
-        let plan = plan_boot(&torn_a, &torn_b).expect("torn slots plan");
+    fn a_torn_first_write_starts_over_at_prefix_zero() {
+        // The first boot emitted nothing before its write was verified.
+        let plan = plan_boot(&torn(1), &blank()).expect("torn slot plans");
         assert_eq!((plan.current, plan.next), (0, 1));
         assert_eq!(
             plan.write,
             WriteAction::EraseAndProgram {
-                slot: Slot::A,
-                prefix: 1,
-            }
-        );
-
-        // Blank slot A with a torn slot B: slot A accepts programming directly.
-        let plan = plan_boot(&blank(), &torn_b).expect("blank slot A plans");
-        assert_eq!((plan.current, plan.next), (0, 1));
-        assert_eq!(
-            plan.write,
-            WriteAction::Program {
                 slot: Slot::A,
                 prefix: 1,
             }
         );
     }
 
-    #[test]
-    fn next_selection_uses_the_highest_valid_prefix_plus_one() {
-        let plan = plan_boot(&record(41), &record(7)).expect("prefixes plan");
-        assert_eq!(plan.current, 41);
-        assert_eq!(plan.next, 42);
-        assert_eq!(
-            plan.write,
-            WriteAction::EraseAndProgram {
-                slot: Slot::A,
-                prefix: 42,
-            }
-        );
+    /// A slot whose record lost power before its CRC half-words.
+    fn torn(prefix: u64) -> [u8; SLOT_SIZE] {
+        let mut slot = blank();
+        slot[..16].copy_from_slice(&encode_record(prefix)[..16]);
+        slot
+    }
 
-        let plan = plan_boot(&record(7), &record(41)).expect("prefixes plan");
-        assert_eq!(plan.current, 41);
-        assert_eq!(plan.next, 42);
+    /// Cut the power after every step of every boot's write, and check that no
+    /// prefix is handed out twice. A boot uses its prefix only when its write
+    /// completed.
+    #[test]
+    fn a_power_cut_at_any_step_never_reuses_a_prefix() {
+        // Step 0 is the page erase, then one step for each half-word.
+        const STEPS: usize = 1 + RECORD_LEN / 2;
+        for cut_boot in 0..6 {
+            for cut_step in 0..STEPS {
+                let mut slots = [blank(), blank()];
+                let mut last_used = None;
+                for boot in 0..12 {
+                    let plan = plan_boot(&slots[0], &slots[1]).expect("boot plans");
+                    let (slot, prefix, erase) = match plan.write {
+                        WriteAction::Program { slot, prefix } => (slot, prefix, false),
+                        WriteAction::EraseAndProgram { slot, prefix } => (slot, prefix, true),
+                    };
+                    let steps = if boot == cut_boot { cut_step } else { STEPS };
+                    let flash = &mut slots[slot as usize];
+                    if erase && steps > 0 {
+                        *flash = blank();
+                    }
+                    let written = steps.saturating_sub(1) * 2;
+                    let record = encode_record(prefix);
+                    if steps > 0 {
+                        assert!(flash.iter().all(|&byte| byte == ERASED_BYTE));
+                    }
+                    flash[..written].copy_from_slice(&record[..written]);
+                    if steps == STEPS {
+                        assert!(last_used < Some(plan.current), "prefix reused");
+                        last_used = Some(plan.current);
+                    }
+                }
+                assert_eq!(last_used, Some(10), "boot {cut_boot} step {cut_step}");
+            }
+        }
     }
 
     #[test]
