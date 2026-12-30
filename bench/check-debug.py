@@ -50,11 +50,11 @@ def main():
         if EXPECTED not in stop["variables"]["message"]:
             sys.exit(f"The reading is not {EXPECTED}: {stop['variables']['message']}")
 
-    # The sensor works, so the firmware must not halt. Two seconds are many
+    # The sensor works, so the firmware must not start over. Two seconds are many
     # simulated ones.
-    report = debug(breakpoints=["stm32_node::halt"], seconds=2)
+    report = debug(breakpoints=["stm32_node::reset_later"], seconds=2)
     if not isinstance(report, dict) or report["status"] != "not_reached":
-        sys.exit(f"Expected the firmware not to halt: {report}")
+        sys.exit(f"Expected the firmware not to start over: {report}")
     if not report["stopped_at"]["backtrace"]:
         sys.exit(f"The report does not say where the firmware was: {report}")
 
