@@ -232,7 +232,8 @@ Reply:
   `detail = "already_installed"`.
 - `rejected` with `reason` `wrong_target`, `downgrade`, `version_conflict`,
   `failed_unchanged`, `too_large`, or `busy` (another install is in progress,
-  or a delivery session for a different sha256 is open). A refused
+  or a delivery session for a different sha256 is open; a session without a
+  `begin` or an accepted chunk for 30 s is abandoned and gives way). A refused
   `begin` is logged and answered; it never changes the device state, because
   its metadata is unverified.
 - Malformed requests get `rejected` with `reason = "invalid"`; internal
