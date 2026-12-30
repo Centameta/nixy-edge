@@ -254,6 +254,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -322,6 +323,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -405,6 +407,7 @@ mod tests {
                     version: 1,
                     sha256: "11".repeat(32),
                 },
+                "activated",
                 1000,
             )
             .unwrap();

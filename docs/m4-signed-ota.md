@@ -532,6 +532,7 @@ default `127.0.0.1:8084`; non-loopback rejected; `Cache-Control: no-store`):
 | `--max-package-bytes <n>` | `NIXY_OTA_MAX_PACKAGE_BYTES` | `67108864` |
 | `--health-timeout-ms <n>` | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
 | `--heartbeat-interval-ms <n>` | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
+| `--restart-command <path>` | `NIXY_OTA_RESTART_COMMAND` | none: nothing is restarted after an activation |
 | positional `host:port` | — | `127.0.0.1:8084` (loopback only) |
 
 Flags win over environment; empty values, unknown flags, zero/overflow

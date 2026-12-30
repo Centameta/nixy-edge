@@ -384,6 +384,7 @@ impl Store {
     pub(crate) fn confirm_active(
         &mut self,
         version: &ReleaseVersion,
+        detail: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
@@ -393,10 +394,19 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE ota_state SET active_version = ?1, active_sha256 = ?2,
-                     state = 'active', detail = 'activated', updated_at_ms = ?3 WHERE id = 1",
-            (&version.version, &version.sha256, &now_ms),
+                     state = 'active', detail = ?4, updated_at_ms = ?3 WHERE id = 1",
+            (&version.version, &version.sha256, &now_ms, detail),
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace the detail of the current state.
+    pub(crate) fn set_detail(&mut self, detail: &str, now_ms: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE ota_state SET detail = ?1, updated_at_ms = ?2 WHERE id = 1",
+            (detail, &now_ms),
+        )?;
         Ok(())
     }
 
@@ -672,6 +682,7 @@ mod tests {
                     version: 1,
                     sha256: "aa".repeat(32),
                 },
+                "activated",
                 1001,
             )
             .unwrap();
@@ -701,6 +712,7 @@ mod tests {
                     version: 2,
                     sha256: "bb".repeat(32),
                 },
+                "activated",
                 3000,
             )
             .unwrap();
@@ -742,6 +754,7 @@ mod tests {
                         version: 1,
                         sha256: "aa".repeat(32),
                     },
+                    "activated",
                     1001,
                 )
                 .unwrap();
@@ -816,7 +829,7 @@ mod tests {
             version,
             sha256: sha256.to_string(),
         };
-        store.confirm_active(&release, 1000).unwrap();
+        store.confirm_active(&release, "activated", 1000).unwrap();
     }
 
     fn roll_back(store: &mut Store, version: u32, sha256: &str) {
@@ -918,6 +931,7 @@ mod tests {
                     version: 1,
                     sha256: sha(1),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -976,6 +990,7 @@ mod tests {
                     version: 5,
                     sha256: sha(5),
                 },
+                "activated",
                 5000,
             )
             .unwrap();
@@ -996,6 +1011,7 @@ mod tests {
                     version: 1,
                     sha256: sha(1),
                 },
+                "activated",
                 1000,
             )
             .unwrap();
@@ -1026,6 +1042,7 @@ mod tests {
                     version: 2,
                     sha256: sha(2),
                 },
+                "activated",
                 3000,
             )
             .unwrap_err();

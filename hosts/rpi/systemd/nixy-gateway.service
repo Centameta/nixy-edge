@@ -1,0 +1,16 @@
+# Runs the gateway from the release that the update agent activated.
+[Unit]
+Description=Nixy Edge gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Set ZENOH_CONFIG and NIXY_* values here; the file must exist.
+EnvironmentFile=/etc/nixy/gateway.env
+ExecStart=/opt/nixy/current/bin/edge-gateway --spool /var/lib/nixy/spool.db
+StateDirectory=nixy
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

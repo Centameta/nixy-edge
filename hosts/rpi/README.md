@@ -21,8 +21,13 @@ installs a signed `pi-os` host bundle under a versioned root with an atomic
   verifies packages against the operator trust list (public keys only; never
   copy a private seed to the Pi), stages releases under `/opt/nixy/releases/`,
   runs the manifest health check, and switches `/opt/nixy/current`.
-- A systemd unit should run `/opt/nixy/current/bin/edge-gateway` with the Pi
-  spool and restart after a successful activation. The agent exposes a
+- [`systemd/nixy-gateway.service`](systemd/nixy-gateway.service) runs
+  `/opt/nixy/current/bin/edge-gateway` with the Pi spool. Give the agent
+  `--restart-command` with
+  [`systemd/restart-gateway.sh`](systemd/restart-gateway.sh), so that the
+  gateway starts from the new release after an activation; the agent needs the
+  right to restart that service. Both files are untested on a Pi. The agent
+  exposes a
   loopback-only `GET /api/status` (default `127.0.0.1:8084`).
 - Signed `pi-os` bundles are built on the signing host with `cargo xtask
   ota-package`; upload them to the fleet server with `POST /ota/packages` and
