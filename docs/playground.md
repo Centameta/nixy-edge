@@ -63,7 +63,7 @@ repos/w1ne/labwired-core` reports MIT).
 | Fidelity gaps are published | `FIDELITY.md` (492 lines) lists thin models and shortcuts; the browser surface exposes per-run gaps through `FidelityReport::to_gaps()` (`undecoded_instruction`, `unmapped_mmio`, `unpowered_rail_assumed`). | `FIDELITY.md`, `crates/wasm/src/fidelity_surface.rs` |
 | Crates.io availability | **None** of `labwired-core`, `labwired-cli`, `labwired-wasm`, `labwired-python`, `labwired-config`, `labwired-loader` exists on crates.io. Reuse is by in-tree path dependency or the built CLI/WASM asset, never a crates.io version. | crates.io API returned `crate does not exist` (HTTP 404) for all six on 2026-12-24 |
 | Version pinned in this repo | Subtree is `0.26.0` (`4b5288d`, 2026-12-10); upstream latest is `v0.27.0` (2026-12-15), which added multi-MCU signals, wireless packet replay, and mixed-signal tests. Do not upgrade the subtree during doc or UI tasks. | `third_party/labwired/Cargo.toml`, `docs/development.md`, `gh api repos/w1ne/labwired-core/releases/latest` |
-| `esp` toolchain and `iolinki` gaps | The Espressif `esp` Rust toolchain channel is not installed in the Hermes container (only `1.95.0` and `1.98.1`), and the subtree's `third_party/iolinki` gitlink is uninitialized (empty directory). ESP firmware examples that need `+esp` or IO-Link cannot build here. | `third_party/labwired/examples/esp32c3-hello-world/rust-toolchain.toml` (`channel = "esp"`), `third_party/labwired/third_party/iolinki` (empty), `rustup toolchain list` |
+| `esp` toolchain and `iolinki` gaps | The Espressif `esp` Rust toolchain channel is not installed in the build container used here (only `1.95.0` and `1.98.1`), and the subtree's `third_party/iolinki` gitlink is uninitialized (empty directory). ESP firmware examples that need `+esp` or IO-Link cannot build here. | `third_party/labwired/examples/esp32c3-hello-world/rust-toolchain.toml` (`channel = "esp"`), `third_party/labwired/third_party/iolinki` (empty), `rustup toolchain list` |
 
 ### 2.1 `crates/wasm` export surface (verified from the generated `.d.ts`)
 
@@ -123,7 +123,7 @@ cleanly in `crates/wasm`** through the browser entry
   real C3 mask ROM (`new_from_config_riscv_romboot`); the in-repo test for it,
   `wasm_romboot_reaches_app_main` (`crates/wasm/src/lib.rs:3016`), is
   `#[ignore]` because it is long.
-- **Measured in the prebuilt nodejs bundle** (`/workspace/nixy-edge/target/wasm-spike/node`, built
+- **Measured in the prebuilt nodejs bundle** (`target/wasm-spike/node`, built
   from the same subtree) on 2026-12-24:
   - **Real mask-ROM boot:** reached `ESP-ROM:esp32c3` at 1,000,000 cycles,
     `Calling app_main()` at 46,000,000 cycles, and `Hello world!` at
@@ -157,7 +157,7 @@ cleanly in `crates/wasm`** through the browser entry
   failure: a workspace-mode test binary cached from another worktree is reused
   from the shared `target/` cache.
 - `third_party/iolinki` is an uninitialized gitlink and the `esp` Rust
-  toolchain channel is absent from the Hermes container; do not scope work that
+  toolchain channel is absent from the build container; do not scope work that
   requires them without a toolchain provisioning step.
 
 ## 3. What Nixy Edge already reuses
@@ -484,7 +484,7 @@ into §2.1 and §6.1.
   (VDD assumed ideal 3.3 V). The RC oscilloscope lab is the 2.3 s / 3.36M-cycle
   analog fallback.
 - **Toolchain and submodule gaps.** The Espressif `esp` Rust toolchain channel
-  is not installed in the Hermes container, and
+  is not installed in the build container, and
   `third_party/labwired/third_party/iolinki` is an uninitialized gitlink.
   ESP firmware examples needing `+esp` or IO-Link cannot build here.
 - **Worktree cache quirk.** If `cargo test --workspace --locked` fails
@@ -525,7 +525,7 @@ curl -s -A "nixy-edge-check/1.0" https://registry.npmjs.org/@labwired%2Fmcp # la
 ```
 
 WASM export and fixture evidence gathered on 2026-12-24 with Node 26.15.1
-against the prebuilt `/workspace/nixy-edge/target/wasm-spike/node/labwired_wasm.js`
+against the prebuilt `target/wasm-spike/node/labwired_wasm.js`
 (built from `third_party/labwired` `4b5288d` by `t_c5a885af`):
 
 - `labwired_wasm.d.ts`: 6 classes (`WasmSimulator` 142 methods, `WasmWorld`

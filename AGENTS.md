@@ -6,9 +6,13 @@ nixy-edge is Centameta's Rust-first edge telemetry platform: a simulated node
 (`apps/node-sim`), a Zenoh edge gateway (`apps/edge-gateway`), an HTTP fleet
 server (`apps/fleet-server`), a Leptos/WASM dashboard (`apps/dashboard`), a
 local bench controller, shared crates, and STM32 Embassy firmware that runs in
-LabWired. Current status is the simulated slice (S1): the firmware's readings
+LabWired. In the simulated slice (S1), the firmware's readings
 reach the dashboard through a durable gateway spool (Turso) and fleet store
-(SQLite), and injected faults are detected. Start with `README.md`,
+(SQLite), and injected faults are detected. A phone can take the gateway's
+place (M3: `apps/mobile-gateway`, `apps/mobile-ui`), and signed updates roll out
+to gateways directly or through a phone (M4: `apps/ota-agent`, `crates/ota`).
+Scale and analytics (M5) are in progress. Nothing has run on a real sensor board
+or Pi yet. Start with `README.md`,
 `docs/sim-slice.md`, `docs/development.md`, and `docs/architecture.md`.
 
 The entry point is `cargo xtask slice --clean`: it builds the whole chain from
@@ -105,14 +109,13 @@ Never set `:reviewed_by:` to a person's name yourself. See
 ## Key files and folders
 
 - `apps/` — `node-sim`, `labwired-node`, `edge-gateway`, `fleet-server`,
-  `dashboard`, `bench-controller`; `apps/model-trainer/` is a placeholder (README + `src/`,
-  no `Cargo.toml`, not a workspace member)
-- `crates/` — `circuit-core`, `device-description`, `node-faults`, `storage`,
-  `wire-protocol`; `crates/features` and
-  `crates/inference` are placeholders (README + `src/`, no `Cargo.toml`, not
-  workspace members)
+  `dashboard`, `bench-controller`, `mobile-gateway`, `mobile-ui`, `ota-agent`,
+  `model-trainer`
+- `crates/` — `circuit-core`, `device-description`, `features`, `inference`,
+  `node-faults`, `ota`, `storage`, `wire-protocol`
 - `devices/` — device descriptions, the input of `cargo xtask slice`
-- `firmware/stm32-node/` — Embassy firmware and LabWired smoke test
+- `firmware/` — `stm32-node` (Embassy firmware and LabWired smoke test) and
+  `stm32-bootloader` (Embassy Boot layout, compiled only)
 - `hosts/` — `rpi/` and `ubuntu/` deployment definitions
 - `bench/` — Zenoh configs, shared helpers (`lib.sh`), the bench checks
   (`check*.sh`), and the fault scenario (`faults.yaml`)

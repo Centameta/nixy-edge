@@ -125,10 +125,10 @@ Requirements
    :status: draft
    :reviewed_by: none
    :source: crates/wire-protocol/src/lib.rs (#![no_std])
-   :tests: build::no_std_thumbv7em
+   :tests: build::no_std_thumbv7m
 
-   The crate is ``no_std`` and builds for ``thumbv7em-none-eabihf``, the
-   Cortex-M4F target of the STM32 node firmware.
+   The crate is ``no_std`` and builds for ``thumbv7m-none-eabi``, the
+   Cortex-M3 target of the STM32F103RB node firmware.
 
 Hazards
 -------
