@@ -789,6 +789,7 @@ mod tests {
             target: "pi-gateway".to_string(),
             max_package_bytes: 67_108_864,
             health_timeout_ms: 5_000,
+            restart_command: None,
         };
         let store = Store::open(root.join("ota.db"), &config.device_id, 1000).unwrap();
         let agent = Agent::new(config.clone(), store, test_trust_store(), Arc::clone(&log));

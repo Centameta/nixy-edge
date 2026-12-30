@@ -34,7 +34,7 @@ migration `0004_ota` (M4-3).
 ota-agent [--root PATH] [--state PATH] [--device-id ID] [--target TARGET]
           [--trusted-keys PATH] [--max-package-bytes N]
           [--health-timeout-ms MS] [--heartbeat-interval-ms MS]
-          [ADDR]
+          [--restart-command PATH] [ADDR]
 ```
 
 | Flag | Env var | Default |
@@ -47,6 +47,7 @@ ota-agent [--root PATH] [--state PATH] [--device-id ID] [--target TARGET]
 | `--max-package-bytes` | `NIXY_OTA_MAX_PACKAGE_BYTES` | `67108864` (64 MiB) |
 | `--health-timeout-ms` | `NIXY_OTA_HEALTH_TIMEOUT_MS` | `5000` |
 | `--heartbeat-interval-ms` | `NIXY_OTA_HEARTBEAT_INTERVAL_MS` | `1000` |
+| `--restart-command` | `NIXY_OTA_RESTART_COMMAND` | none: nothing is restarted |
 | `ADDR` (positional) | — | `127.0.0.1:8084` |
 
 Precedence: flag > environment variable > default. `--trusted-keys` must
@@ -102,6 +103,15 @@ Health check: `argv[0]` executed directly (no shell) with `cwd` set to
 `current` symlink is restored to the previous release and the state becomes
 `rolled_back` with reason `health_check_failed`. On success the release is
 confirmed `active`.
+
+After an activation the agent deletes every release folder except the active one
+and the one before it, and runs the program given with `--restart-command`, so
+that the services start from the new `current`. The program gets no arguments,
+no shell and `NIXY_OTA_ROOT` in its environment, and is stopped after 30 s. If it
+fails, the release stays active and the state's `detail` is `restart_failed`,
+because the old program may still be running. Without the option nothing is
+restarted. The agent runs the program again at startup when it was interrupted,
+or when recovery points `current` at another release.
 
 Startup recovery rolls back any `activating` state: `current` is pointed at
 the previous release (removed when none exists), the attempted version is
