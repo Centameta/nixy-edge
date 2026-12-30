@@ -38,13 +38,17 @@ pub const ACTIVE_END: u32 = 0x0800_F000;
 pub const DFU_START: u32 = 0x0800_F000;
 /// DFU partition end: `0x0801_A800` (46 KiB).
 pub const DFU_END: u32 = 0x0801_A800;
+/// Start of the boot-prefix page with slot B: `0x0801_F400`.
+pub const BOOT_PREFIX_B_START: u32 = 0x0801_F400;
+/// End of the boot-prefix page with slot B: `0x0801_F800`.
+pub const BOOT_PREFIX_B_END: u32 = 0x0801_F800;
 /// Embassy Boot state partition start: `0x0801_F800`.
 pub const STATE_START: u32 = 0x0801_F800;
 /// State partition end: `0x0801_FC00` (1 KiB).
 pub const STATE_END: u32 = 0x0801_FC00;
-/// Boot-prefix identity page start: `0x0801_FC00`, the last flash page.
+/// Start of the boot-prefix page with slot A: `0x0801_FC00`, the last page.
 pub const BOOT_PREFIX_START: u32 = 0x0801_FC00;
-/// Boot-prefix identity page end: `0x0802_0000`.
+/// End of the boot-prefix page with slot A: `0x0802_0000`.
 pub const BOOT_PREFIX_END: u32 = 0x0802_0000;
 
 /// Bootloader partition size in bytes (16 KiB).
@@ -76,8 +80,8 @@ impl Partition {
     }
 }
 
-/// The five §4.7.2 partitions in address order.
-pub const PARTITIONS: [Partition; 5] = [
+/// The six §4.7.2 partitions in address order.
+pub const PARTITIONS: [Partition; 6] = [
     Partition {
         name: "bootloader",
         start: BOOTLOADER_START,
@@ -94,12 +98,17 @@ pub const PARTITIONS: [Partition; 5] = [
         end: DFU_END,
     },
     Partition {
+        name: "boot-prefix-b",
+        start: BOOT_PREFIX_B_START,
+        end: BOOT_PREFIX_B_END,
+    },
+    Partition {
         name: "state",
         start: STATE_START,
         end: STATE_END,
     },
     Partition {
-        name: "boot-prefix",
+        name: "boot-prefix-a",
         start: BOOT_PREFIX_START,
         end: BOOT_PREFIX_END,
     },
@@ -259,8 +268,8 @@ mod tests {
             );
             previous_end = partition.end;
         }
-        // The plan table leaves 20 KiB between DFU and State unassigned.
-        assert_eq!(STATE_START - DFU_END, 0x5000);
+        // The plan table leaves 19 KiB after DFU unassigned.
+        assert_eq!(BOOT_PREFIX_B_START - DFU_END, 0x4C00);
     }
 
     #[test]

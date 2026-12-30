@@ -5280,6 +5280,7 @@ dependencies = [
  "device-description",
  "embassy-stm32",
  "embedded-hal 1.0.0",
+ "embedded-io 0.7.1",
  "panic-halt",
  "wire-protocol",
 ]

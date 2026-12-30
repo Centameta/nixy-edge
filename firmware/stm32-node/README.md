@@ -29,7 +29,8 @@ record id, and the boot frame is byte-identical to the golden packet in
 A field-link UART protocol runs on the same USART2: `CONFIG <hex>\r\n`
 installs a higher-revision `DesiredConfig` for this node, which the node
 acknowledges with `APPLIED <hex>` and applies (new reporting interval takes
-effect immediately). There is no executor dependency and no debug text on
+effect immediately). The receiver runs from its interrupt and has a 512-byte
+buffer, because the F103 USART itself holds one byte. There is no executor dependency and no debug text on
 USART2.
 
 The node ID and the interval before the first `CONFIG` come from a
@@ -38,8 +39,8 @@ time.
 
 ## Boot-prefix identity
 
-The last 1 KiB flash page (`0x0801_FC00..0x0801_FFFF`) holds two 32-byte
-boot-prefix slots at `0x0801_FC00` (A) and `0x0801_FC20` (B). Each slot holds
+Two 32-byte boot-prefix slots start two 1 KiB flash pages: `0x0801_FC00` (A) and
+`0x0801_F400` (B). `memory.x` keeps the firmware below both. Each slot holds
 a 20-byte record: magic `NIXYBOOT` (8 bytes ASCII), the boot prefix as a
 little-endian `u64` (8 bytes), and the IEEE CRC-32 of magic+prefix
 (little-endian, 4 bytes). The layout, encoding, validation, and boot
@@ -50,18 +51,17 @@ page erase when needed, 16-bit half-word programming with `PG`, lock).
 At boot the firmware reads both slots. A slot is valid when the magic matches
 and the CRC checks; `current` is the highest valid prefix (blank flash means
 prefix 0), which becomes this boot's record prefix, and `next = current + 1`
-is persisted by `src/flash.rs` before the first telemetry frame. With one
-valid slot, `next` is programmed into the other slot when it is blank. With
-two valid slots, the page is erased and slot A is programmed. Blank flash
-programs `1` into slot A. A torn (non-blank, invalid) slot cannot be
-programmed over on the F1 FPEC, so it is reclaimed by erasing the page and
-programming slot A while the valid slot's prefix stays this boot's `current`;
-the next boot then alternates from a clean page.
+is persisted by `src/flash.rs` before the first telemetry frame. It always goes
+to the slot that does not hold `current`, whose page is erased first unless the
+slot is blank. The F1 erases whole pages, so the slots have a page each: an erase
+or write that loses power leaves `current` readable, and the next boot plans the
+same prefix again. No telemetry was emitted with it, because the failed boot did
+not get past its write. Blank flash programs `1` into slot A.
 
 After programming, the slot is read back and verified for magic, CRC, and
-prefix. A failed write or verification halts the node without emitting any
-telemetry (fail closed), so a record id is never reused with a new value. The
-page is erased at most once per two boots (1 KiB page, ~10k erase cycles on
+prefix. A failed write or verification resets the node after a minute without
+emitting any telemetry (fail closed), so a record id is never reused with a new
+value. Each page is erased at most once per two boots (1 KiB, ~10k erase cycles on
 the F1 datasheet order) — acceptable for a bench node and a wear risk to
 revisit for long-lived deployments.
 
@@ -76,6 +76,13 @@ cargo test --locked -p stm32-node
 
 Repeated-boot persistence and flash wear are covered by the host slot tests
 and the physical two-boot check in M2-14.
+
+While the sensor does not answer at startup, the node tries again every second.
+The user LED (LD2, PA5) is on until the node starts reporting; the field link
+stays silent, because it carries protocol lines only.
+
+None of this has run on a board yet: LabWired queues injected bytes, so it cannot
+show a lost byte, and it does not cut the power.
 
 Physical UART validation on a real bench board (termios, link-loss timing,
 physical field link) is pending (M2-14); this README covers LabWired scope

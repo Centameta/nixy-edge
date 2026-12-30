@@ -77,7 +77,7 @@ physical evidence is recorded only in `hosts/rpi/README.md` and
 - **Firmware:** `firmware/stm32-node` is Embassy blocking firmware for the
   NUCLEO-F103RB (`thumbv7m-none-eabi`, 128 KiB flash, 20 KiB RAM) with a
   BME280 sensor loop, UART config protocol, and a two-slot boot-prefix record
-  in the last 1 KiB flash page (`0x0801_FC00..0x0801_FFFF`). It has no
+  in the last 1 KiB flash page (since moved to a page for each slot). It has no
   bootloader, DFU partition, signed-image verification, or update receiver.
 - **Bench checks in CI:** `check.sh --dashboard`, `check-controller.sh`,
   `check-replay.sh`, `check-field-link.sh`, `check-capacity.sh`,
@@ -1020,8 +1020,9 @@ Candidate STM32F103RB (128 KiB, 1 KiB pages, 2-byte program writes) layout:
 | Bootloader | `0x0800_0000..0x0800_4000` | 16 KiB | Embassy Boot base is ~8 KiB; 16 KiB target, measure on hardware. |
 | Active | `0x0800_4000..0x0800_F000` | 44 KiB | Current `stm32-node` text is 30,352 bytes; leaves headroom. |
 | DFU | `0x0800_F000..0x0801_A800` | 46 KiB | Must be at least Active + 1 page (45 KiB); 46 KiB satisfies it. |
+| Boot-prefix identity (B) | `0x0801_F400..0x0801_F800` | 1 KiB | Slot B of the `NIXYBOOT` record. |
 | State | `0x0801_F800..0x0801_FC00` | 1 KiB | Embassy Boot state words = `2 + 4 * (Active/1024) = 178` words × 2 bytes = 356 bytes ≤ 1 KiB. |
-| Boot-prefix identity | `0x0801_FC00..0x0802_0000` | 1 KiB | Existing `NIXYBOOT` identity page stays in place; disjoint from State. |
+| Boot-prefix identity (A) | `0x0801_FC00..0x0802_0000` | 1 KiB | Slot A of the `NIXYBOOT` record; disjoint from State. |
 
 - `BootLoaderConfig::from_linkerfile_blocking` requires the linker symbols
   `__bootloader_{active,dfu,state}_{start,end}`; the bootloader `memory.x`
