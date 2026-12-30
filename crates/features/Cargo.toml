@@ -1,0 +1,11 @@
+[package]
+name = "features"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Schema-1 fixed-point temperature feature constants and EWMA state shared by training and inference"
+
+[lints]
+workspace = true
