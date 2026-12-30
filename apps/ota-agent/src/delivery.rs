@@ -148,7 +148,7 @@ impl DeliveryState {
                 device_reply("have", "", "", req.version, Some(&state_row))
             }
             OfferDecision::Rejected(reason) => {
-                let Some(mut guard) = agent.try_lock() else {
+                let Some(guard) = agent.try_lock() else {
                     self.log_begin(&req, "rejected", "busy");
                     return device_reply(
                         "rejected",
@@ -158,7 +158,7 @@ impl DeliveryState {
                         Some(&state_row),
                     );
                 };
-                guard.reject_offer(req.version, &req.sha256, reason, now_ms);
+                guard.decline_offer(req.version, &req.sha256, reason);
                 self.log_begin(&req, "rejected", reason);
                 device_reply("rejected", reason, "", req.version, Some(&state_row))
             }
@@ -998,10 +998,40 @@ mod tests {
         assert!(logs.contains("reason=downgrade"));
         assert!(logs.contains("reason=wrong_target"));
         assert!(logs.contains("reason=too_large"));
-        // Rejected begin never changes the active release.
+        // Rejected begin changes neither the active release nor the state.
         let state = device_state(&fx);
         assert_eq!(state.active.as_ref().unwrap().version, 5);
-        assert_eq!(state.state, AgentState::Failed);
+        assert_eq!(state.state, AgentState::Active);
+        assert_eq!(state.failed, None);
+    }
+
+    #[tokio::test]
+    async fn refused_begin_does_not_block_later_updates() {
+        let fx = fixture();
+        let v1 = fixture_bytes("pi-os-v1.nixyota");
+        let installed = deliver(&fx, &v1, 1, 1000).await;
+        assert_eq!(installed["outcome"], "installed");
+        let before = device_state(&fx);
+
+        // Unsigned metadata naming the highest version, for another target.
+        let refused = query(&fx, begin_json(&[1, 2, 3], u32::MAX, "pi-gateway-02"))
+            .await
+            .unwrap();
+        assert_eq!(refused["outcome"], "rejected");
+        assert_eq!(refused["reason"], "wrong_target");
+        assert_eq!(device_state(&fx), before);
+
+        // Bytes that fail verification on commit do not raise the floor either.
+        let mut tampered = fixture_bytes("pi-os-v5.nixyota");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let refused = deliver(&fx, &tampered, 5, 1000).await;
+        assert_eq!(refused["outcome"], "rejected");
+        assert_eq!(device_state(&fx).failed, None);
+
+        let v5 = fixture_bytes("pi-os-v5.nixyota");
+        let installed = deliver(&fx, &v5, 5, 1000).await;
+        assert_eq!(installed["outcome"], "installed");
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Schema version of the `ota.db` file owned by this agent.
-pub(crate) const OTA_DB_SCHEMA_VERSION: u32 = 1;
+pub(crate) const OTA_DB_SCHEMA_VERSION: u32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ota_state (
@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS ota_state (
     previous_sha256  TEXT,
     failed_version   INTEGER,
     failed_sha256  TEXT,
+    attempt_version  INTEGER,
+    attempt_sha256   TEXT,
     state          TEXT    NOT NULL CHECK (state IN ('idle','activating','active','rolled_back','failed')),
     detail         TEXT    NOT NULL,
     updated_at_ms  INTEGER NOT NULL
@@ -97,7 +99,13 @@ pub(crate) struct StateRow {
     pub device_id: String,
     pub active: Option<ReleaseVersion>,
     pub previous: Option<ReleaseVersion>,
+    /// The release whose activation failed last. Together with `active` and
+    /// `previous` it forms the version floor, so only a package that passed
+    /// signature verification may ever set it.
     pub failed: Option<ReleaseVersion>,
+    /// The package behind the latest `failed`/`rolled_back`/`activating`
+    /// state. Informational only: a rejected offer may name any version.
+    pub attempt: Option<ReleaseVersion>,
     pub state: AgentState,
     pub detail: String,
     pub updated_at_ms: i64,
@@ -174,7 +182,7 @@ impl Store {
                 ),
             })?;
         }
-        let conn = rusqlite::Connection::open(&path).map_err(|source| StoreError::Sqlite {
+        let mut conn = rusqlite::Connection::open(&path).map_err(|source| StoreError::Sqlite {
             path: path.clone(),
             source,
         })?;
@@ -198,7 +206,7 @@ impl Store {
                 path: path.clone(),
                 source,
             })?;
-        migrate(&conn)?;
+        migrate(&mut conn)?;
         let mut this = Self { conn, path };
         this.initialize(device_id, now_ms)?;
         Ok(this)
@@ -237,7 +245,8 @@ impl Store {
     pub(crate) fn state(&self) -> Result<StateRow, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT device_id, active_version, active_sha256, previous_version, previous_sha256,
-                    failed_version, failed_sha256, state, detail, updated_at_ms
+                    failed_version, failed_sha256, state, detail, updated_at_ms,
+                    attempt_version, attempt_sha256
              FROM ota_state WHERE id = 1",
         )?;
         let row = stmt.query_row([], |row| {
@@ -246,6 +255,7 @@ impl Store {
                 active: optional_version_pair(row, 1, 2)?,
                 previous: optional_version_pair(row, 3, 4)?,
                 failed: optional_version_pair(row, 5, 6)?,
+                attempt: optional_version_pair(row, 10, 11)?,
                 state: AgentState::parse(&row.get::<_, String>(7)?).ok_or_else(|| {
                     rusqlite::Error::FromSqlConversionFailure(
                         7,
@@ -354,11 +364,14 @@ impl Store {
         tx.execute(
             "UPDATE ota_state SET active_version = NULL, active_sha256 = NULL, previous_version = ?1, previous_sha256 = ?2,
                      failed_version = NULL, failed_sha256 = NULL,
+                     attempt_version = ?4, attempt_sha256 = ?5,
                      state = 'activating', detail = '', updated_at_ms = ?3 WHERE id = 1",
             (
                 previous.as_ref().map(|r| r.version as i64),
                 previous.as_ref().map(|r| r.sha256.as_str()),
                 &now_ms,
+                candidate.version as i64,
+                &candidate.sha256,
             ),
         )?;
         tx.commit()?;
@@ -416,6 +429,7 @@ impl Store {
         tx.execute(
             "UPDATE ota_state SET active_version = COALESCE(?1, active_version), active_sha256 = COALESCE(?2, active_sha256),
                      failed_version = ?3, failed_sha256 = ?4,
+                     attempt_version = ?3, attempt_sha256 = ?4,
                      previous_version = NULL, previous_sha256 = NULL,
                      state = 'rolled_back', detail = ?5, updated_at_ms = ?6 WHERE id = 1",
             (
@@ -431,11 +445,13 @@ impl Store {
         Ok(())
     }
 
-    /// Record a rejection (pre-activation, §4.4.2): leaves `active` untouched
-    /// and sets `detail = "rejected:<reason>"`. `failed_version` is set only
-    /// when `version` is newer than the current floor `max(active, previous,
-    /// failed)`, so a rejected downgrade never lowers the floor and the same
-    /// rejected version stays recorded instead of being retried in a loop.
+    /// Record a rejection (pre-activation, §4.4.2): leaves `active` and the
+    /// version floor untouched and sets `detail = "rejected:<reason>"` with
+    /// the refused package as `attempt`.
+    ///
+    /// A rejection never writes `failed_version`. Offers are checked before
+    /// any signature is, so a floor raised here would let one unsigned message
+    /// naming a high version block every later update.
     pub(crate) fn record_rejection(
         &mut self,
         version: u32,
@@ -443,36 +459,16 @@ impl Store {
         reason: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let floor: u32 = self.conn.query_row(
-            "SELECT MAX(COALESCE(active_version, 0), COALESCE(previous_version, 0), COALESCE(failed_version, 0))
-             FROM ota_state WHERE id = 1",
-            [],
-            |row| row.get(0),
+        self.conn.execute(
+            "UPDATE ota_state SET state = 'failed', detail = ?1, attempt_version = ?2,
+                     attempt_sha256 = ?3, updated_at_ms = ?4 WHERE id = 1",
+            (
+                format!("rejected:{reason}"),
+                version as i64,
+                &sha256,
+                &now_ms,
+            ),
         )?;
-        let detail = format!("rejected:{reason}");
-        let tx = self.conn.transaction()?;
-        if version > floor {
-            tx.execute(
-                "UPDATE ota_state SET state = 'failed', detail = ?1, failed_version = ?2, failed_sha256 = ?3,
-                         updated_at_ms = ?4 WHERE id = 1",
-                (&detail, version as i64, &sha256, &now_ms),
-            )?;
-            tx.execute(
-                "INSERT INTO ota_releases (version, sha256, label, dir, state, installed_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, '', '', 'failed', ?3, ?3)
-                 ON CONFLICT(version) DO UPDATE SET
-                     sha256 = excluded.sha256,
-                     state = 'failed',
-                     updated_at_ms = excluded.updated_at_ms",
-                (&version, &sha256, &now_ms),
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE ota_state SET state = 'failed', detail = ?1, updated_at_ms = ?2 WHERE id = 1",
-                (&detail, &now_ms),
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -515,24 +511,66 @@ impl Store {
     }
 }
 
-fn migrate(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    let user_version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if user_version == 0 {
-        // Fresh database: initialize at the current schema version.
-        // `PRAGMA` does not accept bind parameters; the version is a const.
-        conn.execute_batch(&format!("PRAGMA user_version = {OTA_DB_SCHEMA_VERSION}"))
-            .map_err(|source| StoreError::Sqlite {
-                path: PathBuf::new(),
-                source,
-            })?;
+/// Bring `ota.db` to [`OTA_DB_SCHEMA_VERSION`] in one transaction.
+///
+/// Version 2 adds the `attempt_*` columns and undoes floors that version 1
+/// raised for rejected offers.
+fn migrate(conn: &mut rusqlite::Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let found: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if found == OTA_DB_SCHEMA_VERSION {
         return Ok(());
     }
-    if user_version != OTA_DB_SCHEMA_VERSION {
+    if found > OTA_DB_SCHEMA_VERSION {
         return Err(StoreError::Migration {
             supported: OTA_DB_SCHEMA_VERSION,
-            found: user_version,
+            found,
         });
     }
+    // Version 0 is a fresh file, whose tables already have the columns, or one
+    // that version 1 created without getting to record its version.
+    let has_attempt: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('ota_state') WHERE name = 'attempt_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_attempt {
+        tx.execute_batch(
+            "ALTER TABLE ota_state ADD COLUMN attempt_version INTEGER;
+             ALTER TABLE ota_state ADD COLUMN attempt_sha256 TEXT;
+             UPDATE ota_state SET attempt_version = failed_version, attempt_sha256 = failed_sha256;",
+        )?;
+        drop_rejection_floor(&tx)?;
+    }
+    // `PRAGMA` does not accept bind parameters; the version is a const.
+    tx.execute_batch(&format!("PRAGMA user_version = {OTA_DB_SCHEMA_VERSION}"))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Version 1 stored a rejected offer as `failed_version` and marked its
+/// release row `failed`; a real failed activation is marked `rolled_back`.
+/// Replace such a floor with the newest rolled-back release above the
+/// installed ones, if there is one.
+fn drop_rejection_floor(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let from_rejection: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM ota_state s JOIN ota_releases r ON r.version = s.failed_version
+         WHERE s.id = 1 AND r.state = 'failed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if from_rejection {
+        tx.execute_batch(
+            "UPDATE ota_state SET (failed_version, failed_sha256) = (
+                 SELECT version, sha256 FROM ota_releases
+                 WHERE state = 'rolled_back'
+                   AND version > MAX(COALESCE(ota_state.active_version, 0),
+                                     COALESCE(ota_state.previous_version, 0))
+                 ORDER BY version DESC LIMIT 1)
+             WHERE id = 1;",
+        )?;
+    }
+    tx.execute("DELETE FROM ota_releases WHERE state = 'failed'", [])?;
     Ok(())
 }
 
@@ -617,7 +655,7 @@ mod tests {
         let path = dir.path().join("ota.db");
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute("PRAGMA user_version = 2", []).unwrap();
+            conn.execute("PRAGMA user_version = 3", []).unwrap();
         }
         let error = Store::open(&path, "test-device", 1000).unwrap_err();
         assert!(matches!(error, StoreError::Migration { .. }));
@@ -728,113 +766,145 @@ mod tests {
     }
 
     #[test]
-    fn rejection_sets_failed_when_newer_than_floor() {
+    fn rejections_never_move_the_version_floor() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = temp_store(&dir);
+        let sha = |n: u8| format!("{n:0>64}");
         store
-            .record_rejection(5, &"dd".repeat(32), "wrong_target", 2000)
+            .record_rejection(u32::MAX, &sha(9), "wrong_target", 2000)
             .unwrap();
         let state = store.state().unwrap();
         assert_eq!(state.state, AgentState::Failed);
         assert_eq!(state.active, None);
-        assert_eq!(state.failed.as_ref().unwrap().version, 5);
+        assert_eq!(state.failed, None);
+        assert_eq!(state.attempt.as_ref().unwrap().version, u32::MAX);
+        assert_eq!(state.attempt.as_ref().unwrap().sha256, sha(9));
         assert_eq!(state.detail, "rejected:wrong_target");
-        let releases = store.releases().unwrap();
-        assert_eq!(releases[0].version, 5);
-        assert_eq!(releases[0].state, "failed");
-
-        store
-            .record_rejection(4, &"ee".repeat(32), "downgrade", 3000)
-            .unwrap();
-        let state = store.state().unwrap();
-        assert_eq!(state.failed.as_ref().unwrap().version, 5); // downgrade does not lower the floor
-        assert_eq!(state.detail, "rejected:downgrade");
+        assert!(store.releases().unwrap().is_empty());
     }
 
     #[test]
-    fn rejection_floor_is_max_of_active_previous_and_failed() {
+    fn rejection_after_rollback_keeps_failed_floor() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = temp_store(&dir);
         let sha = |n: u8| format!("{n:0>64}");
-        // active=1, previous=6, failed=4: the floor is 6, not the first
-        // non-NULL column (active) and not the failed version.
+        activate(&mut store, 1, &sha(1));
+        roll_back(&mut store, 4, &sha(4));
+        for version in [3, 5] {
+            store
+                .record_rejection(version, &sha(3), "wrong_target", 4000)
+                .unwrap();
+            let state = store.state().unwrap();
+            assert_eq!(state.active.as_ref().unwrap().version, 1);
+            assert_eq!(state.failed.as_ref().unwrap().version, 4);
+            assert_eq!(state.failed.as_ref().unwrap().sha256, sha(4));
+            assert_eq!(state.attempt.as_ref().unwrap().version, version);
+            assert_eq!(state.detail, "rejected:wrong_target");
+        }
+        let versions: Vec<u32> = store
+            .releases()
+            .unwrap()
+            .iter()
+            .map(|release| release.version)
+            .collect();
+        assert_eq!(versions, [4, 1]);
+    }
+
+    fn activate(store: &mut Store, version: u32, sha256: &str) {
+        stage(store, version, sha256);
+        let release = ReleaseVersion {
+            version,
+            sha256: sha256.to_string(),
+        };
+        store.confirm_active(&release, 1000).unwrap();
+    }
+
+    fn roll_back(store: &mut Store, version: u32, sha256: &str) {
+        stage(store, version, sha256);
+        let release = ReleaseVersion {
+            version,
+            sha256: sha256.to_string(),
+        };
+        store
+            .rollback_failed(&release, "health_check_failed", 3000)
+            .unwrap();
+    }
+
+    fn stage(store: &mut Store, version: u32, sha256: &str) {
+        let candidate = ReleaseCandidate {
+            version,
+            sha256: sha256.to_string(),
+            label: format!("{version}.0.0"),
+            dir: format!("releases/{version}"),
+        };
+        store.begin_activating(&candidate, 1000).unwrap();
+    }
+
+    /// Turn a current database back into the version 1 layout with the floor
+    /// a rejected offer left behind.
+    fn downgrade_to_v1(store: Store, rejected: Option<(u32, &str)>) {
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE ota_state DROP COLUMN attempt_version;
+                 ALTER TABLE ota_state DROP COLUMN attempt_sha256;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        let Some((version, sha256)) = rejected else {
+            return;
+        };
         store
             .conn
             .execute(
-                "UPDATE ota_state SET active_version = 1, active_sha256 = ?1,
-                         previous_version = 6, previous_sha256 = ?1,
-                         failed_version = 4, failed_sha256 = ?1 WHERE id = 1",
-                [&sha(1)],
+                "UPDATE ota_state SET state = 'failed', detail = 'rejected:wrong_target',
+                         failed_version = ?1, failed_sha256 = ?2",
+                (version, sha256),
             )
             .unwrap();
         store
-            .record_rejection(5, &sha(5), "downgrade", 2000)
+            .conn
+            .execute(
+                "INSERT INTO ota_releases VALUES (?1, ?2, '', '', 'failed', 1, 1)",
+                (version, sha256),
+            )
             .unwrap();
-        let state = store.state().unwrap();
-        assert_eq!(state.state, AgentState::Failed);
-        assert_eq!(state.failed.as_ref().unwrap().version, 4); // 5 < floor 6: floor unchanged
-        assert_eq!(state.detail, "rejected:downgrade");
-        assert_eq!(state.active.as_ref().unwrap().version, 1);
-
-        store
-            .record_rejection(7, &sha(7), "wrong_target", 3000)
-            .unwrap();
-        let state = store.state().unwrap();
-        assert_eq!(state.failed.as_ref().unwrap().version, 7); // 7 > floor 6: new floor
-        assert_eq!(state.detail, "rejected:wrong_target");
     }
 
     #[test]
-    fn rejection_after_rollback_keeps_higher_failed_floor() {
+    fn migration_unlocks_a_floor_raised_by_a_rejected_offer() {
+        let sha = |n: u8| format!("{n:0>64}");
         let dir = tempfile::tempdir().unwrap();
         let mut store = temp_store(&dir);
-        let sha = |n: u8| format!("{n:0>64}");
-        store
-            .confirm_active(
-                &ReleaseVersion {
-                    version: 1,
-                    sha256: sha(1),
-                },
-                1000,
-            )
-            .unwrap();
-        store
-            .begin_activating(
-                &ReleaseCandidate {
-                    version: 4,
-                    sha256: sha(4),
-                    label: "4.0.0".into(),
-                    dir: "releases/4".into(),
-                },
-                2000,
-            )
-            .unwrap();
-        store
-            .rollback_failed(
-                &ReleaseVersion {
-                    version: 4,
-                    sha256: sha(4),
-                },
-                "health_check_failed",
-                3000,
-            )
-            .unwrap();
-        // active=1, failed=4: a rejected v3 is below the floor max(1, 4) = 4.
-        store
-            .record_rejection(3, &sha(3), "wrong_target", 4000)
-            .unwrap();
-        let state = store.state().unwrap();
+        activate(&mut store, 1, &sha(1));
+        downgrade_to_v1(store, Some((u32::MAX, &sha(9))));
+        let state = temp_store(&dir).state().unwrap();
         assert_eq!(state.active.as_ref().unwrap().version, 1);
+        assert_eq!(state.failed, None);
+        assert_eq!(state.attempt.as_ref().unwrap().version, u32::MAX);
+
+        // A real failure below the rejected offer becomes the floor again.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        activate(&mut store, 1, &sha(1));
+        roll_back(&mut store, 4, &sha(4));
+        downgrade_to_v1(store, Some((u32::MAX, &sha(9))));
+        let store = temp_store(&dir);
+        assert_eq!(store.state().unwrap().failed.unwrap().version, 4);
+        assert_eq!(store.releases().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn migration_keeps_a_floor_from_a_failed_activation() {
+        let sha = |n: u8| format!("{n:0>64}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = temp_store(&dir);
+        activate(&mut store, 1, &sha(1));
+        roll_back(&mut store, 4, &sha(4));
+        downgrade_to_v1(store, None);
+        let state = temp_store(&dir).state().unwrap();
         assert_eq!(state.failed.as_ref().unwrap().version, 4);
-        assert_eq!(state.failed.as_ref().unwrap().sha256, sha(4));
-        assert_eq!(state.detail, "rejected:wrong_target");
-        assert!(
-            !store
-                .releases()
-                .unwrap()
-                .iter()
-                .any(|release| release.version == 3)
-        );
+        assert_eq!(state.attempt, state.failed);
     }
 
     #[test]
@@ -986,17 +1056,13 @@ mod tests {
     fn releases_listing_order() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = temp_store(&dir);
-        store
-            .record_rejection(1, &"11".repeat(32), "wrong_target", 1000)
-            .unwrap();
-        store
-            .record_rejection(2, &"22".repeat(32), "wrong_target", 2000)
-            .unwrap();
+        activate(&mut store, 1, &"11".repeat(32));
+        roll_back(&mut store, 2, &"22".repeat(32));
         let releases = store.releases().unwrap();
         assert_eq!(releases.len(), 2);
         assert_eq!(releases[0].version, 2);
         assert_eq!(releases[1].version, 1);
-        assert_eq!(releases[0].state, "failed");
-        assert_eq!(releases[1].state, "failed");
+        assert_eq!(releases[0].state, "rolled_back");
+        assert_eq!(releases[1].state, "active");
     }
 }

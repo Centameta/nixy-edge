@@ -755,6 +755,7 @@ mod tests {
             }),
             previous: None,
             failed: None,
+            attempt: None,
             state,
             detail: detail.to_string(),
             updated_at_ms,
@@ -1086,7 +1087,8 @@ mod tests {
         let state = fx.poller.read_state().unwrap();
         assert_eq!(state.state, AgentState::Failed);
         assert_eq!(state.detail, "rejected:wrong_target");
-        assert_eq!(state.failed.as_ref().unwrap().version, 3);
+        assert_eq!(state.failed, None);
+        assert_eq!(state.attempt.as_ref().unwrap().version, 3);
         assert!(log_text(&fx.logs).contains(&format!(
             "OTA package rejected version=3 sha256={sha} reason=wrong_target"
         )));

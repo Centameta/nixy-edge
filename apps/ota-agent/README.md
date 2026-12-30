@@ -83,10 +83,11 @@ of the whole `NIXYOTA1` package bytes, matching the fleet's
 `payload_sha256` is still verified against the payload by `Package::verify`.
 
 Rejected packages never change `current` or `active_version`; they set
-`state = 'failed'` with `detail = "rejected:<reason>"`. `failed_version` is
-only replaced when the rejected version is newer than the floor
-`max(active, previous, failed)`, so a rejected downgrade never lowers the
-floor and the same rejected version is not retried in a loop.
+`state = 'failed'` with `detail = "rejected:<reason>"`. They never
+change `failed_version` either: only a failed activation, which starts after
+signature verification, raises the floor `max(active, previous, failed)`.
+Otherwise one unsigned offer with a high version number could block every later
+update.
 
 Starting an activation commits `state = 'activating'`, moves the current
 release to `previous_version`/`previous_sha256`, and clears
@@ -223,9 +224,9 @@ Reply:
   `detail = "already_installed"`.
 - `rejected` with `reason` `wrong_target`, `downgrade`, `version_conflict`,
   `failed_unchanged`, `too_large`, or `busy` (another install is in progress,
-  or a delivery session for a different sha256 is open). Metadata rejections
-  other than `busy` are recorded like package rejections (`state = 'failed'`,
-  `detail = "rejected:<reason>"`); `busy` leaves the device state unchanged.
+  or a delivery session for a different sha256 is open). A refused
+  `begin` is logged and answered; it never changes the device state, because
+  its metadata is unverified.
 - Malformed requests get `rejected` with `reason = "invalid"`; internal
   failures use `io_error` / `state_error`.
 
