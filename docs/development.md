@@ -127,7 +127,8 @@ repository root. Pass `--dashboard` after building the dashboard to check that
 its HTML is served. Run one bench per machine at a time; the Zenoh router uses
 TCP port `17447`.
 
-`bash bench/check-config.sh` exercises the remote reporting-interval path.
+`bash bench/check-config.sh` exercises the remote reporting-interval path,
+including a node restart, after which the server sends the settings again.
 The fleet server publishes desired configurations on the Zenoh key
 `bench/nodes/config`; `node-sim` applies higher revisions and confirms them on
 `bench/nodes/config-applied`. `POST /config` accepts

@@ -124,6 +124,7 @@ jobs:
       - run: cd apps/mobile-ui && trunk build --locked
       - run: bash bench/check.sh --dashboard
       - run: bash bench/check-controller.sh
+      - run: bash bench/check-config.sh
       - run: bash bench/check-replay.sh
       - run: bash bench/check-field-link.sh
       - run: bash bench/check-capacity.sh

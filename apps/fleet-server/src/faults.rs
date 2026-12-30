@@ -11,6 +11,12 @@ use node_faults::{
 };
 use wire_protocol::{NodeId, Reading, ReportingConfig};
 
+use crate::settings::CONFIRMATION_LEAD_MS;
+
+/// A node that sent nothing for this long since the server first looked for it
+/// is reported as silent. A node may take a while to be switched on.
+const NEVER_HEARD_AFTER_MS: i64 = 60_000;
+
 /// What the detector knows about one node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Watch {
@@ -18,6 +24,12 @@ pub struct Watch {
     /// Lowest and highest valid reading, in hundredths of a degree.
     range: (i16, i16),
     interval_ms: f64,
+    /// The interval in the node's firmware, used after each restart.
+    boot_interval_ms: f64,
+    /// When the node last confirmed an interval to this server.
+    applied_at_ms: Option<i64>,
+    /// When the server first looked for the node, while it never reported.
+    expected_since_ms: Option<i64>,
     last: Option<Last>,
 }
 
@@ -40,6 +52,9 @@ impl Watch {
             node: device.node()?,
             range: device.sensor.valid_range.centi(),
             interval_ms: f64::from(device.interval_ms().get()),
+            boot_interval_ms: f64::from(device.interval_ms().get()),
+            applied_at_ms: None,
+            expected_since_ms: None,
             last: None,
         })
     }
@@ -47,6 +62,12 @@ impl Watch {
     /// The watched node.
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// Continue with the interval that the node confirmed to an earlier run of
+    /// the server.
+    pub fn resume_interval(&mut self, interval_ms: u32) {
+        self.interval_ms = f64::from(interval_ms);
     }
 
     /// Continue after a reading stored by an earlier run of the server.
@@ -65,6 +86,7 @@ impl Watch {
     /// so timing starts again from here.
     pub fn applied(&mut self, config: &ReportingConfig, now_ms: i64) {
         self.interval_ms = f64::from(config.interval_ms.get());
+        self.applied_at_ms = Some(now_ms);
         if let Some(last) = &mut self.last {
             last.received_at_ms = last.received_at_ms.max(now_ms);
             last.seen_at_ms = last.seen_at_ms.max(now_ms);
@@ -84,7 +106,12 @@ impl Watch {
             }
             // A new boot prefix restarts the sequence, and a silence is
             // reported when it is noticed.
-            if record.prefix == last.record.prefix && !last.silent {
+            if record.prefix != last.record.prefix {
+                let recent = |at_ms| now_ms.saturating_sub(at_ms) < CONFIRMATION_LEAD_MS;
+                if !self.applied_at_ms.is_some_and(recent) {
+                    self.interval_ms = self.boot_interval_ms;
+                }
+            } else if !last.silent {
                 faults.extend(self.gap(last, record, received_at_ms, now_ms));
             }
         }
@@ -106,7 +133,12 @@ impl Watch {
 
     /// Check for silence at `now_ms`.
     pub fn silence(&mut self, now_ms: i64) -> Option<Fault> {
-        let last = self.last.filter(|last| !last.silent)?;
+        let Some(last) = self.last else {
+            return self.never_heard(now_ms);
+        };
+        if last.silent {
+            return None;
+        }
         let elapsed = now_ms.saturating_sub(last.seen_at_ms);
         if self.intervals(elapsed) <= SILENT_AFTER_INTERVALS {
             return None;
@@ -116,6 +148,23 @@ impl Watch {
             ..last
         });
         Some(self.silent(last, elapsed, now_ms))
+    }
+
+    /// The fault for a node that never reported. Its record number is 0, which
+    /// no reading has, so a node gets this fault once.
+    fn never_heard(&mut self, now_ms: i64) -> Option<Fault> {
+        let since = *self.expected_since_ms.get_or_insert(now_ms);
+        let elapsed = now_ms.saturating_sub(since);
+        if elapsed <= NEVER_HEARD_AFTER_MS || self.intervals(elapsed) <= SILENT_AFTER_INTERVALS {
+            return None;
+        }
+        self.expected_since_ms = Some(i64::MAX);
+        let record = RecordNumber {
+            prefix: 0,
+            sequence: 0,
+        };
+        let detail = format!("no reading in the first {elapsed} ms");
+        Some(self.fault(FaultKind::Silent, record, now_ms, detail))
     }
 
     /// The fault, if any, between the last reading and `record`.
@@ -286,6 +335,42 @@ mod tests {
             let faults = watch.reading(&reading(sequence), sequence as i64 * 1000, 9000);
             assert!(faults.is_empty(), "{faults:?}");
         }
+    }
+
+    #[test]
+    fn a_node_that_never_reports_is_one_silent_fault() {
+        assert!(run(&mut watch(), &[], 60_000).is_empty());
+        let mut absent = watch();
+        assert_eq!(run(&mut absent, &[], 200_000), ["silent-0"]);
+        // It can still be switched on later.
+        assert!(run(&mut absent, &steady(20), 22_000).is_empty());
+        assert!(run(&mut watch(), &steady(20), 22_000).is_empty());
+    }
+
+    #[test]
+    fn a_restarted_node_is_judged_by_its_firmware_interval() {
+        let confirmed = ReportingConfig {
+            node: NodeId([2; 16]),
+            revision: NonZeroU32::MIN,
+            interval_ms: NonZeroU32::new(200).expect("interval is positive"),
+        };
+        let mut watch = watch();
+        watch.resume_interval(200);
+        watch.reading(&reading_in(1, 1, 2250), 1000, 1000);
+        assert!(watch.silence(1700).is_some());
+
+        watch.reading(&reading_in(2, 1, 2250), 20_000, 20_000);
+        assert!(watch.silence(21_000).is_none());
+        assert!(
+            watch
+                .reading(&reading_in(2, 2, 2250), 21_000, 21_000)
+                .is_empty()
+        );
+
+        // The node confirmed its interval before its first reading arrived.
+        watch.applied(&confirmed, 40_000);
+        watch.reading(&reading_in(3, 1, 2250), 40_200, 40_200);
+        assert!(watch.silence(40_900).is_some());
     }
 
     #[test]
