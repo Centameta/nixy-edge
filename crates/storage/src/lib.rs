@@ -1,12 +1,15 @@
-//! Durable fleet reading, fault, config, and OTA state store backed by bundled SQLite.
+//! Durable fleet reading, fault, config, OTA, and advisory state store backed
+//! by bundled SQLite.
 //!
-//! The crate owns the fleet server's `readings`, `faults`, config, and signed-OTA
-//! tables and their versioned SQL migrations under `migrations/`. [`Storage::open`]
-//! applies pending migrations with `PRAGMA user_version`, and [`Storage::ingest`]
-//! inserts idempotently on the source-assigned `(node_id, record_id)` key so
-//! gateway replays never create duplicate rows. The OTA methods implement the
-//! canary rollout, heartbeat, delivery-ack, and stale-sweep rules of
-//! `docs/m4-signed-ota.md` §4.5.1.
+//! The crate owns the fleet server's `readings`, `faults`, config, signed-OTA,
+//! and `advisories` tables and their versioned SQL migrations under
+//! `migrations/`. [`Storage::open`] applies pending migrations with
+//! `PRAGMA user_version`, and [`Storage::ingest`] inserts idempotently on the
+//! source-assigned `(node_id, record_id)` key so gateway replays never create
+//! duplicate rows. The OTA methods implement the canary rollout, heartbeat,
+//! delivery-ack, and stale-sweep rules of `docs/m4-signed-ota.md` §4.5.1. The
+//! advisory methods implement the `docs/m5-scale-analytics.md` §4.6.1 advisory
+//! store and the optional oldest-first readings/advisories caps.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -34,6 +37,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0003_configs.sql"),
     ),
     ("0004_ota", include_str!("../migrations/0004_ota.sql")),
+    (
+        "0005_advisories",
+        include_str!("../migrations/0005_advisories.sql"),
+    ),
 ];
 
 /// Busy timeout for SQLite lock contention, in milliseconds.
@@ -597,6 +604,113 @@ pub struct OtaStatus {
     pub rollouts: Vec<Rollout>,
 }
 
+/// Confidence band attached to a stored advisory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConfidenceBand {
+    /// High confidence: warm baseline, inside the training envelope, score at
+    /// or above the high threshold.
+    High,
+    /// Medium confidence: warm baseline, inside the training envelope, score
+    /// below the high threshold.
+    Medium,
+    /// Low confidence: warmup incomplete or a novel anomaly.
+    Low,
+}
+
+impl ConfidenceBand {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+impl fmt::Display for ConfidenceBand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ConfidenceBand {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "high" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            other => Err(format!("unknown confidence band {other:?}")),
+        }
+    }
+}
+
+/// Routing attached to a stored advisory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdvisoryRouting {
+    /// Advisory only: shown as a dashboard advisory alert.
+    Advisory,
+    /// Needs Human Inspection: low confidence or a novel anomaly.
+    NeedsHumanInspection,
+}
+
+impl AdvisoryRouting {
+    /// String stored in SQLite and sent on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::NeedsHumanInspection => "needs_human_inspection",
+        }
+    }
+}
+
+impl fmt::Display for AdvisoryRouting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AdvisoryRouting {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "advisory" => Ok(Self::Advisory),
+            "needs_human_inspection" => Ok(Self::NeedsHumanInspection),
+            other => Err(format!("unknown advisory routing {other:?}")),
+        }
+    }
+}
+
+/// A stored advisory emitted by the fleet server's inference engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisoryRecord {
+    /// Deterministic advisory identifier.
+    pub advisory_id: String,
+    /// Identifier of the model that produced the advisory.
+    pub model_id: String,
+    /// Positive version of the model that produced the advisory.
+    pub model_version: u32,
+    /// Lowercase hex SHA-256 of the model's `model.json` bytes (64 chars).
+    pub model_sha256: String,
+    /// Node whose reading triggered the advisory.
+    pub node: NodeId,
+    /// Reading record that triggered the advisory.
+    pub record: RecordId,
+    /// When the advisory was detected, in milliseconds since the epoch.
+    pub detected_at_ms: i64,
+    /// Distance score in thousandths of a model sigma.
+    pub score_milli_sigma: u64,
+    /// Confidence band for the advisory.
+    pub confidence: ConfidenceBand,
+    /// Routing for the advisory.
+    pub routing: AdvisoryRouting,
+    /// Human-readable detail line.
+    pub detail: String,
+}
+
 /// Error returned by [`Storage`] operations.
 ///
 /// Every variant's [`fmt::Display`] output names the database path.
@@ -882,6 +996,8 @@ impl Storage {
     /// The insert is idempotent on `(node, record)`: a duplicate returns
     /// [`IngestOutcome::Duplicate`] and leaves the original row unchanged.
     /// With `synchronous=FULL` the row is durable when this returns `Ok`.
+    /// Delegates to [`Storage::ingest_capped`] with no row cap, so existing
+    /// callers keep unbounded readings.
     ///
     /// # Errors
     ///
@@ -891,8 +1007,39 @@ impl Storage {
         reading: Reading,
         received_at_ms: i64,
     ) -> Result<IngestOutcome, StorageError> {
-        let changed = self
+        self.ingest_capped(reading, received_at_ms, None)
+    }
+
+    /// Stores `reading` and optionally evicts the oldest readings beyond a cap.
+    ///
+    /// The insert is idempotent on `(node, record)`: a duplicate returns
+    /// [`IngestOutcome::Duplicate`] and leaves the original row unchanged,
+    /// evicting nothing even when the table already holds more than
+    /// `max_rows`. When the insert is new and `max_rows` is `Some(n)`, the
+    /// oldest rows by `id` are deleted until `COUNT(*) <= n`. The insert and
+    /// eviction run in one `BEGIN IMMEDIATE` transaction, so a failed
+    /// eviction rolls the insert back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the transaction or a statement
+    /// fails.
+    pub fn ingest_capped(
+        &mut self,
+        reading: Reading,
+        received_at_ms: i64,
+        max_rows: Option<u64>,
+    ) -> Result<IngestOutcome, StorageError> {
+        let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(&sqlite)?;
+        let changed = tx
             .execute(
                 "INSERT INTO readings (node_id, record_id, temperature_centi_c, received_at_ms)
                  VALUES (?1, ?2, ?3, ?4)
@@ -904,12 +1051,19 @@ impl Storage {
                     received_at_ms,
                 ],
             )
-            .map_err(|source| self.sqlite_error(source))?;
-        Ok(if changed == 0 {
+            .map_err(&sqlite)?;
+        let outcome = if changed == 0 {
             IngestOutcome::Duplicate
         } else {
             IngestOutcome::Inserted
-        })
+        };
+        if outcome == IngestOutcome::Inserted
+            && let Some(max_rows) = max_rows
+        {
+            evict_oldest(&tx, "readings", max_rows).map_err(&sqlite)?;
+        }
+        tx.commit().map_err(&sqlite)?;
+        Ok(outcome)
     }
 
     /// Returns the most recent `limit` readings in ascending insertion order.
@@ -1034,6 +1188,142 @@ impl Storage {
         let mut faults = read().map_err(|source| self.sqlite_error(source))?;
         faults.reverse();
         Ok(faults)
+    }
+
+    /// Stores `advisory` and returns whether its ID is new.
+    ///
+    /// Delegates to [`Storage::record_advisory_capped`] with no row cap, so
+    /// the table keeps every distinct advisory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the insert fails.
+    pub fn record_advisory(&mut self, advisory: &AdvisoryRecord) -> Result<bool, StorageError> {
+        self.record_advisory_capped(advisory, None)
+    }
+
+    /// Stores `advisory` and optionally evicts the oldest advisories beyond a
+    /// cap.
+    ///
+    /// The insert is idempotent on `advisory_id` (`ON CONFLICT DO NOTHING`):
+    /// a duplicate returns `false` and leaves the original row unchanged,
+    /// evicting nothing even when the table already holds more than
+    /// `max_rows`. When the insert is new and `max_rows` is `Some(n)`, the
+    /// oldest rows by `id` are deleted until `COUNT(*) <= n`. The insert and
+    /// eviction run in one `BEGIN IMMEDIATE` transaction, so a failed
+    /// eviction rolls the insert back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the transaction or a statement
+    /// fails.
+    pub fn record_advisory_capped(
+        &mut self,
+        advisory: &AdvisoryRecord,
+        max_rows: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        let path = self.path.clone();
+        let sqlite = |source: rusqlite::Error| StorageError::Sqlite {
+            path: path.clone(),
+            source,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(&sqlite)?;
+        let score = i64::try_from(advisory.score_milli_sigma)
+            .map_err(|error| sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(error))))?;
+        let changed = tx
+            .execute(
+                "INSERT INTO advisories
+                     (advisory_id, model_id, model_version, model_sha256, node_id,
+                      record_id, detected_at_ms, score_milli_sigma, confidence,
+                      routing, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT (advisory_id) DO NOTHING",
+                params![
+                    advisory.advisory_id,
+                    advisory.model_id,
+                    advisory.model_version,
+                    advisory.model_sha256,
+                    advisory.node.0,
+                    advisory.record.0,
+                    advisory.detected_at_ms,
+                    score,
+                    advisory.confidence.as_str(),
+                    advisory.routing.as_str(),
+                    advisory.detail,
+                ],
+            )
+            .map_err(&sqlite)?;
+        let new = changed > 0;
+        if new && let Some(max_rows) = max_rows {
+            evict_oldest(&tx, "advisories", max_rows).map_err(&sqlite)?;
+        }
+        tx.commit().map_err(&sqlite)?;
+        Ok(new)
+    }
+
+    /// Returns the most recent `limit` advisories, oldest first.
+    ///
+    /// The result is the tail of the insertion order, matching the
+    /// `GET /advisories` order: with five stored rows, `recent_advisories(2)`
+    /// returns rows four and five. A `limit` larger than the row count returns
+    /// every row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the query fails or a stored row
+    /// cannot be decoded as an [`AdvisoryRecord`].
+    pub fn recent_advisories(&self, limit: usize) -> Result<Vec<AdvisoryRecord>, StorageError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let read = || {
+            let mut statement = self.conn.prepare(
+                "SELECT advisory_id, model_id, model_version, model_sha256, node_id,
+                        record_id, detected_at_ms, score_milli_sigma, confidence,
+                        routing, detail
+                 FROM advisories
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = statement.query_map([limit], |row| {
+                let score: i64 = row.get(7)?;
+                let score = u64::try_from(score).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(7, Type::Integer, Box::new(error))
+                })?;
+                Ok(AdvisoryRecord {
+                    advisory_id: row.get(0)?,
+                    model_id: row.get(1)?,
+                    model_version: row.get(2)?,
+                    model_sha256: row.get(3)?,
+                    node: NodeId(row.get(4)?),
+                    record: RecordId(row.get(5)?),
+                    detected_at_ms: row.get(6)?,
+                    score_milli_sigma: score,
+                    confidence: parse_column(row.get::<_, String>(8)?, 8)?,
+                    routing: parse_column(row.get::<_, String>(9)?, 9)?,
+                    detail: row.get(10)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        };
+        let mut advisories = read().map_err(|source| self.sqlite_error(source))?;
+        advisories.reverse();
+        Ok(advisories)
+    }
+
+    /// Returns the number of stored advisories.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Sqlite`] when the count query fails.
+    pub fn count_advisories(&self) -> Result<u64, StorageError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM advisories", [], |row| row.get(0))
+            .map_err(|source| self.sqlite_error(source))?;
+        // SQLite returns COUNT(*) as a non-negative integer.
+        Ok(count as u64)
     }
 
     /// Atomically requests a desired configuration for `node`.
@@ -1935,6 +2225,31 @@ where
     })
 }
 
+/// Deletes the oldest rows of `table` (ordered by `id`) until at most
+/// `max_rows` remain.
+///
+/// `table` is always one of this module's internal table names (`readings` or
+/// `advisories`); it is never caller input, so formatting it into the
+/// statement cannot inject SQL.
+fn evict_oldest(conn: &Connection, table: &str, max_rows: u64) -> rusqlite::Result<()> {
+    let max_rows = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })?;
+    let excess = count - max_rows;
+    if excess <= 0 {
+        return Ok(());
+    }
+    conn.execute(
+        &format!(
+            "DELETE FROM {table}
+             WHERE id IN (SELECT id FROM {table} ORDER BY id ASC LIMIT ?1)"
+        ),
+        [excess],
+    )?;
+    Ok(())
+}
+
 /// Decodes the metadata columns shared by package queries (columns 0..=6).
 fn package_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OtaPackageMeta> {
     let size: i64 = row.get(5)?;
@@ -2342,7 +2657,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open fresh store");
 
         assert!(path.exists());
-        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
         assert_eq!(storage.count().expect("count"), 0);
         assert!(storage.recent(10).expect("recent").is_empty());
         let index_count: i64 = storage
@@ -2369,11 +2684,11 @@ mod tests {
                 storage.ingest(stored, 1_000).expect("first ingest"),
                 IngestOutcome::Inserted
             );
-            assert_eq!(storage.schema_version().expect("schema version"), 4);
+            assert_eq!(storage.schema_version().expect("schema version"), 5);
         }
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        assert_eq!(reopened.schema_version().expect("schema version"), 5);
         assert_eq!(reopened.count().expect("count"), 1);
         assert_eq!(reopened.recent(10).expect("recent"), vec![stored]);
         assert_eq!(
@@ -2446,7 +2761,7 @@ mod tests {
         let path = store_path(&dir);
         {
             let conn = Connection::open(&path).expect("create raw database");
-            conn.pragma_update(None, "user_version", 5u32)
+            conn.pragma_update(None, "user_version", 6u32)
                 .expect("set newer schema version");
         }
 
@@ -2459,8 +2774,8 @@ mod tests {
                 supported,
             } => {
                 assert_eq!(error_path, &path);
-                assert_eq!(*found, 5);
-                assert_eq!(*supported, 4);
+                assert_eq!(*found, 6);
+                assert_eq!(*supported, 5);
             }
             other => panic!("expected UnsupportedSchema, got {other:?}"),
         }
@@ -2470,11 +2785,11 @@ mod tests {
             "message names path: {message}"
         );
         assert!(
-            message.contains("schema version 5"),
+            message.contains("schema version 6"),
             "message names found version: {message}"
         );
         assert!(
-            message.contains("supported version 4"),
+            message.contains("supported version 5"),
             "message names supported version: {message}"
         );
 
@@ -2482,7 +2797,7 @@ mod tests {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read version");
-        assert_eq!(version, 5, "failed open must not change user_version");
+        assert_eq!(version, 6, "failed open must not change user_version");
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'readings'",
@@ -2677,7 +2992,7 @@ mod tests {
     fn request_desired_with_base_zero_matches_absent_desired() {
         let dir = TempDir::new().expect("create temp dir");
         let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
 
         match storage
             .request_desired(config_node(), Some(0), 1, 1000, 1_000)
@@ -2871,7 +3186,7 @@ mod tests {
         }
 
         let reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        assert_eq!(reopened.schema_version().expect("schema version"), 5);
         assert_eq!(
             reopened
                 .desired_config(config_node())
@@ -2889,10 +3204,10 @@ mod tests {
     }
 
     #[test]
-    fn config_tables_exist_at_schema_version_4_with_checks() {
+    fn config_tables_exist_at_schema_version_5_with_checks() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
 
         let count: i64 = storage
             .conn
@@ -3012,7 +3327,7 @@ mod tests {
         }
 
         let storage = Storage::open(&path).expect("migrate store");
-        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
         assert_eq!(
             storage
                 .desired_config(config_node())
@@ -3034,10 +3349,10 @@ mod tests {
     }
 
     #[test]
-    fn ota_migration_creates_tables_and_checks_at_schema_version_4() {
+    fn ota_tables_exist_with_checks_at_schema_version_5() {
         let dir = TempDir::new().expect("create temp dir");
         let storage = Storage::open(store_path(&dir)).expect("open fresh store");
-        assert_eq!(storage.schema_version().expect("schema version"), 4);
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
 
         let count: i64 = storage
             .conn
@@ -4089,7 +4404,7 @@ mod tests {
         };
 
         let mut reopened = Storage::open(&path).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("schema version"), 4);
+        assert_eq!(reopened.schema_version().expect("schema version"), 5);
         let package = reopened
             .ota_package(&meta.sha256)
             .expect("read")
@@ -4137,5 +4452,419 @@ mod tests {
             RolloutDeviceState::InProgress
         );
         assert_eq!(status.rollouts[0].devices[0].detail, "activating");
+    }
+
+    fn advisory(suffix: &str, detected_at_ms: i64) -> AdvisoryRecord {
+        AdvisoryRecord {
+            advisory_id: format!("advisory-temp-ewma-baseline-1-{suffix}"),
+            model_id: "temp-ewma-baseline".to_string(),
+            model_version: 1,
+            model_sha256: ota_sha(0xab),
+            node: NodeId([2; 16]),
+            record: RecordId([suffix.len() as u8; 16]),
+            detected_at_ms,
+            score_milli_sigma: 4666,
+            confidence: ConfidenceBand::Medium,
+            routing: AdvisoryRouting::Advisory,
+            detail: format!("EWMA advisory {suffix}"),
+        }
+    }
+
+    #[test]
+    fn advisory_migration_creates_tables_and_checks_at_schema_version_5() {
+        let dir = TempDir::new().expect("create temp dir");
+        let storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.count_advisories().expect("count"), 0);
+        assert!(
+            storage
+                .recent_advisories(10)
+                .expect("advisories")
+                .is_empty()
+        );
+
+        let tables: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'advisories'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table lookup");
+        assert_eq!(tables, 1);
+        let indexes: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'advisories_detected_at'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index lookup");
+        assert_eq!(indexes, 1);
+
+        // Every column constraint from §4.6.1 is enforced.
+        let insert = |advisory_id: &str,
+                      model_version: i64,
+                      sha256: &str,
+                      node_id: &[u8],
+                      record_id: &[u8],
+                      score: i64,
+                      confidence: &str,
+                      routing: &str| {
+            storage.conn.execute(
+                "INSERT INTO advisories
+                     (advisory_id, model_id, model_version, model_sha256, node_id,
+                      record_id, detected_at_ms, score_milli_sigma, confidence,
+                      routing, detail)
+                 VALUES (?1, 'model', ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 'detail')",
+                params![
+                    advisory_id,
+                    model_version,
+                    sha256,
+                    node_id,
+                    record_id,
+                    score,
+                    confidence,
+                    routing,
+                ],
+            )
+        };
+        let sha = ota_sha(1);
+        let node = [1u8; 16];
+        let record = [2u8; 16];
+        assert!(insert("a-ok", 1, &sha, &node, &record, 0, "high", "advisory").is_ok());
+        assert!(
+            insert(
+                "a-zero-version",
+                0,
+                &sha,
+                &node,
+                &record,
+                0,
+                "high",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(
+            insert(
+                "a-short-sha",
+                1,
+                "short",
+                &node,
+                &record,
+                0,
+                "high",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(
+            insert(
+                "a-short-node",
+                1,
+                &sha,
+                &[1u8; 15],
+                &record,
+                0,
+                "high",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(
+            insert(
+                "a-short-record",
+                1,
+                &sha,
+                &node,
+                &[2u8; 15],
+                0,
+                "high",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(
+            insert(
+                "a-negative-score",
+                1,
+                &sha,
+                &node,
+                &record,
+                -1,
+                "high",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(
+            insert(
+                "a-bad-confidence",
+                1,
+                &sha,
+                &node,
+                &record,
+                0,
+                "other",
+                "advisory"
+            )
+            .is_err()
+        );
+        assert!(insert("a-bad-routing", 1, &sha, &node, &record, 0, "high", "other").is_err());
+        // advisory_id is unique.
+        assert!(insert("a-ok", 1, &sha, &node, &record, 0, "high", "advisory").is_err());
+    }
+
+    #[test]
+    fn version_4_store_gains_advisories_and_keeps_existing_data() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        {
+            let conn = Connection::open(&path).expect("create raw database");
+            for &(_, sql) in MIGRATIONS.iter().take(4) {
+                conn.execute_batch(sql).expect("apply older migration");
+            }
+            conn.pragma_update(None, "user_version", 4u32)
+                .expect("set schema version 4");
+            conn.execute(
+                "INSERT INTO readings (node_id, record_id, temperature_centi_c, received_at_ms)
+                 VALUES (?1, ?2, 2150, 1000)",
+                params![[1u8; 16], [1u8; 16]],
+            )
+            .expect("insert reading");
+        }
+
+        let mut storage = Storage::open(&path).expect("migrate store");
+        assert_eq!(storage.schema_version().expect("schema version"), 5);
+        assert_eq!(storage.count().expect("count"), 1);
+        assert_eq!(storage.count_advisories().expect("count"), 0);
+        let stored = advisory("0004", 10);
+        assert!(storage.record_advisory(&stored).expect("record"));
+        assert_eq!(
+            storage.recent_advisories(10).expect("advisories"),
+            vec![stored]
+        );
+    }
+
+    #[test]
+    fn advisories_are_stored_once_ordered_and_counted() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let mut first = advisory("0001", 30);
+        first.confidence = ConfidenceBand::High;
+        first.routing = AdvisoryRouting::Advisory;
+        let mut second = advisory("0002", 10);
+        second.confidence = ConfidenceBand::Low;
+        second.routing = AdvisoryRouting::NeedsHumanInspection;
+        let mut third = advisory("0003", 20);
+        third.confidence = ConfidenceBand::Medium;
+        third.score_milli_sigma = 0;
+
+        assert!(storage.record_advisory(&first).expect("first"));
+        let mut duplicate = first.clone();
+        duplicate.detail = "changed".to_string();
+        duplicate.confidence = ConfidenceBand::Low;
+        assert!(!storage.record_advisory(&duplicate).expect("duplicate"));
+        assert!(storage.record_advisory(&second).expect("second"));
+        assert!(storage.record_advisory(&third).expect("third"));
+
+        assert_eq!(storage.count_advisories().expect("count"), 3);
+        // Oldest first by insertion order (matching GET /advisories), not by
+        // detected_at_ms.
+        assert_eq!(
+            storage.recent_advisories(10).expect("advisories"),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+        assert_eq!(
+            storage.recent_advisories(2).expect("advisories"),
+            vec![second, third]
+        );
+        assert!(storage.recent_advisories(0).expect("advisories").is_empty());
+    }
+
+    #[test]
+    fn advisory_cap_evicts_oldest_rows_by_id() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        let first = advisory("0001", 500);
+        let second = advisory("0002", 100);
+        let third = advisory("0003", 300);
+        let fourth = advisory("0004", 400);
+        let fifth = advisory("0005", 200);
+
+        assert!(
+            storage
+                .record_advisory_capped(&first, Some(3))
+                .expect("first")
+        );
+        assert!(
+            storage
+                .record_advisory_capped(&second, Some(3))
+                .expect("second")
+        );
+        assert!(
+            storage
+                .record_advisory_capped(&third, Some(3))
+                .expect("third")
+        );
+        assert_eq!(storage.count_advisories().expect("count"), 3);
+        assert!(
+            storage
+                .record_advisory_capped(&fourth, Some(3))
+                .expect("fourth")
+        );
+        assert!(
+            storage
+                .record_advisory_capped(&fifth, Some(3))
+                .expect("fifth")
+        );
+
+        assert_eq!(storage.count_advisories().expect("count"), 3);
+        assert_eq!(
+            storage.recent_advisories(10).expect("advisories"),
+            vec![third.clone(), fourth.clone(), fifth.clone()]
+        );
+
+        // A duplicate at the cap changes nothing and evicts nothing, even when
+        // the requested cap is smaller than the current row count.
+        let mut duplicate = third.clone();
+        duplicate.detail = "duplicate".to_string();
+        assert!(
+            !storage
+                .record_advisory_capped(&duplicate, Some(1))
+                .expect("duplicate")
+        );
+        assert_eq!(storage.count_advisories().expect("count"), 3);
+        assert_eq!(
+            storage.recent_advisories(10).expect("advisories"),
+            vec![third, fourth, fifth]
+        );
+    }
+
+    #[test]
+    fn readings_cap_evicts_oldest_and_duplicates_evict_nothing() {
+        let dir = TempDir::new().expect("create temp dir");
+        let mut storage = Storage::open(store_path(&dir)).expect("open fresh store");
+        for index in 1..=5u8 {
+            assert_eq!(
+                storage
+                    .ingest_capped(
+                        reading(1, index, 2_000 + i16::from(index)),
+                        i64::from(index),
+                        Some(3),
+                    )
+                    .expect("ingest"),
+                IngestOutcome::Inserted
+            );
+        }
+        let retained = vec![
+            reading(1, 3, 2_003),
+            reading(1, 4, 2_004),
+            reading(1, 5, 2_005),
+        ];
+        assert_eq!(storage.count().expect("count"), 3);
+        assert_eq!(storage.recent(10).expect("recent"), retained);
+
+        // A duplicate does not evict, even when the cap is below the current
+        // count.
+        assert_eq!(
+            storage
+                .ingest_capped(reading(1, 4, 9_999), 9_000, Some(1))
+                .expect("duplicate"),
+            IngestOutcome::Duplicate
+        );
+        assert_eq!(storage.count().expect("count"), 3);
+        assert_eq!(storage.recent(10).expect("recent"), retained);
+
+        // `ingest` and `ingest_capped(..., None)` keep every row.
+        for index in 6..=7u8 {
+            assert_eq!(
+                storage
+                    .ingest(reading(1, index, 2_000 + i16::from(index)), 9_000)
+                    .expect("ingest"),
+                IngestOutcome::Inserted
+            );
+            assert_eq!(
+                storage
+                    .ingest_capped(reading(2, index, 2_000 + i16::from(index)), 9_000, None)
+                    .expect("ingest"),
+                IngestOutcome::Inserted
+            );
+        }
+        assert_eq!(storage.count().expect("count"), 7);
+    }
+
+    #[test]
+    fn advisories_survive_reopen() {
+        let dir = TempDir::new().expect("create temp dir");
+        let path = store_path(&dir);
+        let first = advisory("0001", 10);
+        let second = advisory("0002", 20);
+        let third = advisory("0003", 30);
+        {
+            let mut storage = Storage::open(&path).expect("open fresh store");
+            assert!(
+                storage
+                    .record_advisory_capped(&first, Some(2))
+                    .expect("first")
+            );
+            assert!(
+                storage
+                    .record_advisory_capped(&second, Some(2))
+                    .expect("second")
+            );
+            assert!(
+                storage
+                    .record_advisory_capped(&third, Some(2))
+                    .expect("third")
+            );
+            assert_eq!(storage.schema_version().expect("schema version"), 5);
+        }
+
+        let mut reopened = Storage::open(&path).expect("reopen store");
+        assert_eq!(reopened.schema_version().expect("schema version"), 5);
+        assert_eq!(reopened.count_advisories().expect("count"), 2);
+        assert_eq!(
+            reopened.recent_advisories(10).expect("advisories"),
+            vec![second, third.clone()]
+        );
+        assert!(!reopened.record_advisory(&third).expect("duplicate"));
+        assert_eq!(reopened.count_advisories().expect("count"), 2);
+    }
+
+    #[test]
+    fn advisory_enums_round_trip_their_sqlite_strings() {
+        for band in [
+            ConfidenceBand::High,
+            ConfidenceBand::Medium,
+            ConfidenceBand::Low,
+        ] {
+            assert_eq!(band.to_string(), band.as_str());
+            assert_eq!(
+                band.as_str().parse::<ConfidenceBand>().expect("parse"),
+                band
+            );
+        }
+        assert_eq!(
+            "other".parse::<ConfidenceBand>(),
+            Err("unknown confidence band \"other\"".to_string())
+        );
+        for routing in [
+            AdvisoryRouting::Advisory,
+            AdvisoryRouting::NeedsHumanInspection,
+        ] {
+            assert_eq!(routing.to_string(), routing.as_str());
+            assert_eq!(
+                routing.as_str().parse::<AdvisoryRouting>().expect("parse"),
+                routing
+            );
+        }
+        assert_eq!(
+            "other".parse::<AdvisoryRouting>(),
+            Err("unknown advisory routing \"other\"".to_string())
+        );
     }
 }

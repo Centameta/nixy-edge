@@ -1,8 +1,9 @@
 # Storage
 
 Durable fleet store on SQLite, owned by the fleet server. The crate owns the
-`readings`, `faults`, config, and signed-OTA schemas and their versioned SQL
-migrations in `migrations/`, applied on open with `PRAGMA user_version`.
+`readings`, `faults`, config, signed-OTA, and `advisories` schemas and their
+versioned SQL migrations in `migrations/`, applied on open with
+`PRAGMA user_version`.
 
 ## What it owns
 
@@ -15,7 +16,13 @@ migrations in `migrations/`, applied on open with `PRAGMA user_version`.
 - `Storage::ingest(reading, received_at_ms)` inserts one reading keyed by the
   source-assigned `(node_id, record_id)` pair with
   `ON CONFLICT(node_id, record_id) DO NOTHING`, returning `Inserted` or
-  `Duplicate`. A replayed record never creates a second row.
+  `Duplicate`. A replayed record never creates a second row. It delegates to
+  `Storage::ingest_capped(reading, received_at_ms, None)`.
+- `Storage::ingest_capped(reading, received_at_ms, max_rows)` runs the same
+  idempotent insert and optional oldest-first eviction in one
+  `BEGIN IMMEDIATE` transaction: when the insert is new and `max_rows` is
+  `Some(n)`, the oldest `readings` rows by `id` are deleted until
+  `COUNT(*) <= n`. A duplicate returns `Duplicate` and evicts nothing.
 - `Storage::recent(limit)` returns the most recent readings in ascending
   insertion order, matching the `/readings` order. `Storage::count()` and
   `Storage::schema_version()` expose the row count and applied schema version.
@@ -102,6 +109,34 @@ index.
 and `ota_rollout_devices` (64-character `sha256` primary key, kind/state check
 constraints, positive versions and sizes, package and rollout foreign keys) and
 advances `PRAGMA user_version` to 4.
+
+`migrations/0005_advisories.sql` creates the `advisories` table (`id` insertion
+order, unique `advisory_id`, positive `model_version`, 64-character
+`model_sha256`, 16-byte `node_id` and `record_id` blobs, `detected_at_ms`,
+non-negative `score_milli_sigma`, `confidence` in `high`/`medium`/`low`,
+`routing` in `advisory`/`needs_human_inspection`, `detail`) and the
+`advisories_detected_at` index, advancing `PRAGMA user_version` to 5.
+
+## Advisories and caps
+
+- `AdvisoryRecord` carries `advisory_id`, `model_id`, `model_version`,
+  `model_sha256`, `node`, `record`, `detected_at_ms`, `score_milli_sigma`,
+  `ConfidenceBand` (`High`/`Medium`/`Low`), `AdvisoryRouting`
+  (`Advisory`/`NeedsHumanInspection`), and `detail`. The crate owns these
+  DB-facing types; `fleet-server` converts from `crates/inference::Advisory`.
+- `Storage::record_advisory_capped(advisory, max_rows)` inserts with
+  `ON CONFLICT(advisory_id) DO NOTHING` and returns whether the row is new.
+  When the insert is new and `max_rows` is `Some(n)`, the oldest `advisories`
+  rows by `id` are deleted until `COUNT(*) <= n` in the same `BEGIN IMMEDIATE`
+  transaction. A duplicate returns `false` and evicts nothing.
+  `Storage::record_advisory(advisory)` delegates with `None`.
+- `Storage::recent_advisories(limit)` returns the latest `limit` advisories
+  oldest first (matching the `GET /advisories` order), and
+  `Storage::count_advisories()` returns the stored advisory count.
+- `Storage::ingest` and `Storage::record_advisory` pass `None` as the cap, so
+  existing callers keep their unbounded behavior; the fleet server passes its
+  `--readings-max-rows` and `--advisories-max-rows` values through the capped
+  methods.
 
 ## Checks
 
