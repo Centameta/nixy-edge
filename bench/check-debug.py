@@ -39,7 +39,7 @@ def main():
         text = result["content"][0]["text"]
         return text if result["isError"] else json.loads(text)
 
-    sending = line_of("write_line(&mut uart, &message);")
+    sending = line_of("write_line(&message);")
     report = debug(breakpoints=[f"main.rs:{sending}"], expressions=["sequence"], stops=2)
     stops = report["stops"] if isinstance(report, dict) else []
     if len(stops) != 2 or [stop["expressions"]["sequence"] for stop in stops] != ["1", "2"]:
