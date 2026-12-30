@@ -8,6 +8,7 @@ members = [
     "apps/labwired-node",
     "apps/mobile-gateway",
     "apps/mobile-ui",
+    "apps/model-trainer",
     "apps/ota-agent",
     "apps/node-sim",
     "crates/circuit-core",
