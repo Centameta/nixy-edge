@@ -50,6 +50,7 @@ bash bench/check-mobile-ota.sh
 bash bench/check-ota-mcu.sh
 bash bench/check-mobile-arm.sh
 bash bench/check-advisory.sh
+bash bench/check-scale.sh
 ```
 
 The codec checks cover embedded and browser targets. The separate STM32 build
@@ -409,6 +410,25 @@ apps/dashboard && trunk build --locked)`) and a browser (`$CHROME`,
 model verified, N advisories (medium/high advisory, low
 needs_human_inspection), faults unchanged, dashboard rendered, restart
 durable, canary scope gated, tampered/bad-eval/wrong-target rejected`.
+
+`bash bench/check-scale.sh` measures storage and ingestion with the real
+binaries and enforces the readings growth cap. It starts `edge-gateway` and
+`fleet-server --db <path> --readings-max-rows 5000 --device
+devices/stm32-bme280/device.yaml 127.0.0.1:0`, runs `node-sim` with
+`NIXY_INTERVAL_MS=10` and `NIXY_RECORD_PREFIX=0` until at least 650 readings
+commit (well above the 100-reading minimum, so the full-schema pages
+amortize), and measures database bytes, WAL bytes, spool bytes, committed
+rows, and elapsed time with Python's `sqlite3` and `os.path.getsize`. It
+prints rows/second, bytes/row (asserted in 50..=300), and projected rows/day
+and MiB/day at 1, 10, and 100 Hz for one and ten nodes. A fresh server with
+`--readings-max-rows 50` then commits at least 120 records and must keep
+exactly 50 rows in `SELECT COUNT(*) FROM readings`, serve only the newest 50
+on `GET /readings` (oldest absent, newest present), log `Evicted readings
+count=<n> (readings max_rows=50)` for every evicted row, and keep the spool
+under a fixed 8 MiB bound. It needs the built dashboard (`(cd apps/dashboard
+&& trunk build --locked)`). It prints `Scale bench passed: N rows in T s (R
+rows/s), B bytes/row, 1 Hz: 86400 rows/day and M MiB/day per node (10 nodes:
+...), 10 Hz: ..., 100 Hz: ..., 50-row cap enforced, spool bounded`.
 
 `bash bench/check-swap.sh` runs [`cargo xtask swap-sensor`](sim-slice.md#swap-a-sensor)
 twice: a BMP280 in place of the BME280 must read the same, and a sensor at the
