@@ -179,6 +179,7 @@ assertions:
   - digital_edges: { port: user_led_state, count: 2 }     # exact captured edges
   - digital_edges: { port: user_led_state, times_ns: [4001000, 4002000] }
   - digital_edges: { port: user_led_state, count: 1, from_ns: 4001500, to_ns: 4002000 }
+  - digital_edges: { port: user_led_state, min: 2, to_ns: 4002000 }  # at least 2 edges
   - analog_sample: { port: sensor_v, at_ns: 350000, min: 2.033, max: 2.034 }
   - analog_window: { port: sensor_v, from_ns: 2000000, min: 2.395, max: 2.398 }
   - analog_crossings: { port: sensor_v, level: 2.001, direction: rising, times_ns: [350000] }
@@ -189,7 +190,7 @@ assertions:
 |---|---|---|
 | `entry_result` | The i32 result of a firmware call | It equals `equals`. |
 | `port_value` | A read port after the last step | It is `equals`, or inside `min`..`max`. |
-| `digital_edges` | One logic-analyzer channel: `port` (a Boolean port) or `signal` (a traced model signal with no port). `from_ns` and `to_ns` limit it to the edges with `from_ns <= time <= to_ns`; the default is the whole run. | The edge `count` matches, every edge time matches `times_ns` in order, or both. |
+| `digital_edges` | One logic-analyzer channel: `port` (a Boolean port) or `signal` (a traced model signal with no port). `from_ns` and `to_ns` limit it to the edges with `from_ns <= time <= to_ns`; the default is the whole run. | The edge `count` matches, every edge time matches `times_ns` in order, or both. Alternatively, the edge count is inside the inclusive range `min..=max` (at least one bound; not with `count` or `times_ns`). |
 | `analog_sample` | One oscilloscope channel: `port` (a numeric read port) or `channel` (a channel name with no port) | The last sample at or before `at_ns` is `equals`, or inside `min`..`max`, in the channel's unit. |
 | `analog_window` | Every value of one oscilloscope channel with `from_ns <= time <= to_ns`, and the value the channel holds at `from_ns`. The default is the whole run. | The lowest value is at or above `min` and the highest is at or below `max`. |
 | `analog_crossings` | The times one oscilloscope channel crosses `level` in one `direction`: `rising` (from below to at or above) or `falling` (from above to at or below). `from_ns` and `to_ns` limit it as for `digital_edges`. | The crossing `count` matches, every crossing time matches `times_ns` in order, or both. |
@@ -237,7 +238,7 @@ through history the run never kept. `flex-trace.json` also holds `analog_series`
 the run-long change-point series of every channel that the detailed path
 writes to `result.json`: a point is written when a value leaves the series
 deadband (the larger of 0.5 % of the held value and 0.001 in the channel
-unit; 1e-5 for `A`, 1 for `rpm`), up to 65,536 points per
+unit; 1e-5 for `A`, 1 for `rpm`; always 1 for `us`), up to 65,536 points per
 channel. When the capture dropped samples, `traces.analog_series_points` and
 `traces.analog_series_dropped` tell whether that series still holds the whole
 run. The browser runtime gives the same series from `analog_series()`.
@@ -404,7 +405,8 @@ co-simulation model's `config.device_type` or a sink `type` that names a pack
 is modelled from the pack, before the catalog; replacing a catalog part needs
 `overrides:`. A generated part model (an `i2c_device`, `spi_device`,
 `display`, `analog_source`, `gpio_device`, `onewire_device` or `led_strip`
-pack) runs with no engine code. Packs are inline: a Flex manifest has no
+pack) runs with no engine code. A part that needs code carries it in the pack
+([`wasm_block`](part-packs.md#parts-that-are-code)). Packs are inline: a Flex manifest has no
 `path:` entries.
 
 ```yaml

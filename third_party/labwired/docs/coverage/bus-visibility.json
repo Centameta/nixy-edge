@@ -23,6 +23,14 @@
   },
   {
     "buses": [],
+    "name": "atmega1284p"
+  },
+  {
+    "buses": [],
+    "name": "atmega168"
+  },
+  {
+    "buses": [],
     "name": "atmega2560"
   },
   {
@@ -44,6 +52,10 @@
   {
     "buses": [],
     "name": "atmega4809"
+  },
+  {
+    "buses": [],
+    "name": "atmega644p"
   },
   {
     "buses": [],
@@ -159,6 +171,12 @@
   },
   {
     "buses": [
+      "I2C"
+    ],
+    "name": "efr32mg24"
+  },
+  {
+    "buses": [
       "I2C",
       "SPI"
     ],
@@ -266,6 +284,16 @@
       "UART"
     ],
     "name": "esp32s3-zero"
+  },
+  {
+    "buses": [],
+    "name": "esp32s31"
+  },
+  {
+    "buses": [
+      "UART"
+    ],
+    "name": "esp8266"
   },
   {
     "buses": [],
@@ -442,6 +470,10 @@
   {
     "buses": [],
     "name": "same70q21b"
+  },
+  {
+    "buses": [],
+    "name": "sixg301"
   },
   {
     "buses": [

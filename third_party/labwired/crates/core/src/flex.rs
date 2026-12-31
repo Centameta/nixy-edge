@@ -15,6 +15,7 @@ use crate::analog::{
 use crate::cosim::{CosimRunner, CosimSignalValue, CosimSignals};
 use crate::flex_console::{Console, FlexConsoleCapture, FlexConsoleSummary};
 use crate::flex_i2c::{FlexI2cBusSummary, FlexI2cTraceBatch, FlexI2cTransfer, I2cBuses};
+use crate::flex_pads::PadQueue;
 use crate::flex_sinks::{FlexSinkSummary, Sinks};
 use crate::flex_spi::{FlexSpiBusSummary, FlexSpiTraceBatch, FlexSpiTransfer, SpiBuses};
 use crate::flex_uart::{FlexUartBusSummary, FlexUartTraceBatch, UartBuses};
@@ -355,6 +356,8 @@ pub struct FlexRuntime {
     i2c: I2cBuses,
     spi: SpiBuses,
     uart: UartBuses,
+    /// Levels the bus transfers still have to put on their pads.
+    pads: PadQueue,
     sinks: Sinks,
     console: Option<Console>,
     time_ns: u64,
@@ -510,7 +513,7 @@ impl FlexRuntime {
         let sinks = Sinks::new(&manifest.sinks, &manifest.parts, &signals)?;
         let digital = DigitalCapture::new(&signals, &manifest.ports)?;
         let console = manifest.console.as_ref().map(Console::new);
-        let runtime = Self {
+        let mut runtime = Self {
             manifest,
             manifest_sha256: format!("{:x}", Sha256::digest(yaml.as_bytes())),
             source_pins,
@@ -521,11 +524,14 @@ impl FlexRuntime {
             i2c,
             spi,
             uart,
+            pads: PadQueue::new(),
             sinks,
             console,
             time_ns: 0,
             failure: None,
         };
+        runtime.spi.sync_selects(&runtime.signals);
+        runtime.check_devices()?;
         runtime.validate_observations()?;
         Ok(runtime)
     }
@@ -580,11 +586,16 @@ impl FlexRuntime {
 
     /// What every device holds at the current time, as inspect artifacts
     /// named by the manifest id: sinks, bus devices, then models. This is
-    /// the device state a `device_state` assertion reads.
-    pub fn device_artifacts(&self) -> Vec<crate::inspect::Artifact> {
-        let mut artifacts = self.sinks.artifacts();
-        artifacts.extend(self.i2c.artifacts());
-        artifacts.extend(self.spi.artifacts());
+    /// the device state a `device_state` assertion reads. Bus devices and
+    /// sinks add their pixels when `opts` asks for bytes.
+    pub fn device_artifacts(
+        &self,
+        opts: &crate::inspect::InspectOpts,
+    ) -> Vec<crate::inspect::Artifact> {
+        let mut artifacts = self.sinks.artifacts(opts);
+        artifacts.extend(self.i2c.artifacts(opts));
+        artifacts.extend(self.spi.artifacts(opts));
+        artifacts.extend(self.uart.artifacts(opts));
         artifacts.extend(self.runner.model_artifacts());
         artifacts
     }
@@ -606,6 +617,20 @@ impl FlexRuntime {
             return Err(error(format!("Flex runtime stopped: {failure}")));
         }
         Ok(())
+    }
+
+    /// Stop the run when a bus device reports that it failed in a call that
+    /// can only return bytes.
+    fn check_devices(&mut self) -> SimResult<()> {
+        let fault = self
+            .i2c
+            .fault()
+            .or_else(|| self.spi.fault())
+            .or_else(|| self.uart.fault());
+        self.failure = fault.map(str::to_owned);
+        self.failure
+            .clone()
+            .map_or(Ok(()), |fault| Err(error(fault)))
     }
 
     fn port(&self, id: u32, access: FlexPortAccess) -> SimResult<&FlexPort> {
@@ -652,8 +677,14 @@ impl FlexRuntime {
             return Ok(());
         }
         self.signals.insert(port.signal.clone(), value);
+        self.signals_written()
+    }
+
+    /// Show the signals a firmware call changed to everything that watches them.
+    fn signals_written(&mut self) -> SimResult<()> {
         self.digital.sample(self.time_ns, &self.signals);
         self.sinks.sample(self.time_ns, &self.signals);
+        self.spi.sync_selects(&self.signals);
         // A bus device takes its input at the write, so the next transfer
         // reads it. A value the device rejects stops the runtime.
         if let Err(failure) = self
@@ -665,7 +696,7 @@ impl FlexRuntime {
             self.failure = Some(failure.to_string());
             return Err(failure);
         }
-        Ok(())
+        self.check_devices()
     }
 
     pub fn read(&self, port_id: u32) -> SimResult<f64> {
@@ -726,11 +757,40 @@ impl FlexRuntime {
         }
         let digital = &mut self.digital;
         let sinks = &mut self.sinks;
-        let result = self
-            .runner
-            .step_until_with_signals_observed(target, &mut self.signals, |time_ns, signals| {
-                digital.sample(time_ns, signals);
-                sinks.sample(time_ns, signals);
+        let mut observe = |time_ns: u64, signals: &CosimSignals| {
+            digital.sample(time_ns, signals);
+            sinks.sample(time_ns, signals);
+        };
+        // Stop at each pad level of a bus transfer, so models and traces see
+        // it at its own time.
+        // Two buses can run at once; each queued its own levels in time order.
+        let pads = self.pads.make_contiguous();
+        if !pads.is_sorted_by_key(|next| next.time_ns) {
+            pads.sort_by_key(|next| next.time_ns);
+        }
+        let mut stepped = Ok(Vec::new());
+        while let Some(next) = self.pads.pop_front_if(|next| next.time_ns <= target) {
+            stepped = self.runner.step_until_with_signals_observed(
+                next.time_ns,
+                &mut self.signals,
+                &mut observe,
+            );
+            if stepped.is_err() {
+                break;
+            }
+            let level = CosimSignalValue::Bool(next.level);
+            if self.signals.get(&*next.signal) != Some(&level) {
+                self.signals.insert(next.signal.to_string(), level);
+                observe(next.time_ns, &self.signals);
+            }
+        }
+        let result = stepped
+            .and_then(|_| {
+                self.runner.step_until_with_signals_observed(
+                    target,
+                    &mut self.signals,
+                    &mut observe,
+                )
             })
             .and_then(|_| self.validate_observations())
             .and_then(|_| self.i2c.sync_inputs(&self.signals))
@@ -751,7 +811,7 @@ impl FlexRuntime {
             self.sinks.service(target);
         }
         self.time_ns = target;
-        Ok(())
+        self.check_devices()
     }
 
     /// [`Self::advance_ns`] in pieces that each fit the per-call work
@@ -796,7 +856,7 @@ impl FlexRuntime {
         self.uart.bus_id(name)
     }
 
-    pub fn uart_configure(&self, bus: u32, baud: u32) -> SimResult<()> {
+    pub fn uart_configure(&mut self, bus: u32, baud: u32) -> SimResult<()> {
         self.ensure_healthy()?;
         self.uart.configure(bus, baud)
     }
@@ -804,9 +864,10 @@ impl FlexRuntime {
     /// Enqueue one outgoing octet. The caller advances by one 8N1 character.
     pub fn uart_write(&mut self, bus: u32, byte: u8) -> SimResult<()> {
         self.ensure_healthy()?;
-        self.uart.write(bus, byte, self.time_ns, &self.signals)?;
+        self.uart
+            .write(bus, byte, self.time_ns, &self.signals, &mut self.pads)?;
         self.uart.publish(&mut self.signals);
-        Ok(())
+        self.check_devices()
     }
 
     pub fn uart_available(&self, bus: u32) -> SimResult<usize> {
@@ -841,8 +902,16 @@ impl FlexRuntime {
         read_len: usize,
     ) -> SimResult<FlexI2cTransfer> {
         self.ensure_healthy()?;
-        self.i2c
-            .transfer(bus_id, self.time_ns, address, write, read_len)
+        let transfer = self.i2c.transfer(
+            bus_id,
+            self.time_ns,
+            address,
+            write,
+            read_len,
+            &mut self.pads,
+        )?;
+        self.check_devices()?;
+        Ok(transfer)
     }
 
     /// Exact number of transfers on a bus since the start, optionally of one
@@ -876,10 +945,22 @@ impl FlexRuntime {
             .map_err(|_| error(format!("unknown Flex bus '{name}'")))
     }
 
+    /// Set the SCK frequency and SPI mode of a bus's next transfers, as
+    /// `SPI.beginTransaction` does.
+    pub fn spi_configure(&mut self, bus_id: u32, frequency_hz: u32, mode: u32) -> SimResult<()> {
+        self.ensure_healthy()?;
+        if let Some((sck, idle)) = self.spi.configure(bus_id, frequency_hz, mode)? {
+            self.signals.insert(sck, CosimSignalValue::Bool(idle));
+            self.signals_written()?;
+        }
+        Ok(())
+    }
+
     /// One SPI transfer as the bus controller: select `cs`, shift out `mosi`
     /// one byte at a time while the device shifts in the returned `miso`, and
     /// release `cs`. A chip select with no device is `selected: false` and
-    /// returns no MISO bytes, not an error.
+    /// returns no MISO bytes, not an error. `FLEX_SPI_CS_HELD` moves no chip
+    /// select: the device whose `cs_signal` the firmware holds low answers.
     ///
     /// Virtual time does not move here. The caller advances it by the
     /// returned `duration_ns`, through its own time limits.
@@ -890,7 +971,17 @@ impl FlexRuntime {
         mosi: &[u8],
     ) -> SimResult<FlexSpiTransfer> {
         self.ensure_healthy()?;
-        self.spi.transfer(bus_id, self.time_ns, cs, mosi)
+        let transfer = self
+            .spi
+            .transfer(bus_id, self.time_ns, cs, mosi, &mut self.pads)?;
+        self.check_devices()?;
+        Ok(transfer)
+    }
+
+    /// Record the SPI frames whose chip select is still low as the run ends.
+    #[cfg(any(test, feature = "flex-script"))]
+    pub(crate) fn close_spi_frames(&mut self) {
+        self.spi.close_frames();
     }
 
     /// Exact number of transfers on a bus since the start, optionally of one

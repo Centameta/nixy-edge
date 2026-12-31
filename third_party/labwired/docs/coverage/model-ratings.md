@@ -30,7 +30,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | mimxrt595s | open | L1 | 20 | 892.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/mimxrt595s.md) |
 | sam4s16c | open | L1 | 21 | — | — | ≥1× (CI) | [doc](docs/boards/sam4s16c.md) |
 | stm32f072 | open | L1 | 39 | 836.2 | 1.6 | ≥1× (CI) | [doc](docs/boards/stm32f072.md) |
-| nrf54l15 | open | L1 | 34 | 1008.5 | 1.9 | ≥1× (CI) | [doc](docs/boards/nrf54l15.md) |
+| nrf54l15 | open | L1 | 35 | 1008.5 | 1.9 | ≥1× (CI) | [doc](docs/boards/nrf54l15.md) |
 | atsamd21g18a | open | L1 | 21 | 895.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/atsamd21g18a.md) |
 | atsamd21e15a | open | L0 | 13 | 893.0 | 1.4 | ≥1× (CI) | — |
 | atsamd21e16a | open | L0 | 13 | 893.0 | 1.4 | ≥1× (CI) | — |
@@ -100,7 +100,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | stm32g474re | open | L1 | 23 | 834.1 | 1.5 | ≥1× (CI) | [doc](docs/boards/stm32g474re.md) |
 | stm32g431rb | open | L0 | 23 | 834.1 | 1.6 | ≥1× (CI) | [doc](docs/boards/stm32g431rb.md) |
 | stm32h563 | open | L1 | 37 | 839.1 | 1.8 | ≥1× (CI) | [doc](docs/boards/stm32h563.md) |
-| stm32h533re | open | L1 | 6 | 809.2 | 1.2 | ≥1× (CI) | — |
+| stm32h533re | open | L1 | 7 | 809.2 | 1.2 | ≥1× (CI) | — |
 | stm32u575 | open | L1 | 43 | 839.6 | 1.8 | ≥1× (CI) | [doc](docs/boards/stm32u575.md) |
 | stm32u545 | open | L1 | 39 | 839.6 | 1.8 | ≥1× (CI) | — |
 | stm32u5a5zj | open | L1 | 45 | 839.6 | 1.8 | ≥1× (CI) | [doc](docs/boards/stm32u5a5zj.md) |
@@ -114,6 +114,8 @@ same fields but never their source, chip YAML, binary or build paths.
 | stm32wba52 | open | L1 | 22 | 834.4 | 1.5 | ≥1× (CI) | [doc](docs/boards/stm32wba52.md) |
 | mkw41z4 | open | L1 | 21 | 906.2 | 1.5 | ≥1× (CI) | [doc](docs/boards/mkw41z4.md) |
 | efr32mg26 | open | L2 | 34 | 1090.7 | 1.5 | ≥1× (CI) | [doc](docs/boards/efr32mg26.md) |
+| efr32mg24 | open | L0 | 14 | 870.3 | 1.3 | ≥1× (CI) | [doc](docs/boards/efr32mg24.md) |
+| sixg301 | open | L0 | 7 | — | — | ≥1× (CI) | — |
 | atmega328p | open | L1 | 7 | 1044.8 | 7.6 | ≥1× (CI) | — |
 | atmega328pb | open | L1 | 11 | 1026.4 | 7.6 | ≥1× (CI) | — |
 | atmega2560 | open | L1 | 18 | — | — | ≥1× (CI) | — |
@@ -121,11 +123,14 @@ same fields but never their source, chip YAML, binary or build paths.
 | atmega4809 | open | L1 | 21 | — | — | ≥1× (CI) | — |
 | atmega32u4 | open | L0 | 8 | 1020.0 | 7.7 | ≥1× (CI) | — |
 | mimxrt1062-teensy41 | open | L0 | 49 | — | — | ≥1× (CI) | — |
+| atmega1284p | open | L1 | 9 | 2169.1 | 1527.5 | ≥1× (CI) | — |
+| atmega644p | open | L1 | 9 | 1707.1 | 1065.5 | ≥1× (CI) | — |
+| atmega168 | open | L1 | 7 | 1662.1 | 1020.5 | ≥1× (CI) | — |
 | atmega1281 | open | L1 | 11 | — | — | ≥1× (CI) | [doc](docs/boards/atmega1281.md) |
 | atsamd21 | open | L1 | 8 | 895.0 | 1.4 | ≥1× (CI) | — |
 | atsamd51 | open | L1 | 27 | 893.5 | 1.4 | ≥1× (CI) | — |
 | atsamd51-pybadge | open | L0 | 28 | 904.6 | 1.5 | ≥1× (CI) | — |
-| mspm0g3507 | open | L0 | 1 | — | — | ≥1× (CI) | — |
+| mspm0g3507 | open | L0 | 2 | — | — | ≥1× (CI) | — |
 | ra4m1 | open | L1 | 34 | 895.0 | 1.4 | ≥1× (CI) | — |
 | imxrt1064 | open | L1 | 8 | 895.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/imxrt1064.md) |
 | stm32f746 | open | L1 | 20 | 895.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/stm32f746.md) |
@@ -155,11 +160,13 @@ same fields but never their source, chip YAML, binary or build paths.
 | esp32h2 | open | L0 | 4 | — | 2.4 | ≥1× (CI) | — |
 | esp32c5 | open | L0 | 5 | — | 2.2 | ≥1× (CI) | — |
 | esp32c61 | open | L0 | 6 | — | 2.2 | ≥1× (CI) | — |
+| esp32s31 | open | L0 | 42 | — | — | ≥1× (CI) | — |
 | nrf54l05 | open | L0 | 7 | 808.5 | 1.2 | ≥1× (CI) | [doc](docs/boards/nrf54l05.md) |
 | nrf54l10 | open | L0 | 7 | 808.5 | 1.2 | ≥1× (CI) | [doc](docs/boards/nrf54l10.md) |
 | esp32p4 | open | L0 | 4 | — | — | ≥1× (CI) | — |
 | esp32s2 | open | L0 | 4 | — | — | ≥1× (CI) | — |
 | esp32s2-arduino | open | L1 | 32 | — | — | ≥1× (CI) | — |
+| esp8266 | open | L1 | 17 | — | — | ≥1× (CI) | — |
 | rp2040-feather | open | L0 | 27 | 906.8 | 1.6 | ≥1× (CI) | — |
 | rp2350-feather | open | L0 | 29 | 906.8 | 1.7 | ≥1× (CI) | — |
 | stm32h723zg | open | L0 | 43 | 808.5 | 1.5 | ≥1× (CI) | — |

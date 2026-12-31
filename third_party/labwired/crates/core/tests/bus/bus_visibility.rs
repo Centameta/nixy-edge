@@ -90,6 +90,13 @@ impl BusKind {
 /// mutations survive in this codebase twice.
 const PAYLOAD: [u8; 3] = [0x53, 0x1C, 0xE1];
 
+const AVR_TWI: &str =
+    "The AVR CPU drives TWI. The bus-side I2C device attachment has no PadLines cell.";
+const AVR_SPI: &str =
+    "The AVR CPU drives SPI. The bus-side SPI device attachment has no PadLines cell.";
+const AVR_DUAL_USART: &str =
+    "The AVR CPU drives USART0 and USART1. This MMIO harness cannot program them through the host queues.";
+
 /// Named, listed exclusions: chip + bus kind pairs that this gate does not yet
 /// drive to decodable edges, with the reason. Adding a silent `continue` instead
 /// of a row here is the same failure as the binding-only gate this replaced.
@@ -182,6 +189,15 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
          pad-gated on PA9/PA2 until firmware selects the F1 alternate-function \
          output in CRL/CRH, which this harness does not program; no exact-part \
          UART byte is asserted (validation/bus_proof)",
+    ),
+    // ESP32-S31: no UART bring-up arm for the S31 family in this harness.
+    // UART0 bytes are checked only locally by esp32s31_mosaico and the
+    // esp32s31-mosaico-button-led script with the out-of-tree rev0 ROM.
+    (
+        "esp32s31",
+        BusKind::Uart,
+        "no ESP32-S31 UART bring-up in this harness; bytes are checked only \
+         locally with the out-of-tree rev0 ROM; no CI proof",
     ),
     // ESP32-C5: the esp32c5_uart model is a UART0 TX FIFO/console only. It
     // publishes no PadLines wire cell, so no TX edge reaches a pad. Bytes are
@@ -572,6 +588,15 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
          baud divisor (CLKDIV), so bit_time_cycles() is None and no wire \
          waveform is narrated — there are no edges to decode",
     ),
+    // Same efr32s2_usart model as efr32mg26 (configs/chips/efr32mg24.yaml).
+    // USART0 bytes are checked by the pr-silabs-firmware CLI smoke instead.
+    (
+        "efr32mg24",
+        BusKind::Uart,
+        "the Efr32s2 layout models the console TX/RX byte path but captures no \
+         baud divisor (CLKDIV), so bit_time_cycles() is None and no wire \
+         waveform is narrated — there are no edges to decode",
+    ),
     (
         "esp32",
         BusKind::Spi,
@@ -701,6 +726,21 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
         "rp2350-feather",
         BusKind::Uart,
         "rp2350 die (Feather variant): from_config bus not yet edge-gated (no line cells)",
+    ),
+    // CPU-owned controllers in cpu/avr/{twi,mega_spi,usart}.rs. The ATmega168
+    // has only USART0, while both x4P parts have two independent USARTs.
+    ("atmega1284p", BusKind::I2c, AVR_TWI),
+    ("atmega1284p", BusKind::Spi, AVR_SPI),
+    ("atmega1284p", BusKind::Uart, AVR_DUAL_USART),
+    ("atmega644p", BusKind::I2c, AVR_TWI),
+    ("atmega644p", BusKind::Spi, AVR_SPI),
+    ("atmega644p", BusKind::Uart, AVR_DUAL_USART),
+    ("atmega168", BusKind::I2c, AVR_TWI),
+    ("atmega168", BusKind::Spi, AVR_SPI),
+    (
+        "atmega168",
+        BusKind::Uart,
+        "The AVR CPU drives USART0. This MMIO harness cannot program it through the host queue.",
     ),
     // AVR matrix twin: chip yaml uses generic type:i2c/spi (STM32-shaped
     // engines). Those models publish line_names for the logic analyzer but
@@ -1193,6 +1233,7 @@ enum Family {
     /// no S3 GP-SPI drive arm exists yet.
     Esp32s3,
     Esp32,
+    Esp8266,
     /// Silicon Labs EFR32 Series 2. ⚠️ "SPI" here is a USART with `CTRL.SYNC` —
     /// the part has no separate SPI peripheral — so both kinds land in the same
     /// arm and drive different register blocks of the same shape.
@@ -1215,6 +1256,8 @@ fn family_of(chip: &str) -> Family {
         Family::Rp2040
     } else if chip.starts_with("nrf52") {
         Family::Nrf52
+    } else if chip == "esp8266" {
+        Family::Esp8266
     } else if chip == "esp32c3" {
         Family::Esp32c3
     } else if chip == "esp32c6" || chip == "esp32c6fh4" {
@@ -1404,6 +1447,11 @@ fn drive_uart(
             // reset divisor's 115200 baud.
             let _ = machine.bus.write_u32(inst.base + 0x14, 694);
             2082u64
+        }
+        Family::Esp8266 => {
+            // LX106 and APB run at 80 MHz. UART CLKDIV uses the APB clock.
+            let _ = machine.bus.write_u32(inst.base + 0x14, 694);
+            694u64
         }
         Family::Esp32 => {
             // Classic Esp32Uart: CLKDIV @ 0x14. Core 240 MHz / APB 80 MHz.
@@ -1604,6 +1652,9 @@ fn transmit_uart(family: Family, machine: &mut Machine<CortexM>, inst: &BusInsta
             let _ = machine.bus.write_u32(inst.base + 0x008, 1); // TASKS_STARTTX
             true
         }
+        Family::Esp8266 => PAYLOAD
+            .iter()
+            .all(|&b| machine.bus.write_u32(inst.base, u32::from(b)).is_ok()),
         Family::Esp32c3 | Family::Esp32c6 | Family::Esp32s3 | Family::Esp32 => {
             // FIFO @ 0x00 on EspUart / Esp32Uart. Also poke TDR for a generic
             // V2 UART that may share the same name on a stub yaml.
@@ -1795,7 +1846,7 @@ fn drive_spi(
             let _ = machine.bus.write_u32(inst.base + 0x14, (1 << 4) | (1 << 2));
             // CMD
         }
-        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Unknown => {
+        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Esp8266 | Family::Unknown => {
             return KindResult::Unsupported {
                 instance: inst.name.clone(),
                 reason: format!("no SPI bring-up for family of chip '{chip}'"),
@@ -1943,7 +1994,7 @@ fn transmit_spi(family: Family, machine: &mut Machine<CortexM>, inst: &BusInstan
             run(machine, PAYLOAD.len() as u64 * 10 * 160 + 256);
             true
         }
-        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Unknown => false,
+        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Esp8266 | Family::Unknown => false,
     }
 }
 
@@ -2073,7 +2124,7 @@ fn drive_i2c(
             // written, which is the difference between this and a pad probe.
             let _ = machine.bus.write_u32(inst.base + 0x04, 1); // EN
         }
-        Family::Unknown => {
+        Family::Esp8266 | Family::Unknown => {
             return KindResult::Unsupported {
                 instance: inst.name.clone(),
                 reason: format!("no I2C bring-up for family of chip '{chip}'"),
@@ -2246,7 +2297,7 @@ fn transmit_i2c(family: Family, machine: &mut Machine<CortexM>, inst: &BusInstan
             let _ = machine.bus.write_u32(reg_ctr, 1 << 5); // TRANS_START
             true
         }
-        Family::Unknown => false,
+        Family::Esp8266 | Family::Unknown => false,
     }
 }
 

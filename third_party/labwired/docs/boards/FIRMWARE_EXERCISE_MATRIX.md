@@ -107,6 +107,10 @@ _Narrow ESP32-DevKitC-32E onboarding profile (GPIO23, UART0, I2C0). docs/receipt
 
 _Narrow ESP32-DevKitC-32E onboarding profile that routes UART1 TX to J3 pin 12 / GPIO16. Committed evidence at examples/esp32-devkitc-32e-uart1/evidence/run shows examples/esp32-devkitc-32e-uart1/uart1-smoke.yaml passed 3/3: UART0 printed ESP32_DEVKITC32E_UART1_TX_OK, GPIO16 (UART1 TX) saw at least 32 edges from Serial1 printing UUUUUUUU, and the run stopped at max_steps. Firmware is PlatformIO-built via scripts/build-esp32-devkitc-32e-uart1-smoke.sh, not a committed ELF; no required CI lane runs this script. No beyond-rubric block is listed for this slice._
 
+### `esp8266`
+
+_No beyond-rubric content is claimed. ESP8266EX runs CALL0 Xtensa LX106 firmware on the shared Xtensa core with GPIO/GPIO16, UART0/1, FRC1/FRC2 timers, SPI/Wire, ROM thunks, and persistent 4 MiB SPI flash (EEPROM sector survives ESP.restart()). Verified locally via examples/esp8266-blinds-arduino (10/10 CLI assertions + 2 failing negative controls) and crates/core/tests/esp8266_lx106.rs (14 tests). TOUT/A0 has an ideal 10-bit, 0–1 V register model tested on the bus. ADC timing, VDD33 measurement, watchdog expiry and Wi-Fi radio are unmodeled._
+
 ### `nrf52840`
 
 _TWIM/PWM are firmware-proven via the rubric fixture; the PR-gated OBD2 scanner e2e drives the RADIO TXEN/READY/START/END handshake (asserts ble_tx > 0), and the #[ignore]d proximity e2e adds an on-demand radio path. The Zephyr BME280 temperature read runs in an external west build._
@@ -254,6 +258,13 @@ _Richest Espressif rubric coverage: the tier-1 fixture drives all 12 of its decl
 ### `esp32h2`
 
 _No beyond-rubric H2 peripheral is exercised: the board smoke covers only the UART0 FIFO/console path. This narrow profile does not model mask ROM, the USB bridge, IO_MUX, WS2812/RMT, button/strap behavior, Bluetooth LE, IEEE 802.15.4, Thread, Zigbee, or the other H2 peripherals._
+
+### `esp32s31`
+
+_Espressif's unmodified esp-mosaico-bsp button_led_test boots on both HP harts from the real rev0 mask ROM (vendor ROM/app supplied out-of-tree; the local lane sets LABWIRED_ESP32S31_ROM and LABWIRED_MOSAICO_ELF). It reads eFuse USER_DATA, prints the board revision over UART0, and toggles GPIO3 from a GPIO7 level interrupt. Cache maintenance completes immediately; watchdogs, IO_MUX and clock/PMU init are register storage; PMP/PMA, radios and PIE execution are not modelled._
+
+**Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
+- `soc_init_regs` (crates/core/src/peripherals/esp32s31.rs) — CLOSABLE: cache LOCK/SYNC/PRELOAD, CPU PLL calibration, OCode and RTC calibration report done on the next read; clock tree, power domains and watchdog timeouts are not modelled.
 
 ### `esp32c5`
 
@@ -674,6 +685,30 @@ _No tier-1 target. Firmware that runs: the PR-gated `avr_mega2560_io` integratio
 
 _No tier-1 target. The Arduino Leonardo matrix row (validation/arduino-matrix/boards/arduino-leonardo.yaml) builds the stock ArduinoCore-avr sketches and runs L0-L7 on the model (8 pass, 1 skip: no CAN); `Serial` is native USB CDC on the CPU's USB device model with a scripted host that enumerates it, and the CPU-owned SPI, TWI and ADC (ADCSRB.MUX5) serve the L3/L4/L5 sensor kits. That lane needs PlatformIO and runs on the nightly/main matrix, not on pull requests; cpu::avr::usb unit tests are the PR-gated evidence. Timer3, the high-speed Timer4, INTn/PCINT and EEPROM are not modelled. No beyond-rubric behavior or physical acceptance is claimed and the lists below are empty._
 
+### `atmega1284p`
+
+_No tier-1 target. The PR test `avr_atmega1284p` boots `tests/fixtures/avr/atmega1284p-parity.elf` and checks that USART1 echoes 0xA5 after INT2, PCINT3 and three Timer3 compare interrupts. USART0 reports RK. Changing the pin group or receiving USART suppresses the echo. No beyond-rubric firmware checks._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM ready interrupt (atmega1284p_tests.rs)`
+
+### `atmega644p`
+
+_No tier-1 target. The PR test `avr_mega_timer1::atmega644p_usart1_echo_after_int2_pcint3_and_timer1` boots `tests/fixtures/avr/atmega644p-parity.elf` and checks the USART1 echo after INT2, PCINT3 and three Timer1 compare interrupts._
+
+**Functional device/protocol checks** (register-level firmware asserts observable behavior):
+- SPI microSD CMD0 response 0x01 with CS on PB4 and TWI BME280 ID 0x60 at 0x76. Moving CS or changing the sensor address affects only the corresponding bus. — `tests/fixtures/avr/atmega644p-buses.elf` · avr_mega_timer1::firmware_reads_sd_idle_response_and_bme280_id_on_independent_buses (PR gate)
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM persistence and ready interrupt (mega_x4_x8_tests.rs)`
+
+### `atmega168`
+
+_No tier-1 target. The PR test `avr_mega_timer1::atmega168_usart_echo_after_int0_pcint1_and_timer1` boots `tests/fixtures/avr/atmega168-parity.elf` and checks the USART0 echo after INT0, PCINT1 and three Timer1 compare interrupts._
+
+**Functional device/protocol checks** (register-level firmware asserts observable behavior):
+- SPI microSD CMD0 response 0x01 with CS on PB2 and TWI BME280 ID 0x60 at 0x76. Moving CS or changing the sensor address affects only the corresponding bus. — `tests/fixtures/avr/atmega168-buses.elf` · avr_mega_timer1::firmware_reads_sd_idle_response_and_bme280_id_on_independent_buses (PR gate)
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM persistence and ready interrupt (mega_x4_x8_tests.rs)`
+
 ### `atmega1281`
 
 _No tier-1 target. The PR-gated avr_atmega1281_firmware integration test boots the AVR-GCC image built from examples/atmega1281-io/src/main.c and asserts 1281 OK on USART0 plus PB5 high; examples/atmega1281-io/io-smoke.yaml runs the same ELF through labwired test. The exact descriptor exposes 54 GPIO pads on ports A..G and eight ADC inputs. EEPROM, USART1, Timer3 and PWM are present on silicon but not modeled or declared. No beyond-rubric behavior or physical acceptance is claimed._
@@ -781,6 +816,14 @@ _L2 on the conformance board (silicon reset oracle, 243/243 registers — docs/c
 - `gpio_busalloc` (configs/chips/efr32mg26.yaml:265-269 (type efr32s2_busalloc; crates/core/src/peripherals/efr32/busalloc.rs:46-52)) — CLOSABLE: the three analog-bus words store and read back and adc0_owns() decodes them (6 unit tests), but IADC0 is not gated on the model — a firmware that never allocates still converts the pad, which reads 0 on silicon. Neither gated in-tree firmware allocates (the deck's fader converts without one; firmware-mg26-adc also skips it and its examples/brd2709a/adc-smoke.yaml is wired into no workflow); the external silabs-arduino analogRead is the one that writes it. Port path: gate IADC0 on adc0_owns, as RouteGate did for the USART/I2C routing.
 - `smu` (configs/chips/efr32mg26.yaml:529-534 (type efr32s2_smu; crates/core/src/peripherals/efr32/smu.rs:29-49)) — CLOSABLE: register file with header reset values and read-only members (4 unit tests, including SystemInit's exact sequence) but NO protection enforced — PPUFS never latches and the non-secure alias move is not modelled. Declared so a Simplicity-SDK SystemInit (CLKEN1_SET + PPUSATD*_CLR, three instructions in) cannot bus-fault; no in-tree gated firmware drives or polls it.
 
+### `efr32mg24`
+
+_L0 descriptor. Maps the Silicon Labs EFR32MG24 (Series 2) memory geometry, CMU, MSC, SMU, USART0, I2C0, GPIO head and ports A-D, TIMER0/1, IADC0, and SysTick over the existing efr32s2 peripheral models; CMU/MSC/SMU/GPIO IPVERSION are the efr32mg24 header reset values (3), not measured. Firmware that runs: the PR job core-ci.yml pr-silabs-firmware builds crates/firmware-efr32mg24-smoke and runs examples/efr32mg24/firmware-smoke.yaml on the shipped descriptor (CMU LOCK dropping CLKEN0 writes, USART0 banner through TXDATA with CMD-driven enable status, CLKDIV read-back and CTRL.LOOPBK loopback, PB02 DOUT SET/CLR/TGL with DIN plus the DISABLED and WIREDANDPULLUP modes, three TIMER0 overflow IRQs on NVIC line 4, TIMER1 overflow), then scripts/ci/descriptor_negative_controls.py requires eight one-field descriptor mutations to fail (clock-gate bits, IRQ line, counter width, pin count, USART/GPIO register maps, SET/CLR/TGL aliases). These are model checks, not hardware validation. No committed ELF fixture and no radio sequencer._
+
+### `sixg301`
+
+_L0 descriptor. Maps the Silicon Labs SiXG301 (Series 3) application processor memory map, sequencer RAM region, CMU, GPIO head and ports A-D, and SysTick; CMU and GPIO IPVERSION are the simg301 header reset values (8), not measured. TIMER0-3, EUSART0-2 and I2C0 are deliberately unmapped because their Series-3 register maps differ from the Series-2 models. Firmware that runs: the PR job core-ci.yml pr-silabs-firmware builds crates/firmware-sixg301-smoke and runs examples/sixg301/firmware-smoke.yaml on the shipped descriptor (GPIO dead until CMU_CLKEN0.GPIO, CMU LOCK dropping the CLKEN0 SET alias store, PD02 driven through MODEL and the DOUT SET/TGL/CLR aliases with DIN following, the DISABLED and WIREDANDPULLUP modes, and GPIO gated again by the CLKEN0 CLR alias), then requires five one-field descriptor mutations to fail (clock gate, pin count, GPIO register map, SET/CLR/TGL aliases). These are model checks, not hardware validation. No console (no EUSART model), no committed ELF fixture, and the CV32E40P sequencer and Series-3 radio/crypto blocks are not modelled._
+
 ### `imxrt1064`
 
 _No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: the committed Teensy 4.1 smoke ELF, PR-gated as firmware_survival::test_imxrt1064_teensy41_smoke_survival (case firmware_survival.rs:1922-1935) and rebuilt by the nightly coverage-matrix cell examples/teensy-41/uart-smoke.yaml (core-coverage-matrix-smoke.yml:118-124); it un-gates CCM CCGR0/CCGR3, configures GPIO2_IO03 and prints OK over LPUART6 from a soft-float image linked in DTCM because FlexSPI/XIP is not modelled — the chip yaml deliberately claims neither 4 MiB SiP flash nor FlexSPI (configs/chips/imxrt1064.yaml:7-9). board_config_gates.rs builds the same descriptor. Beyond the rubric there are two shim blocks and the two ADC converters, all below; the CCM is the clock class and is firmware-driven._
@@ -809,10 +852,10 @@ _No tier-1 target. Stock Teensyduino (PJRC core, PlatformIO teensy@6.0.0) boots 
 
 ### `mkw41z4`
 
-_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: five PR-gated firmware_survival ELFs — the bare-metal LPUART0 smoke, the genuine NXP MCUXpresso SystemInit + BOARD_BootClockRUN boot (MCG FEE + RSIM RF_OSC_READY + LPUART), unmodified Zephyr v3.7 hello_world, the stock Zephyr fxos8700 sample, and the bare-metal cow-activity tag — plus the tag's nightly CLI cell (examples/kw41z-cow-activity/calm.yaml, core-coverage-matrix-smoke.yml:200-202); strict_onboarding skips this chip (strict_onboarding.rs:99-104). The descriptor's beyond-rubric blocks are all engine-less declarative banks: SIM is driven by the gated vendor boot (SIM.COPC written, CLOCK_SetSimConfig programs SIM.CLKDIV1, BOARD_RfOscInit reads SIM.SDID), SMC only by the uncalled BOARD_BootClockVLPR path, and PMC/RCM/TRNG0 by nothing. The radio wall — BTLE_RF, the nine XCVR_* blocks, GENFSK, ZLL, ANT and CMT — is present in the vendored SVD (tests/fixtures/real_world/mkw41z4.svd) and deliberately not modelled: those windows are unmapped, so radio firmware faults loudly (configs/chips/mkw41z4.yaml:7-14)._
+_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: five PR-gated firmware_survival ELFs — the bare-metal LPUART0 smoke, the genuine NXP MCUXpresso SystemInit + BOARD_BootClockRUN boot (MCG FEE + RSIM RF_OSC_READY + LPUART), unmodified Zephyr v3.7 hello_world, the stock Zephyr fxos8700 sample, and the bare-metal IoT activity monitor — plus its nightly CLI cell (examples/kw41z-iot-activity/calm.yaml, core-coverage-matrix-smoke.yml:200-202); strict_onboarding skips this chip (strict_onboarding.rs:99-104). The descriptor's beyond-rubric blocks are all engine-less declarative banks: SIM is driven by the gated vendor boot (SIM.COPC written, CLOCK_SetSimConfig programs SIM.CLKDIV1, BOARD_RfOscInit reads SIM.SDID), SMC only by the uncalled BOARD_BootClockVLPR path, and PMC/RCM/TRNG0 by nothing. The radio wall — BTLE_RF, the nine XCVR_* blocks, GENFSK, ZLL, ANT and CMT — is present in the vendored SVD (tests/fixtures/real_world/mkw41z4.svd) and deliberately not modelled: those windows are unmapped, so radio firmware faults loudly (configs/chips/mkw41z4.yaml:7-14)._
 
 **Functional device/protocol reads** (real driver, decoded value):
-- FXOS8700 accelerometer read over Kinetis I2C1 drives a PCD8544 LCD render (cattle-activity tag): pixel-level cow features are asserted in the calm pose, and a tilt injected on the sensor channels (x=+2.0 g, y=-2.0 g, z=1.0 g) must change >=300 framebuffer pixels — `kw41z-lcd-activity` · firmware_survival.rs:2111-2187 (render) and :2195-2285 (tilt reaction); nightly CLI cell examples/kw41z-cow-activity/calm.yaml (PR gate)
+- FXOS8700 accelerometer read over Kinetis I2C1 drives the IoT activity monitor’s PCD8544 LCD. The test checks individual pixels in the calm state, and a tilt injected on the sensor channels (x=+2.0 g, y=-2.0 g, z=1.0 g) must change >=300 framebuffer pixels — `kw41z-lcd-activity` · firmware_survival.rs:2111-2187 (render) and :2195-2285 (tilt reaction); nightly CLI cell examples/kw41z-iot-activity/calm.yaml (PR gate)
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `SIM` (configs/chips/mkw41z4.yaml:67-72 (type declarative; configs/peripherals/mkw41z4/sim.yaml)) — CLOSABLE: engine-less bank — the gated vendor boot writes SIM.COPC (crates/firmware-kw41z-nxp/vendor/system_MKW41Z4.c:87-88), programs SIM.CLKDIV1 via CLOCK_SetSimConfig (vendor/fsl_clock.c:475-479, called from BOARD_BootClockRUN at vendor/clock_config.c:163), and BOARD_RfOscInit reads SIM.SDID (vendor/clock_config.c:174); the hand-set SDID REVID is what makes that routine skip the rev-1.0 workaround (configs/chips/mkw41z4.yaml:62-66), and no gating or clock-divider behaviour follows the writes.

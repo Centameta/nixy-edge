@@ -335,6 +335,17 @@ FIXTURES = {
 # their own chip config and get their own baseline. A generic CPU-only smoke
 # fixture must not stand in for an unimplemented board platform.
 WAIVED: dict[str, str] = {
+    "esp32s31": (
+        "The ESP32-S31 maps XIP flash at 0x40000000 and HP SRAM at 0x2F000000 "
+        "and boots only through the vendor rev0 ROM, which stays outside the "
+        "repo. CI does not yet build a perf-spin fixture for this link map. "
+        "No throughput claim is made for this part yet."
+    ),
+    "sixg301": (
+        "The Silicon Labs SiXG301 (Series 3) maps flash at 0x01000000 and RAM "
+        "at 0x20000000; CI does not yet build a perf-spin fixture for this "
+        "Series-3 link map. No throughput claim is made for this part yet."
+    ),
     "ch32v307vct6": (
         "The CH32V307 model runs RV32IMAFC with WCH/F1-layout peripherals; CI "
         "has no perf-spin fixture built for this memory map. No throughput "
@@ -410,6 +421,12 @@ WAIVED: dict[str, str] = {
         "flash through the S2 MMU (flash 0x40080000, RAM 0x3FFB0000), proven by "
         "the Arduino matrix row. Same LX7 map as esp32s2, for which no Xtensa "
         "perf-spin build exists, so no throughput claim is made for this part."
+    ),
+    "esp8266": (
+        "ESP8266EX Xtensa LX106 CALL0 profile (flash 0x40200000, RAM 0x3FFE8000): "
+        "exercised by examples/esp8266-blinds-arduino and crates/core/tests/esp8266_lx106.rs. "
+        "The Xtensa perf-spin fixtures target windowed LX6/LX7 maps and no LX106 "
+        "perf-spin fixture is built, so no throughput claim is made for this part yet."
     ),
     "mspm0g3507": (
         "LP-MSPM0G3507 is a narrow UART0 smoke profile, not a representative "

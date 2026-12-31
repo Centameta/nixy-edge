@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 const DDRB: u16 = 0x24;
 const PORTB: u16 = 0x25;
+const PIND: u16 = 0x29;
 const DDRD: u16 = 0x2A;
 const PORTD: u16 = 0x2B;
 const SPCR: u16 = 0x4C;
@@ -251,29 +252,32 @@ fn avr_guest_software_spi_clocks_with_load_high() {
 
 #[test]
 fn avr_guest_cross_port_load_release_resets_an_incomplete_software_byte() {
-    let (mut cpu, mut bus) = rig("PD2", false);
-    let mut init = Guest::default();
-    init.write(DDRB, DIN | CLK);
-    init.write(DDRD, LOAD);
-    init.write(PORTD, LOAD);
-    init.write(PORTD, 0);
-    init.bits(&[0x0C, 1], false);
-    init.write(PORTD, LOAD);
-    init.run(&mut cpu, &mut bus);
+    for load_address in [PORTD, PIND] {
+        let (mut cpu, mut bus) = rig("PD2", false);
+        let mut init = Guest::default();
+        init.write(DDRB, DIN | CLK);
+        init.write(DDRD, LOAD);
+        init.write(PORTD, LOAD);
+        init.write(PORTD, 0);
+        init.bits(&[0x0C, 1], false);
+        init.write(PORTD, LOAD);
+        init.run(&mut cpu, &mut bus);
 
-    let mut guest = Guest::default();
-    guest.write(PORTD, 0);
-    for _ in 0..3 {
-        guest.write(PORTB, DIN);
-        guest.write(PORTB, DIN | CLK);
-        guest.write(PORTB, DIN);
+        let mut guest = Guest::default();
+        guest.write(PORTD, 0);
+        for _ in 0..3 {
+            guest.write(PORTB, DIN);
+            guest.write(PORTB, DIN | CLK);
+            guest.write(PORTB, DIN);
+        }
+        // Both a PORT write and a PIN write-one-to-toggle release LOAD.
+        guest.write(load_address, LOAD); // partial byte must not survive
+        guest.write(PORTD, 0);
+        guest.bits(&[0x01, 0xA5], false);
+        guest.write(load_address, LOAD);
+        guest.run(&mut cpu, &mut bus);
+        assert_row(&bus, "near", 0, 0xA5);
     }
-    guest.write(PORTD, LOAD); // partial byte must not survive this edge
-    guest.write(PORTD, 0);
-    guest.bits(&[0x01, 0xA5], false);
-    guest.write(PORTD, LOAD);
-    guest.run(&mut cpu, &mut bus);
-    assert_row(&bus, "near", 0, 0xA5);
 }
 
 #[test]
@@ -554,4 +558,37 @@ fn avr_guest_display_gpio_handle_forwards_selection_without_snapshotting_cs() {
         !peer.is_selected(),
         "picture-only restore must not change the CS wire"
     );
+}
+
+fn shift_wakeup_with_load_low() -> (Avr, SystemBus) {
+    let (mut cpu, mut bus) = rig("PD6", false);
+    let mut guest = Guest::default();
+    guest.write(DDRB, DIN | CLK);
+    guest.write(DDRD, 1 << 6);
+    guest.bits(&[0x0c, 1], false);
+    guest.run(&mut cpu, &mut bus);
+    assert_eq!(artifact(&bus, "near").meta["shutdown"], true);
+    (cpu, bus)
+}
+
+#[test]
+fn load_releases_when_ddr_returns_to_input() {
+    let (mut cpu, mut bus) = shift_wakeup_with_load_low();
+    let mut release = Guest::default();
+    release.write(DDRD, 0);
+    release.run(&mut cpu, &mut bus);
+    assert_eq!(artifact(&bus, "near").meta["shutdown"], false);
+}
+
+#[test]
+fn load_releases_on_oc0a_without_port_write() {
+    let (mut cpu, mut bus) = shift_wakeup_with_load_low();
+    let mut pwm = Guest::default();
+    pwm.write(0x47, 8); // OCR0A
+    pwm.write(0x45, 1); // clk/1
+    pwm.write(0x44, 0xc3); // inverting fast PWM, PD6 stays low until compare
+    pwm.run(&mut cpu, &mut bus);
+    assert_eq!(artifact(&bus, "near").meta["shutdown"], true);
+    Guest(vec![0; 10]).run(&mut cpu, &mut bus); // NOPs across the compare
+    assert_eq!(artifact(&bus, "near").meta["shutdown"], false);
 }

@@ -20,6 +20,14 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
   * UART: USART0 registers live on the AVR CPU and are forwarded to the bus-side host; this harness drives bus MMIO, not the CPU, so no bring-up exists here
   * I2C: AVR from_config I2C is generic type:i2c without PadLines cell
   * SPI: AVR from_config SPI is generic type:spi without PadLines cell
+* **atmega1284p**
+  * I2C: The AVR CPU drives TWI. The bus-side I2C device attachment has no PadLines cell.
+  * SPI: The AVR CPU drives SPI. The bus-side SPI device attachment has no PadLines cell.
+  * UART: The AVR CPU drives USART0 and USART1. This MMIO harness cannot program them through the host queues.
+* **atmega168**
+  * I2C: The AVR CPU drives TWI. The bus-side I2C device attachment has no PadLines cell.
+  * SPI: The AVR CPU drives SPI. The bus-side SPI device attachment has no PadLines cell.
+  * UART: The AVR CPU drives USART0. This MMIO harness cannot program it through the host queue.
 * **atmega2560**
   * UART: USART0 registers live on the AVR CPU and are forwarded to the bus-side host; this harness drives bus MMIO, not the CPU, so no bring-up exists here
   * I2C: AVR from_config I2C is generic type:i2c without PadLines cell
@@ -39,6 +47,10 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
 * **atmega32u4**
   * I2C: AVR from_config I2C is generic type:i2c without PadLines cell
   * SPI: AVR from_config SPI is generic type:spi without PadLines cell
+* **atmega644p**
+  * I2C: The AVR CPU drives TWI. The bus-side I2C device attachment has no PadLines cell.
+  * SPI: The AVR CPU drives SPI. The bus-side SPI device attachment has no PadLines cell.
+  * UART: The AVR CPU drives USART0 and USART1. This MMIO harness cannot program them through the host queues.
 * **atsamd21**
   * UART: Nano 33 IoT twin uses generic type:uart (sercom layout); no UART bring-up for this chip family in the edge gate yet
 * **atsamd51**
@@ -77,6 +89,8 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
   * UART: no UART bring-up for the WCH V30x family in this harness yet; USART1 bytes are proven by ch32v307_fpu_firmware
 * **ch32x035c8t6**
   * UART: no UART bring-up for the WCH X035 family in this harness yet; USART1 bytes are proven by ch32_compiled_firmware
+* **efr32mg24**
+  * UART: the Efr32s2 layout models the console TX/RX byte path but captures no baud divisor (CLKDIV), so bit_time_cycles() is None and no wire waveform is narrated — there are no edges to decode
 * **efr32mg26**
   * UART: the Efr32s2 layout models the console TX/RX byte path but captures no baud divisor (CLKDIV), so bit_time_cycles() is None and no wire waveform is narrated — there are no edges to decode
 * **esp32**
@@ -103,6 +117,8 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
   * SPI: esp32s3-feather-4m.yaml declares spi2_s3 for the Reverse TFT's ST7789, but no Feather smoke claims SPI bus bytes
 * **esp32s3-zero**
   * SPI: no S3 GP-SPI drive arm in this harness yet
+* **esp32s31**
+  * UART: no ESP32-S31 UART bring-up in this harness; bytes are checked only locally with the out-of-tree rev0 ROM; no CI proof
 * **imxrt1064**
   * UART: no edge bring-up path for i.MX LPUART in this gate yet
 * **litex-vexriscv**
@@ -179,12 +195,15 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
 | arty-litex-vexriscv | — | — | — |
 | at32f421g8u7 | — | — | ✓ |
 | atmega1281 | — | — | — |
+| atmega1284p | — | — | — |
+| atmega168 | — | — | — |
 | atmega2560 | — | — | — |
 | atmega2561 | — | — | — |
 | atmega328p | — | — | — |
 | atmega328pb | — | — | — |
 | atmega32u4 | — | — | — |
 | atmega4809 | — | — | — |
+| atmega644p | — | — | — |
 | atsamd21 | — | — | — |
 | atsamd21e15a | — | — | — |
 | atsamd21e16a | — | — | — |
@@ -213,6 +232,7 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
 | ch32x035c8t6 | — | — | — |
 | dspic33fj32mc202 | — | — | — |
 | dspic33fj32mc204 | — | — | — |
+| efr32mg24 | ✓ | — | — |
 | efr32mg26 | ✓ | ✓ | — |
 | esp32 | ✓ | — | ✓ |
 | esp32-devkitc-32e-gpio-smoke | ✓ | — | ✓ |
@@ -231,6 +251,8 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
 | esp32s3-devkitc-1-n16r8-adc | — | — | ✓ |
 | esp32s3-feather-4m | ✓ | — | ✓ |
 | esp32s3-zero | ✓ | — | ✓ |
+| esp32s31 | — | — | — |
+| esp8266 | — | — | ✓ |
 | imxrt1064 | — | — | — |
 | litex-vexriscv | — | — | — |
 | mimxrt1062-teensy41 | — | — | — |
@@ -270,6 +292,7 @@ Chips that cannot yet produce edges for a bus are listed here with a reason — 
 | s32k388 | — | — | — |
 | sam4s16c | — | — | — |
 | same70q21b | — | — | — |
+| sixg301 | — | — | — |
 | stm32c031c6 | ✓ | ✓ | ✓ |
 | stm32f072 | ✓ | ✓ | — |
 | stm32f103 | ✓ | ✓ | ✓ |

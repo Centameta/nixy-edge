@@ -93,6 +93,8 @@ Two design choices separate it from a bare CPU emulator:
 
 For analog circuits and KiCad boards, see the [online circuit simulator guide](https://labwired.com/circuit-simulator/) (browser linear RLC + native `ngspice` co-simulation) and the [KiCad PCB import guide](https://labwired.com/kicad-pcb-simulation/).
 
+Browse the [3,000+ real parts library](https://labwired.com/parts/) (pinouts, ratings, alternates) or the [verified project library](https://app.labwired.com/library). Worked examples you can open and run: [ACID303 bass synthesizer on STM32F411](https://app.labwired.com/p/andrii/7b09c1734f84013f78512cd7e3536b97/edit?run=1), [A1 mini printer twin](https://app.labwired.com/p/andrii/4926352279d2673187b55cd5e727ff69/edit?run=1), and an [ESP32 + INA219 current sensor with a routed 2-layer PCB](https://app.labwired.com/p/andrii/3d869e6e9d5bd06e031f9c8699b9e742/edit?run=1).
+
 ## Performance Benchmarks
 
 Measured on Linux x86_64 with `cargo test -p labwired-core --release --features "jit-framework,jit"` (see [`docs/esp32sim-audit.md`](docs/esp32sim-audit.md) for methodology, differential tests, and MIT attribution to [`mikroverk/esp32sim`](https://github.com/mikroverk/esp32sim)):
@@ -120,7 +122,7 @@ Clone the repository, install the CLI, and run a committed bare-metal ELF — no
 
 ```sh
 git clone https://github.com/w1ne/labwired-core && cd labwired-core
-curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.26.0 sh
+curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.27.0 sh
 labwired test --script examples/nrf54l15-dk/io-smoke.yaml
 ```
 
@@ -177,7 +179,7 @@ Auto-detects unmodified Wokwi `diagram.json` projects, KiCad `.kicad_pcb`/`.kica
 The install script covers Linux, macOS, and Windows via WSL2.
 
 ```sh
-curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.26.0 sh
+curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.27.0 sh
 ```
 
 | Variable | Effect |
@@ -204,7 +206,7 @@ for supported Windows versions.
 Download and extract the archive in PowerShell with `tar` available:
 
 ```powershell
-$v = "v0.26.0"
+$v = "v0.27.0"
 Invoke-WebRequest "https://github.com/w1ne/labwired-core/releases/download/$v/labwired-$v-windows-x86_64.tar.gz" -OutFile labwired.tar.gz
 mkdir $env:LOCALAPPDATA\LabWired -Force
 tar -xzf labwired.tar.gz -C $env:LOCALAPPDATA\LabWired
@@ -244,7 +246,7 @@ See the [CLI reference](docs/cli_reference.md) and the
 Install the SDK from PyPI with Python 3.9 or later:
 
 ```sh
-python -m pip install 'labwired[test]==0.26.0'
+python -m pip install 'labwired[test]==0.27.0'
 ```
 
 Use `labwired.Sim` to run an ELF, wait for UART output, and write pytest checks:
@@ -276,7 +278,7 @@ See [CI integration](docs/ci_integration.md) and
 
 LabWired speaks MCP and ships official Agent Skills + a Claude Code plugin directly inside this repository (`w1ne/labwired-core`). An agent can assemble a board, compile and simulate firmware, verify behavior, price a BOM, route a KiCad PCB, and read the evidence back — without touching a local toolchain.
 
-For 1-click setup across Claude Code, Codex, Cursor, ChatGPT, VS Code Copilot, and Gemini CLI, visit **[app.labwired.com/tools/mcp](https://app.labwired.com/tools/mcp)** — or run directly:
+For 1-click setup across Claude Code, Codex, Cursor, ChatGPT, VS Code Copilot, and Gemini CLI, visit **[app.labwired.com/tools/mcp](https://app.labwired.com/tools/mcp)** (tool reference: [labwired.com/mcp](https://labwired.com/mcp)) — or run directly:
 
 ```sh
 # 1. Connect hosted MCP (OAuth 2.1, free daily tier)

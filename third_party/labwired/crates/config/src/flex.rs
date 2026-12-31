@@ -84,6 +84,9 @@ pub struct FlexUartBus {
     pub baud_rate: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction_signal: Option<String>,
+    /// Signal of the wired TX pad. Each written byte drives its 8N1 levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_signal: Option<String>,
     #[serde(default)]
     pub devices: Vec<FlexUartDevice>,
 }
@@ -123,8 +126,19 @@ pub struct FlexI2cBus {
     /// SCL frequency. A transfer takes one SCL period for each bit, START
     /// and STOP; this is the only bus timing the path models.
     pub frequency_hz: u32,
+    /// Signals of the wired pads. Each transfer drives its levels on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads: Option<FlexI2cPads>,
     #[serde(default)]
     pub devices: Vec<FlexI2cDevice>,
+}
+
+/// The firmware-written signals of an I2C bus's pads.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FlexI2cPads {
+    pub sda: String,
+    pub scl: String,
 }
 
 /// A catalog I2C device model on a Flex bus.
@@ -154,8 +168,23 @@ pub struct FlexSpiBus {
     /// SCK frequency. A byte takes eight SCK periods; this is the only bus
     /// timing the path models.
     pub frequency_hz: u32,
+    /// Signals of the wired pads. Each transfer drives its levels on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads: Option<FlexSpiPads>,
     #[serde(default)]
     pub devices: Vec<FlexSpiDevice>,
+}
+
+/// The firmware-written signals of an SPI bus's pads; a pad with no wire is absent.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlexSpiPads {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sck: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miso: Option<String>,
 }
 
 /// A declarative catalog SPI device model on a Flex bus.
@@ -169,6 +198,10 @@ pub struct FlexSpiDevice {
     /// The chip-select number the firmware passes to `labwired.spi_transfer`,
     /// for example the GPIO number of the CS pad. Unique on its bus.
     pub cs: u32,
+    /// Signal of the active-low CS pad. While the firmware holds it low, the
+    /// device takes the bytes of every `FLEX_SPI_CS_HELD` transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs_signal: Option<String>,
     /// The device's `external_devices[].config`, for input start values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: BTreeMap<String, Value>,
@@ -176,6 +209,13 @@ pub struct FlexSpiDevice {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
 }
+
+/// The `cs` of a transfer that moves no chip select: the devices whose
+/// `cs_signal` is low at that time take part.
+pub const FLEX_SPI_CS_HELD: u32 = u32::MAX;
+
+/// Highest baud rate a Flex UART bus accepts.
+pub const FLEX_UART_MAX_BAUD: u32 = 10_000_000;
 
 /// Highest SCK frequency a Flex SPI bus accepts.
 pub const FLEX_SPI_MAX_FREQUENCY_HZ: u32 = 100_000_000;
@@ -417,6 +457,32 @@ impl FlexManifest {
             }
         }
 
+        // Bus pads: the engine drives them for the firmware, one bus per pad.
+        let selects = self.spi_buses.iter().flat_map(|bus| &bus.devices);
+        for signal in selects.filter_map(|device| device.cs_signal.as_ref()) {
+            bool_write(&self.ports, signal)?;
+            consumed.insert(signal.as_str());
+        }
+        let mut pads = HashSet::new();
+        let i2c = self.i2c_buses.iter().filter_map(|bus| bus.pads.as_ref());
+        let spi = self.spi_buses.iter().filter_map(|bus| bus.pads.as_ref());
+        for signal in i2c
+            .flat_map(|pads| [&pads.sda, &pads.scl])
+            .chain(spi.flat_map(|pads| [&pads.sck, &pads.mosi, &pads.miso].into_iter().flatten()))
+            .chain(
+                self.uart_buses
+                    .iter()
+                    .filter_map(|bus| bus.tx_signal.as_ref()),
+            )
+        {
+            bool_write(&self.ports, signal)?;
+            ensure!(
+                pads.insert(signal.as_str()),
+                "signal '{signal}' is the pad of two buses"
+            );
+            consumed.insert(signal.as_str());
+        }
+
         for model in &self.cosim_models {
             for signal in model.inputs.values() {
                 ensure!(
@@ -531,8 +597,8 @@ impl FlexManifest {
                 bus.name
             );
             ensure!(
-                (1..=10_000_000).contains(&bus.baud_rate),
-                "UART baud_rate must be 1..=10000000"
+                (1..=FLEX_UART_MAX_BAUD).contains(&bus.baud_rate),
+                "UART baud_rate must be 1..={FLEX_UART_MAX_BAUD}"
             );
             if let Some(signal) = &bus.direction_signal {
                 ensure!(
@@ -642,6 +708,16 @@ fn check_cosim_keys(value: &Value) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn bool_write(ports: &[FlexPort], signal: &str) -> Result<()> {
+    ensure!(
+        ports.iter().any(|port| port.signal == signal
+            && port.access == FlexPortAccess::Write
+            && port.kind == FlexPortKind::Bool),
+        "bus pad signal '{signal}' has no boolean write port"
+    );
     Ok(())
 }
 
@@ -1121,7 +1197,8 @@ pub struct FlexDigitalEdgesAssertion {
 }
 
 /// The edges of one logic-analyzer channel: their exact number, their exact
-/// times, or both. The channel is a Boolean port, or a traced model signal
+/// times, or both; or a number in the inclusive range `min..=max`, with at
+/// least one bound. The channel is a Boolean port, or a traced model signal
 /// that has no port. `from_ns` and `to_ns` limit the assertion to the edges
 /// with `from_ns <= time <= to_ns`; without them it covers the whole run.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -1137,6 +1214,12 @@ pub struct FlexDigitalEdgesDetails {
     /// Every edge time in order, in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub times_ns: Option<Vec<u64>>,
+    /// Fewest edges, inclusive. Not with `count` or `times_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    /// Most edges, inclusive. Not with `count` or `times_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
     /// First nanosecond of the window. Default: the start of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_ns: Option<u64>,
@@ -1520,10 +1603,19 @@ pub fn validate_flex_assertions(
                 let details = &assertion.digital_edges;
                 let path = format!("assertions[{index}].digital_edges");
                 one_name(&details.port, &details.signal, &path, "port or signal")?;
+                let exact = details.count.is_some() || details.times_ns.is_some();
+                let range = details.min.is_some() || details.max.is_some();
                 ensure!(
-                    details.count.is_some() || details.times_ns.is_some(),
-                    "{path} requires count or times_ns"
+                    exact || range,
+                    "{path} requires count, times_ns, or min/max"
                 );
+                ensure!(
+                    !(exact && range),
+                    "{path} takes count/times_ns or min/max, not both"
+                );
+                if let (Some(min), Some(max)) = (details.min, details.max) {
+                    ensure!(min <= max, "{path}.min must not exceed max");
+                }
                 window(details.from_ns, details.to_ns, &details.times_ns, &path)?;
             }
             FlexAssertion::AnalogSample(assertion) => {
@@ -1820,7 +1912,27 @@ assertions:
             (
                 "{ port: user_led_state, count: 2 }",
                 "{ port: user_led_state }",
-                "requires count or times_ns",
+                "requires count, times_ns, or min/max",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, count: 2, min: 1 }",
+                "takes count/times_ns or min/max, not both",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, times_ns: [1000], max: 3 }",
+                "takes count/times_ns or min/max, not both",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, min: 5, max: 4 }",
+                "digital_edges.min must not exceed max",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, min: -1 }",
+                "Failed to parse Flex Test Script",
             ),
             (
                 "{ port: user_led_state, count: 2 }",

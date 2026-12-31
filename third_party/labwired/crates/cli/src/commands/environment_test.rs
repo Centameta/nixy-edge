@@ -180,11 +180,9 @@ pub(crate) fn run_environment_test(
     let mut uart_sinks = BTreeMap::new();
     for id in sorted_node_ids(&world) {
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let attach = world
-            .machines
-            .get_mut(&id)
-            .expect("id was collected from world")
-            .attach_uart_tx_sink(sink.clone(), !args.no_uart_stdout);
+        // The board's declared console (`debug_uart:`), as a single-chip run
+        // taps it; every UART only when the node declares none.
+        let attach = world.attach_node_console(&id, sink.clone(), !args.no_uart_stdout);
         if let Err(error) = attach {
             return write_config_error(
                 args,
@@ -676,6 +674,7 @@ fn run_world(
         duration,
         0,
     );
+    let nodes = world_snapshots(world);
     let result = EnvironmentTestResult {
         result_schema_version: ENVIRONMENT_RESULT_SCHEMA_VERSION.to_string(),
         run_type: ENVIRONMENT_RUN_TYPE.to_string(),
@@ -697,13 +696,10 @@ fn run_world(
             .cosim_status()
             .and_then(|status| serde_json::to_value(status).ok()),
         analog_series: world.analog_series(),
-        node_motors: world
-            .machines
+        node_motors: nodes
             .iter()
-            .filter_map(|(id, machine)| {
-                let motors = machine.motor_snapshots();
-                (!motors.is_empty()).then(|| (id.clone(), motors))
-            })
+            .filter(|node| !node.report.motors.is_empty())
+            .map(|node| (node.id.clone(), node.report.motors.clone()))
             .collect(),
         gpio_nets: Some(world.gpio_net_reports())
             .filter(|nets| !nets.is_empty())
@@ -711,6 +707,7 @@ fn run_world(
         can_buses: Some(can_buses)
             .filter(|buses| !buses.is_empty())
             .and_then(|buses| serde_json::to_value(buses).ok()),
+        world_signals: Some(world.world_signal_report()),
         world_gpio: gpio_capture.finish(world),
         graph_revision: args.graph_revision.clone(),
     };
@@ -729,7 +726,7 @@ fn run_world(
         stop_reason_details,
         limits,
         config,
-        nodes: world_snapshots(world),
+        nodes,
     };
     write_environment_artifacts(
         args,
@@ -919,6 +916,7 @@ fn world_snapshots(world: &World) -> Vec<EnvironmentNodeSnapshot> {
                 .expect("id was collected from world");
             EnvironmentNodeSnapshot {
                 cycles: machine.total_cycles(),
+                report: world.node_report(&id).expect("id was collected from world"),
                 state: machine.snapshot(),
                 id,
             }
@@ -1049,6 +1047,7 @@ fn write_config_error(
         uart_network: None,
         gpio_nets: None,
         can_buses: None,
+        world_signals: None,
         world_gpio: None,
         graph_revision: None,
         cosim: None,
@@ -1079,6 +1078,7 @@ fn write_config_error(
             .iter()
             .map(|node| EnvironmentNodeSnapshot {
                 id: node.id.clone(),
+                report: Default::default(),
                 cycles: 0,
                 state: None,
             })

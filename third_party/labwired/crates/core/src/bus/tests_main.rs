@@ -1599,6 +1599,12 @@ board_io: []
                 .as_sim_input()
                 .set_input("position", 1.0)
                 .unwrap();
+            // The stimulus lands between boundaries: the part is deadline
+            // serviced, so the first boundary after it anchors, and the one
+            // after that presents (exactly the tick the old per-cycle walk used).
+            bus.set_current_cycle(6);
+            let _ = bus.tick_peripherals_fully();
+            bus.service_resident_scheduled_edges();
             for (now, expected) in [
                 (7, 3),
                 (3006, 3),
@@ -1609,6 +1615,8 @@ board_io: []
             ] {
                 bus.set_current_cycle(now);
                 let _ = bus.tick_peripherals_fully();
+                // The due-edge point `Machine::advance` runs at each boundary.
+                bus.service_resident_scheduled_edges();
                 let word = bus.read_u32(idr).unwrap();
                 assert_eq!(
                     ((word >> a) & 1) | (((word >> b) & 1) << 1),
@@ -4179,6 +4187,7 @@ fn test_flash_boot_alias_read_and_write() {
         live_numeric: None,
         ina219_senses: Vec::new(),
         motor_cycle_anchor: 0,
+        servo_sample_due: u64::MAX,
         external_mechanical_frontier: None,
         external_mechanical_inputs: Vec::new(),
         analog_inputs: Vec::new(),
@@ -4340,6 +4349,7 @@ fn h5_flash_bus(gate: bool) -> SystemBus {
         live_numeric: None,
         ina219_senses: Vec::new(),
         motor_cycle_anchor: 0,
+        servo_sample_due: u64::MAX,
         external_mechanical_frontier: None,
         external_mechanical_inputs: Vec::new(),
         analog_inputs: Vec::new(),
@@ -4654,6 +4664,7 @@ fn h5_rww_bus(gate: bool) -> SystemBus {
         live_numeric: None,
         ina219_senses: Vec::new(),
         motor_cycle_anchor: 0,
+        servo_sample_due: u64::MAX,
         external_mechanical_frontier: None,
         external_mechanical_inputs: Vec::new(),
         analog_inputs: Vec::new(),
@@ -4964,6 +4975,7 @@ fn test_peripheral_range_index_lookup() {
         live_numeric: None,
         ina219_senses: Vec::new(),
         motor_cycle_anchor: 0,
+        servo_sample_due: u64::MAX,
         external_mechanical_frontier: None,
         external_mechanical_inputs: Vec::new(),
         analog_inputs: Vec::new(),
@@ -5130,6 +5142,7 @@ fn test_dma_tick_executes_copy_and_raises_irq() {
         live_numeric: None,
         ina219_senses: Vec::new(),
         motor_cycle_anchor: 0,
+        servo_sample_due: u64::MAX,
         external_mechanical_frontier: None,
         external_mechanical_inputs: Vec::new(),
         analog_inputs: Vec::new(),
@@ -6274,6 +6287,115 @@ fn gpio_devices_decide_whether_the_per_cycle_tick_is_trivial() {
     );
 }
 
+/// A rotary encoder's only clock is its own timers, so it is serviced at its
+/// next deadline rather than on every tick: it must NOT cost the bus its
+/// walk-free fast path, yet it must put every contact edge on exactly the
+/// cycle the every-cycle service put it. Dense (boundary every cycle) and
+/// sparse (boundary only at `next_resident_edge_deadline_cycle`) runs are
+/// compared edge for edge; a part that missed a deadline would lose edges.
+#[test]
+fn a_timer_only_encoder_keeps_the_fast_path_and_its_exact_edge_cycles() {
+    use crate::peripherals::components::declarative_gpio::{BoundPin, DeclarativeGpioDevice};
+    use crate::peripherals::gpio::{GpioPort, GpioRegisterLayout};
+    use crate::sim_input::SimInput;
+
+    const DIN: u64 = 0x4003_C090 + 0x14;
+    const HZ: u64 = 78_000_000;
+    let build = || {
+        let mut bus = SystemBus::empty();
+        bus.legacy_walk_disabled = true;
+        bus.add_peripheral(
+            "gpioc",
+            0x4003_C090,
+            0x30,
+            None,
+            Box::new(GpioPort::new_with_layout(GpioRegisterLayout::Efr32s2)),
+        );
+        let desc = labwired_config::DeviceDescriptor::embedded("rotary_encoder")
+            .unwrap()
+            .unwrap();
+        let pin = |role: &str, bit: u8| BoundPin {
+            role: role.into(),
+            addr: DIN,
+            bit,
+        };
+        let enc = DeclarativeGpioDevice::new(
+            "enc".into(),
+            &desc,
+            vec![],
+            vec![pin("a", 5), pin("b", 7)],
+            HZ,
+            crate::peripherals::components::declarative_i2c::owned_channels(&desc),
+        )
+        .unwrap();
+        bus.gpio_devices.push(Box::new(enc));
+        bus
+    };
+    let level = |bus: &SystemBus| {
+        let w = bus.read_u32(DIN).unwrap();
+        ((w >> 5) & 1, (w >> 7) & 1)
+    };
+
+    // Without the scheduler every model is on the walk, so no bus is trivial.
+    assert_eq!(
+        build().per_cycle_tick_is_trivial(),
+        crate::cycle_clock::event_scheduler_enabled(),
+        "a timer-only encoder is deadline-serviced and must keep the walk-free fast path"
+    );
+
+    // Boundaries 0..END; the stimulus lands at TURN_AT, as the CLI applies it
+    // between boundaries.
+    const END: u64 = 1_800_000;
+    const TURN_AT: u64 = 100_000;
+    let edges = |dense: bool| {
+        let mut bus = build();
+        let mut edges = vec![(0u64, (0u32, 0u32))];
+        let mut last = level(&bus);
+        let mut cycle = 0u64;
+        let mut turned = false;
+        while cycle < END {
+            if !turned && cycle >= TURN_AT {
+                turned = true;
+                bus.gpio_devices_of_mut::<DeclarativeGpioDevice>()
+                    .next()
+                    .unwrap()
+                    .set_input("position", 3.0)
+                    .unwrap();
+            }
+            bus.set_current_cycle(cycle);
+            let _ = bus.tick_peripherals_fully();
+            bus.service_resident_scheduled_edges();
+            let now = level(&bus);
+            if now != last {
+                edges.push((cycle, now));
+                last = now;
+            }
+            cycle = if dense {
+                cycle + 1
+            } else {
+                let mut next = bus
+                    .next_resident_edge_deadline_cycle()
+                    .map_or(END, |d| d.max(cycle + 1));
+                if !turned {
+                    next = next.min(TURN_AT);
+                }
+                next.min(END)
+            };
+        }
+        edges
+    };
+    let dense = edges(true);
+    assert!(
+        dense.len() > 4,
+        "the turn must produce contact edges, got {dense:?}"
+    );
+    assert_eq!(
+        edges(false),
+        dense,
+        "deadline service must reproduce the every-cycle edges exactly"
+    );
+}
+
 #[test]
 fn gpio_device_startup_reads_native_open_drain_level() {
     use crate::peripherals::components::declarative_gpio::DeclarativeGpioDevice;
@@ -6377,6 +6499,43 @@ config:
 }
 
 #[test]
+fn stm32v2_released_output_ignores_stale_low_odr_only_in_input_mode() {
+    use crate::peripherals::gpio::{GpioPort, GpioRegisterLayout};
+
+    const MODER: u64 = 0x4800_0000;
+    const PUPDR: u64 = MODER + 0x0c;
+    const IDR: u64 = MODER + 0x10;
+    const ODR: u64 = MODER + 0x14;
+    let mut bus = SystemBus::new();
+    bus.add_peripheral(
+        "gpioa",
+        MODER,
+        0x400,
+        None,
+        Box::new(GpioPort::new_with_layout(GpioRegisterLayout::Stm32V2)),
+    );
+
+    // Both rows drive low, then PA4 becomes an input with a pull-up.
+    bus.write_u32(MODER, (1 << 8) | (1 << 10)).unwrap();
+    bus.write_u32(ODR, 0).unwrap();
+    bus.write_u32(PUPDR, 1 << 8).unwrap();
+    bus.write_u32(MODER, 1 << 10).unwrap();
+    assert_eq!(bus.read_u32(IDR).unwrap() & 0x30, 1 << 4);
+    assert_eq!(DevicePins::output_bit(&bus, ODR, 4), Some(false));
+    assert_eq!(DevicePins::released_output_bit(&bus, ODR, 5), Some(false));
+    assert_eq!(DevicePins::released_output_bit(&bus, ODR, 4), Some(true));
+
+    // Output, alternate function and analog retain latch sampling.
+    for mode in [1, 2, 3] {
+        bus.write_u32(MODER, mode << 8).unwrap();
+        for high in [false, true] {
+            bus.write_u32(ODR, u32::from(high) << 4).unwrap();
+            assert_eq!(DevicePins::released_output_bit(&bus, ODR, 4), Some(high));
+        }
+    }
+}
+
+#[test]
 fn released_output_sampling_is_electrical_not_a_register_offset_guess() {
     let mut bus = SystemBus::new();
     bus.add_peripheral(
@@ -6409,6 +6568,8 @@ fn released_output_sampling_is_electrical_not_a_register_offset_guess() {
             crate::peripherals::gpio::GpioRegisterLayout::Stm32V2,
         )),
     );
+    // PA4 is an output even though the word at ODR + 0x1C is zero.
+    bus.write_u32(0x4800_0000, 1 << 8).unwrap();
     assert_eq!(
         DevicePins::released_output_bit(&bus, 0x4800_0014, 4),
         Some(false)
