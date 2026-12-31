@@ -59,8 +59,8 @@ Also measured, not gated (run by hand):
 | Advisory | Crate | Path | Why accepted for now | Fix |
 |---|---|---|---|---|
 | RUSTSEC-2026-0041 (high) | `lz4_flex` 0.10 | `zenoh-transport` 1.10.2 | The vulnerable decompress code compiles only with zenoh's `transport_compression` feature, which is off | Upgrade when zenoh moves to `lz4_flex` >= 0.11.6 |
-| RUSTSEC-2026-0344 (high) | `ruzstd` 0.5 | `object` 0.32, vendored `labwired-loader` | Only a crafted compressed firmware ELF can trigger it (memory exhaustion in a local tool) | Next LabWired subtree update (`object` >= 0.36) |
-| RUSTSEC-2026-0387 | `crypto-bigint` 0.5 | `p256`, vendored `labwired-core` | Models a crypto peripheral in simulation; no real secrets | Next LabWired subtree update |
+| RUSTSEC-2026-0344 (high) | `ruzstd` 0.5 | `object` 0.32, vendored `labwired-loader` | Only a crafted compressed firmware ELF can trigger it (memory exhaustion in a local tool) | A LabWired release with `object` >= 0.36 (0.28.0 still has 0.32) |
+| RUSTSEC-2026-0387 | `crypto-bigint` 0.5 | `p256`, vendored `labwired-core` | Models a crypto peripheral in simulation; no real secrets | A LabWired release with a newer `p256` (0.28.0 still has 0.13) |
 
 ## Not used, and why
 
