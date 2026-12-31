@@ -371,6 +371,7 @@ impl SystemBus {
         };
         let ram_size = chip.ram.size;
 
+        let mut s31_data = None;
         let mut extra_mem = Vec::with_capacity(chip.memory_regions.len());
         let mut mem_aliases = Vec::new();
         for region in &chip.memory_regions {
@@ -400,7 +401,21 @@ impl SystemBus {
                 .image_env
                 .as_ref()
                 .and_then(|_| region_images.get(&region.name));
-            if let Some(bytes) = supplied {
+            if region.image_env.as_deref() == Some("LABWIRED_ESP32S31_ROM") {
+                use crate::boot::esp32s31_rom;
+                let file = if supplied.is_none() {
+                    esp32s31_rom::resolve().map(std::fs::read).transpose()?
+                } else {
+                    None
+                };
+                if let Some(bytes) = supplied.or(file.as_ref()) {
+                    let (rom, data) = esp32s31_rom::flatten(bytes)?;
+                    anyhow::ensure!(rom.len() == mem.data.len(), "invalid S31 ROM window");
+                    mem.data = rom;
+                    s31_data = Some(data);
+                    loaded_image = true;
+                }
+            } else if let Some(bytes) = supplied {
                 let n = bytes.len().min(mem.data.len());
                 mem.data[..n].copy_from_slice(&bytes[..n]);
                 loaded_image = n > 0;
@@ -580,6 +595,7 @@ impl SystemBus {
             live_numeric: None,
             ina219_senses: Vec::new(),
             motor_cycle_anchor: 0,
+            servo_sample_due: u64::MAX,
             external_mechanical_frontier: None,
             external_mechanical_inputs: Vec::new(),
             analog_inputs: Vec::new(),
@@ -701,6 +717,7 @@ impl SystemBus {
                 .or_else(|| crate::peripherals::esp32c2::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c3::factory::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c6::factory::try_build(&canonical_type, p_cfg))
+                .or_else(|| crate::peripherals::esp32s31::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c5::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c61::try_build(&canonical_type, p_cfg))
                 // C5/C61 have richer board GPIO adapters for the I2C matrix
@@ -721,6 +738,7 @@ impl SystemBus {
                 // fix it asks for ("add a dedicated model") was to call the
                 // model that already existed.
                 .or_else(|| crate::peripherals::esp32::factory::try_build(&canonical_type, p_cfg))
+                .or_else(|| crate::peripherals::esp8266::try_build(&canonical_type, p_cfg))
                 .or_else(|| {
                     crate::peripherals::nrf52::factory::try_build(
                         &canonical_type,
@@ -1176,7 +1194,7 @@ impl SystemBus {
                     // Deterministic, type-driven layout resolution. The bare
                     // vendor-neutral `gpio` type MUST name a profile; it is never
                     // silently defaulted onto STM32F1 (which would move the ODR
-                    // offset and blank a display's D/C line — the KW41Z "cow" bug).
+                    // offset and blank a display's D/C line — the KW41Z LCD bug).
                     let layout: GpioRegisterLayout = Self::gpio_layout_for(p_cfg)?;
                     // Optional `reg_offset`: the window's offset inside the
                     // family register map (the SVD `addressBlock.offset`).
@@ -1326,7 +1344,22 @@ impl SystemBus {
                     let src = p_cfg.irq.unwrap_or(
                         crate::peripherals::esp32c3::apb_saradc::APB_SARADC_INTR_SOURCE_ID,
                     );
-                    Box::new(crate::peripherals::esp32c3::apb_saradc::Esp32c3ApbSarAdc::new(src))
+                    let mut adc =
+                        crate::peripherals::esp32c3::apb_saradc::Esp32c3ApbSarAdc::new(src);
+                    if let Some(value) = p_cfg.config.get("adc_full_scale_mv") {
+                        let full_scale_mv: [u16; 4] = serde_yaml::from_value(value.clone())
+                            .ok()
+                            .filter(|mv: &[u16; 4]| !mv.contains(&0))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Peripheral '{}': 'adc_full_scale_mv' must be four non-zero \
+                                     millivolt values (attenuation 0..3)",
+                                    p_cfg.id
+                                )
+                            })?;
+                        adc.set_full_scale_mv(full_scale_mv);
+                    }
+                    Box::new(adc)
                 }
                 // ESP32-C3 behavioral LEDC (LED PWM) controller. Drives the
                 // four low-speed timers as live up-counters that advance with
@@ -1769,6 +1802,16 @@ impl SystemBus {
                 .bind_backup_domain_write_enable(flag);
         }
 
+        if let Some(data) = s31_data {
+            let start = crate::boot::esp32s31_rom::STACK_TOP as u64;
+            anyhow::ensure!(
+                bus.ram.load_from_segment(&crate::memory::Segment {
+                    start_addr: start,
+                    data
+                }),
+                "invalid S31 RAM window"
+            );
+        }
         Ok(bus)
     }
 

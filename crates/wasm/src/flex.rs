@@ -250,6 +250,12 @@ impl WasmFlexRuntime {
         self.checked(id)
     }
 
+    /// Set the SCK frequency and SPI mode of the bus's next transfers.
+    pub fn spi_configure(&mut self, bus: u32, hz: u32, mode: u32) -> Result<(), JsValue> {
+        let result = self.runtime.spi_configure(bus, hz, mode);
+        self.checked(result)
+    }
+
     /// One SPI transfer as the bus controller: select `cs`, exchange `mosi`
     /// byte for byte, release `cs`. Returns the transfer (`selected`, `miso`,
     /// `duration_ns`) and advances virtual time by its `duration_ns`. A chip
@@ -265,6 +271,23 @@ impl WasmFlexRuntime {
     pub fn spi_trace_snapshot(&self, cursor: f64) -> Result<JsValue, JsValue> {
         let cursor = js_trace_cursor(cursor)?;
         serde_wasm_bindgen::to_value(&self.runtime.spi_trace_snapshot(cursor)).map_err(js_error)
+    }
+
+    /// What every device holds now: `{ kind, id, meta, bytes? }` with the
+    /// manifest id. `include_bytes` adds a display's or LED strip's pixels.
+    pub fn device_artifacts(&self, include_bytes: bool) -> Result<JsValue, JsValue> {
+        let opts = labwired_core::inspect::InspectOpts {
+            include_bytes,
+            ..Default::default()
+        };
+        let mut artifacts = self.runtime.device_artifacts(&opts);
+        for artifact in &mut artifacts {
+            // A frame's `generation` is a 64-bit hash, past what JS can hold.
+            artifact.meta = crate::inspect::js_safe_meta(&artifact.meta);
+        }
+        artifacts
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
     }
 
     pub fn console_inject(&mut self, bytes: &[u8]) -> Result<(), JsValue> {

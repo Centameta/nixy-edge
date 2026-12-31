@@ -87,6 +87,13 @@ pub trait I2cSlaveHost {
 }
 
 pub trait I2cDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
     /// Full protocol/device state for a mid-flight runtime resume. Unknown
     /// models decline instead of pretending their mutable state is empty.
     /// Decorators must opt in explicitly: a wrapper can own mutable supply
@@ -318,6 +325,41 @@ pub struct DeviceSupplyRail {
     pub max_v: f64,
 }
 
+/// GPIO ownership per attached slave, in controller attachment order.
+/// An undriven pin only releases a device if GPIO previously drove it.
+/// This leaves explicitly selected devices and unwired CS pins alone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpiCsOutputs(Vec<bool>);
+
+impl SpiCsOutputs {
+    /// Apply a sampled CS level and report a release edge.
+    pub(crate) fn sync(
+        &mut self,
+        index: usize,
+        device: &mut dyn SpiDevice,
+        level: Option<bool>,
+    ) -> bool {
+        if index >= self.0.len() {
+            self.0.resize(index + 1, false);
+        }
+        let driven = std::mem::replace(&mut self.0[index], level.is_some());
+        let selected = match level {
+            Some(high) => device.cs_selected_at(high),
+            None if driven => false,
+            None => return false,
+        };
+        match (device.is_selected(), selected) {
+            (false, true) => device.cs_select(),
+            (true, false) => {
+                device.cs_release();
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 /// Trait implemented by simulated SPI devices (peripherals attached to an SPI bus).
 ///
 /// For v1, CS-pin-aware routing is not implemented: all transfers are broadcast
@@ -325,6 +367,13 @@ pub struct DeviceSupplyRail {
 /// correct for single-device labs (MAX31855 alone).  CS-aware routing is noted
 /// as a Phase 2 follow-up.
 pub trait SpiDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
     /// Explicit capability for a generic routed supply gate. The model must
     /// reset its volatile state on cutoff/restore and expose its actual power
     /// state. Unimplemented devices refuse routed power at attachment.
@@ -638,6 +687,19 @@ pub fn inject_remote_into(
 
 /// A device that emits bytes through the UART's RX path (e.g. a GPS module).
 pub trait UartStreamDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
+    /// The current value of an integer variable this model lets a manifest
+    /// observe. `None`: it has no such variable.
+    fn observed(&self, _name: &str) -> Option<i64> {
+        None
+    }
+
     /// Epoch for a dedicated stream; a change invalidates delivered host RX.
     fn stream_generation(&self) -> Option<u64> {
         None

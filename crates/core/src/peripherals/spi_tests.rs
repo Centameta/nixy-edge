@@ -617,7 +617,7 @@ fn edge_sampling_does_not_change_frame_wire_time() {
     assert_eq!(cycles(true), cycles(false), "8 bits x 2^(BR+1) either way");
 }
 
-/// Cost SHAPE, not wall clock (that lives in `tests::bench_spi_engine`):
+/// Cost SHAPE, not wall clock:
 /// neither path may consult the device more than once per frame. A
 /// per-bit device call would be the obvious way to make edge sampling
 /// eat CPU, and this fails the moment one appears.
@@ -970,6 +970,20 @@ fn nrf52_spim_gpio_cs_selects_only_matching_device_and_spans_transfers() {
     bus.gpio.insert("P0.12".into(), true);
     spi.tick_with_bus(&mut bus);
     assert_eq!(*events.lock().unwrap(), ["a:select", "a:release"]);
+
+    // The event scheduler can complete START without calling tick_with_bus.
+    use crate::Peripheral;
+    bus.gpio.insert("P0.13".into(), false);
+    nrf_write_u32(&mut spi, 0x010, 1);
+    let [(_, token)] = spi.take_scheduled_events()[..] else {
+        panic!("TASKS_START arms one wake");
+    };
+    let mut sched = crate::sched::EventScheduler::new();
+    spi.on_event(token, &mut sched, &mut bus);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["a:select", "a:release", "b:select"]
+    );
 }
 
 #[test]

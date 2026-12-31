@@ -31,6 +31,14 @@ pub struct AnalogInputSource {
     /// Channel index within that controller.
     pub channel: u8,
     pub source: Box<dyn AnalogSource>,
+    /// Passive transfer from the source pin to the ADC tap (unity if direct).
+    pub(crate) adc_gain: f64,
+}
+
+impl AnalogInputSource {
+    pub fn adc_mv(&self) -> u16 {
+        (f64::from(self.source.output_mv()) * self.adc_gain).round() as u16
+    }
 }
 
 impl SystemBus {
@@ -118,7 +126,7 @@ impl SystemBus {
         found && accepted
     }
 
-    fn seed_adc_at(&mut self, idx: usize, channel: u8, millivolts: u16) -> bool {
+    pub(crate) fn seed_adc_at(&mut self, idx: usize, channel: u8, millivolts: u16) -> bool {
         // Ask through the trait first. `Peripheral::set_adc_channel_input` is
         // where an ADC model says "this is my channel and I took it"; the
         // downcast chain below is the five models that predate the hook, and
@@ -176,7 +184,7 @@ impl SystemBus {
         let pending: Vec<(String, u8, u16)> = self
             .analog_inputs
             .iter()
-            .map(|a| (a.connection.clone(), a.channel, a.source.output_mv()))
+            .map(|a| (a.connection.clone(), a.channel, a.adc_mv()))
             .collect();
         for (connection, channel, mv) in pending {
             self.seed_adc_channel(&connection, channel, mv);

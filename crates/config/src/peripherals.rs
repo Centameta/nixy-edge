@@ -1244,6 +1244,9 @@ pub struct DataReady {
     pub ready_mask: u32,
     /// Datasheet conversion time in microseconds.
     pub conversion_us: u64,
+    /// A sampling period the firmware programs, for parts with a timed mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<DataReadyPeriod>,
     /// Registers whose read clears the status bit. Empty ⇒ the bit stays set
     /// once the conversion completes.
     #[serde(default)]
@@ -1273,6 +1276,16 @@ pub struct DataReady {
     /// would be a guess about which encoding a given part uses.
     #[serde(default)]
     pub clear_on_write: Vec<String>,
+}
+
+/// Timed sampling: while any `mode_mask` bit of the start register is set, the
+/// next result takes `register * unit_us`, and never less than `conversion_us`.
+/// It counts from the start or the acknowledge that restarts the conversion.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DataReadyPeriod {
+    pub register: String,
+    pub mode_mask: u32,
+    pub unit_us: u64,
 }
 
 /// One result in an all-enabled-result acknowledgement group.
@@ -3041,6 +3054,10 @@ pub struct DeviceBehavior {
     /// and artifact contract. Absent for every other primitive.
     #[serde(default)]
     pub led_strip: Option<LedStripSpec>,
+    /// For the `wasm_block` primitive: the module that is the part (see
+    /// [`WasmBlockSpec`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<WasmBlockSpec>,
     /// For the `onewire_device` primitive: a 1-Wire slave's ROM code, memory
     /// and function commands. See [`crate::OneWireSpec`]. Absent for every
     /// other primitive.
@@ -4562,6 +4579,25 @@ impl DisplayMetaFlag {
             Self::PlaneBytes => "plane_bytes",
         }
     }
+}
+
+// ─── the `wasm_block` primitive ─────────────────────────────────────────────
+
+/// The `behavior.wasm` section: a part that is code. `docs/part-packs.md`
+/// documents the functions the module exports and imports. Its input channels
+/// are `metadata.inputs` and its output channels `behavior.outputs`, each
+/// numbered from 0 in declaration order.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WasmBlockSpec {
+    /// The WebAssembly module, in base64.
+    pub module: String,
+    /// SHA-256 of the decoded module, in lowercase hexadecimal.
+    pub sha256: String,
+    /// 7-bit address of a part on an I2C bus; a placement's
+    /// `config.i2c_address` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2c_address: Option<u8>,
 }
 
 // ─── the `led_strip` primitive ──────────────────────────────────────────────
