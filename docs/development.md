@@ -502,6 +502,9 @@ cargo build --locked --bins
 (cd apps/mobile-ui && trunk build --locked)
 ```
 
+These builds keep line numbers for backtraces, but no variables for a debugger.
+For one, add `--profile debugging`; the programs are then in `target/debugging`.
+
 Then run these from the repository root in separate terminals:
 
 1. `ZENOH_CONFIG=bench/gateway.json5 ./target/debug/edge-gateway --spool /tmp/nixy-spool.db`

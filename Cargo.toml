@@ -51,6 +51,21 @@ ptr_arg = "warn"
 should_implement_trait = "warn"
 wrong_self_convention = "warn"
 
+# Development builds keep file and line numbers in backtraces, but not the data
+# that only a debugger reads. That data made `target/` more than twice as big
+# and full builds slower. For a debugger, build with `--profile debugging`.
+[profile.dev]
+debug = "line-tables-only"
+
+# Nobody edits the packages from outside this workspace between builds.
+[profile.dev.package."*"]
+debug = false
+incremental = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
 # The node simulation must keep up with real time in development builds.
 [profile.dev.package.labwired-core]
 opt-level = 3
