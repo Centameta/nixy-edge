@@ -735,6 +735,20 @@
     "reg_match": 243
   },
   {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "efr32mg24",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "sixg301",
+    "reg_match": 0
+  },
+  {
     "behavior": true,
     "excluded": 0,
     "level": 1,
@@ -781,6 +795,27 @@
     "excluded": 0,
     "level": 0,
     "name": "mimxrt1062-teensy41",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega1284p",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega644p",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega168",
     "reg_match": 0
   },
   {
@@ -1025,6 +1060,13 @@
     "behavior": false,
     "excluded": 0,
     "level": 0,
+    "name": "esp32s31",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
     "name": "nrf54l05",
     "reg_match": 0
   },
@@ -1054,6 +1096,13 @@
     "excluded": 0,
     "level": 1,
     "name": "esp32s2-arduino",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "esp8266",
     "reg_match": 0
   },
   {

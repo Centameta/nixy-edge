@@ -10,9 +10,10 @@ use crate::cosim::{CosimSignalValue, CosimSignals};
 use crate::flex_i2c::{apply_inputs, bind_inputs, InputBinding};
 use crate::peripherals::components::declarative_i2c::owned_channels;
 use crate::peripherals::components::declarative_uart::DeclarativeUartDevice;
+use crate::peripherals::components::declarative_wasm_block as wasm_block;
 use crate::peripherals::device::UartStreamDevice;
 use crate::{SimResult, SimulationError};
-use labwired_config::FlexUartBus;
+use labwired_config::{FlexUartBus, FlexUartDevice, FLEX_UART_MAX_BAUD};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -46,7 +47,7 @@ pub struct FlexUartBusSummary {
 
 struct Device {
     id: String,
-    model: DeclarativeUartDevice,
+    model: Box<dyn UartStreamDevice>,
     inputs: Vec<InputBinding>,
     outputs: BTreeMap<String, String>,
 }
@@ -55,6 +56,7 @@ struct Bus {
     name: String,
     baud_rate: u32,
     direction_signal: Option<String>,
+    tx_signal: Option<String>,
     devices: Vec<Device>,
     rx: VecDeque<u8>,
     remainder_ns: u64,
@@ -85,6 +87,70 @@ fn transmitting(bus: &Bus, signals: &CosimSignals) -> SimResult<bool> {
     }
 }
 
+/// The model of one declared device, checked against the bus's baud rate.
+fn build_model(
+    path: &str,
+    device: &FlexUartDevice,
+    baud_rate: u32,
+    parts: &[labwired_config::PartPack],
+) -> SimResult<Box<dyn UartStreamDevice>> {
+    if let Some(pack) = crate::flex_parts::pack(parts, &device.device_type)
+        .filter(|pack| pack.behavior.primitive == wasm_block::PRIMITIVE)
+    {
+        return wasm_block::uart(pack, &device.id, &device.config, baud_rate)
+            .map_err(|cause| error(format!("{path}: {cause:#}")));
+    }
+    let desc = crate::flex_parts::descriptor(parts, &device.device_type)?
+        .filter(|d| d.behavior.primitive == "uart_device")
+        .ok_or_else(|| {
+            error(format!(
+                "{path}: no declarative uart_device for '{}'",
+                device.device_type
+            ))
+        })?;
+    if desc
+        .behavior
+        .uart
+        .as_ref()
+        .is_some_and(|uart| uart.char_bits() != 10)
+    {
+        return Err(error(format!(
+            "{path}: Flex UART currently supports 8N1 (10-bit characters) only"
+        )));
+    }
+    let mut model = DeclarativeUartDevice::new(device.id.clone(), &desc, owned_channels(&desc))
+        .map_err(|e| error(format!("{path}: {e:#}")))?;
+    if !model.paced_by_device() {
+        return Err(error(format!(
+            "{path}: Flex UART requires device-paced output (uart.pace: device or silence framing)"
+        )));
+    }
+    for (key, value) in &device.config {
+        if key == "baud" {
+            let baud = value
+                .as_u64()
+                .filter(|v| *v > 0 && *v <= 10_000_000)
+                .ok_or_else(|| error(format!("{path}: baud must be 1..=10000000")))?;
+            model.set_baud(baud as u32);
+        } else if let Some(value) = value.as_i64() {
+            if !model.seed_var(key, value) {
+                model.seed_input(key, value as f64);
+            }
+        } else if let Some(value) = value.as_f64() {
+            model.seed_input(key, value);
+        }
+    }
+    if let Some(baud) = model.declared_baud() {
+        if baud != baud_rate {
+            return Err(error(format!(
+                "{path}: device baud {baud} differs from controller baud {}",
+                baud_rate
+            )));
+        }
+    }
+    Ok(Box::new(model))
+}
+
 impl UartBuses {
     pub(crate) fn new(
         configs: &[FlexUartBus],
@@ -97,60 +163,19 @@ impl UartBuses {
             let mut devices = Vec::new();
             for device in &config.devices {
                 let path = format!("UART device '{}'", device.id);
-                let desc = crate::flex_parts::descriptor(parts, &device.device_type)?
-                    .filter(|d| d.behavior.primitive == "uart_device")
-                    .ok_or_else(|| {
-                        error(format!(
-                            "{path}: no declarative uart_device for '{}'",
-                            device.device_type
-                        ))
-                    })?;
-                if desc
-                    .behavior
-                    .uart
-                    .as_ref()
-                    .is_some_and(|uart| uart.char_bits() != 10)
-                {
-                    return Err(error(format!(
-                        "{path}: Flex UART currently supports 8N1 (10-bit characters) only"
-                    )));
-                }
-                let mut model =
-                    DeclarativeUartDevice::new(device.id.clone(), &desc, owned_channels(&desc))
-                        .map_err(|e| error(format!("{path}: {e:#}")))?;
-                if !model.paced_by_device() {
-                    return Err(error(format!("{path}: Flex UART requires device-paced output (uart.pace: device or silence framing)")));
-                }
-                for (key, value) in &device.config {
-                    if key == "baud" {
-                        let baud = value
-                            .as_u64()
-                            .filter(|v| *v > 0 && *v <= 10_000_000)
-                            .ok_or_else(|| error(format!("{path}: baud must be 1..=10000000")))?;
-                        model.set_baud(baud as u32);
-                    } else if let Some(value) = value.as_i64() {
-                        if !model.seed_var(key, value) {
-                            model.seed_input(key, value as f64);
-                        }
-                    } else if let Some(value) = value.as_f64() {
-                        model.seed_input(key, value);
-                    }
-                }
-                if let Some(baud) = model.declared_baud() {
-                    if baud != config.baud_rate {
-                        return Err(error(format!(
-                            "{path}: device baud {baud} differs from controller baud {}",
-                            config.baud_rate
-                        )));
-                    }
-                }
+                let mut model = build_model(&path, device, config.baud_rate, parts)?;
                 for name in device.outputs.keys() {
-                    if !model.rule_machine().has_var(name) {
+                    if model.observed(name).is_none() {
                         return Err(error(format!("{path}: unknown observed variable '{name}'")));
                     }
                 }
-                let (inputs, _) =
-                    bind_inputs(&path, &device.id, Some(&mut model), &device.inputs, units)?;
+                let (inputs, _) = bind_inputs(
+                    &path,
+                    &device.id,
+                    model.as_sim_input_mut(),
+                    &device.inputs,
+                    units,
+                )?;
                 devices.push(Device {
                     id: device.id.clone(),
                     model,
@@ -174,6 +199,7 @@ impl UartBuses {
                 name: config.name.clone(),
                 baud_rate: config.baud_rate,
                 direction_signal: config.direction_signal.clone(),
+                tx_signal: config.tx_signal.clone(),
                 devices,
                 rx: VecDeque::new(),
                 remainder_ns: 0,
@@ -208,6 +234,26 @@ impl UartBuses {
         }
     }
 
+    /// Why a device model can no longer answer, if one cannot.
+    pub(crate) fn fault(&self) -> Option<&str> {
+        self.buses
+            .iter()
+            .flat_map(|bus| &bus.devices)
+            .find_map(|device| device.model.fault())
+    }
+
+    /// What every device holds, as inspect artifacts named by device id.
+    pub(crate) fn artifacts(
+        &self,
+        opts: &crate::inspect::InspectOpts,
+    ) -> Vec<crate::inspect::Artifact> {
+        self.buses
+            .iter()
+            .flat_map(|bus| &bus.devices)
+            .flat_map(|device| device.model.artifacts(&device.id, opts))
+            .collect()
+    }
+
     pub(crate) fn summaries(&self) -> &[FlexUartBusSummary] {
         &self.summaries
     }
@@ -220,11 +266,15 @@ impl UartBuses {
             .ok_or_else(|| error(format!("unknown UART bus '{name}'")))
     }
 
-    pub(crate) fn configure(&self, id: u32, baud: u32) -> SimResult<()> {
+    pub(crate) fn configure(&mut self, id: u32, baud: u32) -> SimResult<()> {
         let bus = self
             .buses
-            .get(id as usize)
+            .get_mut(id as usize)
             .ok_or_else(|| error("unknown UART bus"))?;
+        // Only a device can disagree with the firmware's rate.
+        if bus.devices.is_empty() && (1..=FLEX_UART_MAX_BAUD).contains(&baud) {
+            bus.baud_rate = baud;
+        }
         if baud != bus.baud_rate {
             return Err(error(format!(
                 "UART '{}' configured at {baud}; model declares {}",
@@ -240,7 +290,7 @@ impl UartBuses {
             for device in &mut bus.devices {
                 apply_inputs(
                     &device.id,
-                    Some(&mut device.model),
+                    device.model.as_sim_input_mut(),
                     &mut device.inputs,
                     signals,
                 )?;
@@ -253,7 +303,10 @@ impl UartBuses {
         for bus in &self.buses {
             for device in &bus.devices {
                 for (variable, signal) in &device.outputs {
-                    let value = CosimSignalValue::I64(device.model.rule_machine().var(variable));
+                    let Some(value) = device.model.observed(variable) else {
+                        continue; // Checked when the device was built.
+                    };
+                    let value = CosimSignalValue::I64(value);
                     if signals.get(signal) != Some(&value) {
                         signals.insert(signal.clone(), value);
                     }
@@ -276,6 +329,7 @@ impl UartBuses {
         byte: u8,
         time_ns: u64,
         signals: &CosimSignals,
+        levels: &mut crate::flex_pads::PadQueue,
     ) -> SimResult<()> {
         let bus = self
             .buses
@@ -289,6 +343,9 @@ impl UartBuses {
         }
         for device in &mut bus.devices {
             device.model.on_tx_byte(byte);
+        }
+        if let Some(tx) = &bus.tx_signal {
+            crate::flex_pads::uart(levels, tx, bus.baud_rate, time_ns, byte);
         }
         self.record(FlexUartByte {
             bus: id,

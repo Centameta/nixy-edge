@@ -160,6 +160,15 @@ impl SystemBus {
     /// lose. Active non-scheduler legacy work blocks fast-forward until the
     /// normal tick path drains it.
     pub(crate) fn idle_fast_forward_legacy_safe(&self) -> bool {
+        // Scheduler-backed devices can also have outstanding tick_with_bus
+        // work (e.g. DMA). Only explicit bounded pollers may defer it.
+        if self
+            .bus_tick_indices
+            .iter()
+            .any(|&i| !self.peripherals[i].dev.idle_poll_bus_tick())
+        {
+            return false;
+        }
         self.legacy_walk_disabled
             || self
                 .peripherals
@@ -879,6 +888,8 @@ pub struct SystemBus {
     live_numeric: Option<Box<crate::live_numeric::LiveNumericCapture>>,
     /// Last simulator-cycle boundary applied to `motors`.
     motor_cycle_anchor: u64,
+    /// Cycle of the next controller-driven servo sample; `u64::MAX` = none.
+    servo_sample_due: u64,
     /// Last accepted complete external shaft/input frame, or unprimed.
     external_mechanical_frontier: Option<u64>,
     external_mechanical_inputs: Vec<(String, String)>,

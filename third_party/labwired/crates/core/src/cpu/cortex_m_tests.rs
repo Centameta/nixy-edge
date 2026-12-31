@@ -2380,7 +2380,7 @@ fn test_exec_ldrh_reg_offset() {
 fn test_exec_ldmia_base_in_list_no_writeback() {
     // LDMIA R2, {R0, R1, R2} = 0xCA07 (base R2 is IN the list → no `!` →
     // no writeback; the LOADED value wins). Regression for the KW41Z-LCD
-    // "blank cow" bug: the compiler's struct-copy / stacked-arg reload
+    // blank display bug: the compiler's struct-copy / stacked-arg reload
     // idiom `ldmia rN, {..., rN}` had its final register clobbered by an
     // unconditional base writeback, silently dropping a loaded argument.
     let mut cpu = CortexM::new();
@@ -2685,6 +2685,37 @@ fn nested_exception_entry_sets_exc_return_f1() {
     assert_eq!(cpu.sp, 0x7FE0, "nested frame on MSP");
     assert_eq!(cpu.msp, 0x7FE0, "MSP bank advanced");
     assert_eq!(cpu.psp, 0x6000, "PSP bank untouched by nested entry");
+}
+
+/// ICSR.RETTOBASE is 1 only while a single exception is active (ARMv7-M ARM
+/// B3.2.4). ChibiOS reads it on interrupt exit to decide on a thread switch.
+#[test]
+fn rettobase_follows_nested_entry_and_return() {
+    use crate::peripherals::scb::Scb;
+    use crate::Peripheral;
+    const RETTOBASE: u32 = 1 << 11;
+    let mut cpu = CortexM::new();
+    let mut bus = MockBus::new();
+    let scb = Scb::with_vectactive(cpu.vtor.clone(), cpu.vectactive.clone());
+    let icsr = || scb.read_u32(0x04).unwrap() & (RETTOBASE | 0x1FF);
+    cpu.pc = 0x1000;
+    cpu.sp = 0x8000;
+    cpu.xpsr = 0x0100_0000;
+    bus.write_u16(0x2000, 0x4770).unwrap(); // bx lr
+    bus.write_u16(0x3000, 0x4770).unwrap();
+    assert_eq!(icsr(), 0, "Thread mode");
+
+    take_exception(&mut cpu, &mut bus, 11, 0x2000);
+    assert_eq!(icsr(), RETTOBASE | 11, "one active exception");
+    take_exception(&mut cpu, &mut bus, 3, 0x3000);
+    assert_eq!(icsr(), 3, "HardFault preempts SVCall");
+
+    let cfg = bus.config.clone();
+    cpu.step_internal(&mut bus, &[], &cfg).unwrap();
+    assert_eq!(icsr(), RETTOBASE | 11, "back in SVCall");
+    cpu.lr = 0xFFFF_FFF9;
+    cpu.step_internal(&mut bus, &[], &cfg).unwrap();
+    assert_eq!(icsr(), 0, "back in Thread mode");
 }
 
 #[test]
@@ -6851,4 +6882,19 @@ fn test_sel_after_parallel_add_uses_ge() {
     assert_eq!(cpu.get_ge(), 0b0010, "UHADD8 must leave GE alone");
     run_test_instr(&mut cpu, &mut bus, 0xFAA3_F584, true); // SEL r5, r3, r4
     assert_eq!(cpu.r5, 0x2222_1122);
+}
+
+#[test]
+fn idle_wfi_keeps_resume_instruction_until_masked_wake() {
+    use crate::DebugControl;
+    for fast in [false, true] {
+        let mut m = wfi_idle_machine(fast);
+        m.cpu.primask = true;
+        m.bus.write_u16(2, 0x2007).unwrap(); // movs r0, #7
+        m.run(Some(12)).unwrap();
+        assert_eq!((m.cpu.pc, m.cpu.r0), (2, 0));
+        m.cpu.set_exception_pending(15);
+        m.step().unwrap();
+        assert_eq!((m.cpu.pc, m.cpu.r0, m.total_cycles), (4, 7, 13));
+    }
 }

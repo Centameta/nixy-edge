@@ -217,7 +217,7 @@ the verified LabWired facts.
   and backend servers follow in later phases."* Never "Playground" (implies
   interactive editing) or "Prototype" (implies throwaway work).
 - **Engine:** LabWired-first on vendored `third_party/labwired/`
-  (`0.26.0 @ 4b5288d`). Missing features are deferred until evaluated as
+  (version and commit: [`development.md`](development.md#updating-the-labwired-subtree)). Missing features are deferred until evaluated as
   contribute upstream to LabWired or build in-house; do not upgrade the subtree
   in doc or UI tasks.
 - **Browser shell:** Leptos + Rust + WASM wired directly to
@@ -508,3 +508,19 @@ stack, and that stack stays:
   document asks for it. A real need, such as a server database for a larger
   deployment (decision 7) or an MQTT field adapter (decision 6), is a new
   decision with its own entry here.
+
+## 17. Our LabWired copy follows the original; our changes stay on a branch
+
+Decided by the owner on Dec 31, 2026. `Centameta/labwired` had three commits of
+ours on `main` (an agent guide and commit hooks, no engine code), which blocked
+syncing with the original, `w1ne/labwired-core`.
+
+- **`main` is a mirror.** It matches the original exactly and changes only
+  through GitHub's fork sync. The three commits are on `centameta-notes`.
+- **Our engine changes go on `centameta`,** a branch that takes in new LabWired
+  releases by merge. It is created with the first change.
+- **Nixy Edge builds only from our copy.** If the original disappears or goes
+  private, every version in our copy stays available to us under its MIT
+  license.
+- The steps are in
+  [`development.md`](development.md#updating-the-labwired-subtree).

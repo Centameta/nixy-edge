@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- LabWired is now `0.28.0` (`Centameta/labwired` commit `99de6d33f70d955c938ddfaa5326261c7945d159`), up from `0.26.0`. `docs/development.md` says how to update it and where our own engine changes go.
 - The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before.
 - Development builds keep line numbers but no other debugging data, and packages from outside the workspace build without incremental files, so `target/` is less than half the size. For a debugger, build with `--profile debugging`.
 - Older roadmaps no longer overrule the built stack (Rust, Zenoh, SQLite, Leptos); see decision 16 in `docs/decisions.md`.

@@ -110,14 +110,57 @@ no more than 1 µV difference per sample over 0–40 ms.
 
 ### Updating the LabWired subtree
 
-The initial import under `third_party/labwired` is
-[`4b5288d`](https://github.com/Centameta/labwired/tree/4b5288d0466054f46aeeaee12242a4014f073edb).
-On an update branch, fetch the desired commit from the Centameta fork and
-use `git subtree merge --prefix=third_party/labwired --squash` with its
-verified full SHA, not `FETCH_HEAD`. Verify the subtree metadata and run
-both headless checks before merging the update. Keep Nixy Edge scenarios
-and UI outside the subtree. LabWired's optional IO-Link gitlink is inherited
-from upstream; these checks do not initialize or require it.
+`third_party/labwired` holds LabWired `0.28.0`, commit
+[`99de6d3`](https://github.com/Centameta/labwired/tree/99de6d33f70d955c938ddfaa5326261c7945d159)
+(Dec 26, 2026). It always comes from our own copy,
+[`Centameta/labwired`](https://github.com/Centameta/labwired), never straight
+from the original, `w1ne/labwired-core`. That copy has three kinds of branches:
+
+| Branch | What it is |
+| --- | --- |
+| `main` | An exact copy of the original's `main`. Nobody commits to it or opens a pull request against it. It changes only through GitHub's **Sync fork**. |
+| `centameta` | Our own engine changes. It does not exist until the first one. |
+| `centameta-notes` | The agent guide and commit hooks that were on `main` until Dec 31, 2026. Kept for reference. |
+
+To update:
+
+1. Pick a release of LabWired rather than the newest commit of `main`, and
+   find its full commit in our copy. Our copy has no tags; the original's
+   [releases](https://github.com/w1ne/labwired-core/releases) name the commit.
+2. On an update branch, fetch our copy and run
+   `git subtree merge --prefix=third_party/labwired --squash <full SHA>`, not
+   `FETCH_HEAD`.
+3. Check that `git rev-parse HEAD:third_party/labwired` equals
+   `git rev-parse <full SHA>^{tree}`.
+4. Run `cargo metadata --format-version 1 > /dev/null` to move the LabWired
+   versions in `Cargo.lock`. Nothing else in that file should change.
+5. Run both headless checks, the slice and `cargo xtask circuit-web`, and
+   compare the waveforms as described above.
+6. Change the version and commit in this section and in `CHANGELOG.md`.
+7. Merge the pull request with **Create a merge commit**, not with squash.
+   `git subtree` finds the last import through that history, and a squash would
+   make the next update conflict with this one.
+
+Keep Nixy Edge scenarios and UI outside the subtree. LabWired's optional
+IO-Link gitlink is inherited from upstream; these checks do not initialize or
+require it.
+
+### Changing the LabWired engine
+
+Look for a way without an engine change first. If there is none:
+
+1. In `Centameta/labwired`, create `centameta` from the commit this repository
+   uses, if the branch does not exist yet.
+2. Make the change on a work branch cut from `centameta`, and open the pull
+   request against `centameta`. `gh` offers the original as the target of a
+   fork's pull request, so name ours:
+   `gh pr create -R Centameta/labwired -B centameta`.
+3. Then update the subtree here from a commit of `centameta`, as above.
+4. For every later LabWired release, merge its commit into `centameta` first,
+   resolve conflicts there, and update the subtree from the result.
+
+Never edit `third_party/labwired` in this repository: the next update would
+conflict with the edit or drop it.
 
 ## Running the local bench
 

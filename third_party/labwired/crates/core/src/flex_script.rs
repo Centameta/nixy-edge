@@ -612,6 +612,23 @@ fn execute(
         .and_then(|linker| {
             linker.func_wrap(
                 "labwired",
+                "spi_configure",
+                |mut caller: Caller<'_, Host>,
+                 bus: i32,
+                 hz: i32,
+                 mode: i32|
+                 -> Result<(), wasmi::Error> {
+                    let host = caller.data_mut();
+                    let result = host
+                        .runtime
+                        .spi_configure(bus as u32, hz as u32, mode as u32);
+                    host.model(result)
+                },
+            )
+        })
+        .and_then(|linker| {
+            linker.func_wrap(
+                "labwired",
                 "console_available",
                 |mut caller: Caller<'_, Host>| -> Result<i32, wasmi::Error> {
                     let host = caller.data_mut();
@@ -1038,6 +1055,8 @@ fn evaluate(
             let tally = tally.filter(|_| details.to_ns.is_none_or(|to_ns| to_ns <= run.time_ns));
             let passed = tally.is_some_and(|tally| {
                 details.count.is_none_or(|count| tally.count == count)
+                    && details.min.is_none_or(|min| tally.count >= min)
+                    && details.max.is_none_or(|max| tally.count <= max)
                     && details.times_ns.as_ref().is_none_or(|expected| {
                         tally.count == expected.len() as u64 && &tally.times_ns == expected
                     })
@@ -1156,7 +1175,7 @@ fn evaluate(
 
 fn device_states(runtime: &FlexRuntime) -> Vec<FlexDeviceState> {
     runtime
-        .device_artifacts()
+        .device_artifacts(&crate::inspect::InspectOpts::default())
         .into_iter()
         .map(|artifact| FlexDeviceState {
             id: artifact.id,
@@ -1232,7 +1251,7 @@ pub(crate) fn validate_assertion_ports(
             FlexAssertion::EntryResult(_) | FlexAssertion::FinalTime(_) => {}
             FlexAssertion::DeviceState(assertion) => {
                 let details = &assertion.device_state;
-                let devices = runtime.device_artifacts();
+                let devices = runtime.device_artifacts(&crate::inspect::InspectOpts::default());
                 let Some(device) = devices.iter().find(|device| device.id == details.device) else {
                     return Err(format!(
                         "assertions[{index}].device_state: no device '{}' publishes state; the devices that do are [{}]",
@@ -1509,6 +1528,7 @@ pub(crate) fn finish_run(
     tallies: &[Option<usize>],
 ) -> FlexScriptRun {
     let mut runtime = executed.runtime;
+    runtime.close_spi_frames();
     let mut result = FlexTestResult {
         result_schema_version: "1.0",
         status: "error",

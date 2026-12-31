@@ -46,7 +46,8 @@ Checked 2026-12-23 and re-checked 2026-12-24 against the vendored subtree
 `third_party/labwired` (imported from `Centameta/labwired` commit `4b5288d`,
 2026-12-10, workspace version `0.26.0`) and against upstream
 `w1ne/labwired-core` (latest release `v0.27.0`, 2026-12-15; `gh api
-repos/w1ne/labwired-core` reports MIT).
+repos/w1ne/labwired-core` reports MIT). The subtree moved to `0.28.0` on
+2026-12-31; the counts and paths in this table were not checked again.
 
 | Claim | Verified result | Evidence |
 | --- | --- | --- |
@@ -62,7 +63,7 @@ repos/w1ne/labwired-core` reports MIT).
 | Browser analog models | **Not limited to R, C, L, sources, switches.** The in-core analog engine that compiles to WASM solves resistors, capacitors, inductors, mutual inductance, voltage/current sources, voltage-controlled switches, diodes, BJTs, JFETs, MOSFETs, linear dependent sources, and op-amp/comparator models, with **Newton-Raphson** iteration for nonlinear devices. It refuses subcircuits, model libraries, `.control`, temperature/parameter settings, and AC/DC sweeps, and points at the native-only `ngspice` `external_process` adapter. | `crates/core/src/analog/mod.rs`, `crates/core/src/analog/netlist.rs`, `docs/world-analog.md` |
 | Fidelity gaps are published | `FIDELITY.md` (492 lines) lists thin models and shortcuts; the browser surface exposes per-run gaps through `FidelityReport::to_gaps()` (`undecoded_instruction`, `unmapped_mmio`, `unpowered_rail_assumed`). | `FIDELITY.md`, `crates/wasm/src/fidelity_surface.rs` |
 | Crates.io availability | **None** of `labwired-core`, `labwired-cli`, `labwired-wasm`, `labwired-python`, `labwired-config`, `labwired-loader` exists on crates.io. Reuse is by in-tree path dependency or the built CLI/WASM asset, never a crates.io version. | crates.io API returned `crate does not exist` (HTTP 404) for all six on 2026-12-24 |
-| Version pinned in this repo | Subtree is `0.26.0` (`4b5288d`, 2026-12-10); upstream latest is `v0.27.0` (2026-12-15), which added multi-MCU signals, wireless packet replay, and mixed-signal tests. Do not upgrade the subtree during doc or UI tasks. | `third_party/labwired/Cargo.toml`, `docs/development.md`, `gh api repos/w1ne/labwired-core/releases/latest` |
+| Version pinned in this repo | Subtree is `0.28.0` (`99de6d3`, 2026-12-26) since 2026-12-31. Do not upgrade the subtree during doc or UI tasks. | `third_party/labwired/Cargo.toml`, `docs/development.md`, `gh api repos/w1ne/labwired-core/releases/latest` |
 | `esp` toolchain and `iolinki` gaps | The Espressif `esp` Rust toolchain channel is not installed in the build container used here (only `1.95.0` and `1.98.1`), and the subtree's `third_party/iolinki` gitlink is uninitialized (empty directory). ESP firmware examples that need `+esp` or IO-Link cannot build here. | `third_party/labwired/examples/esp32c3-hello-world/rust-toolchain.toml` (`channel = "esp"`), `third_party/labwired/third_party/iolinki` (empty), `rustup toolchain list` |
 
 ### 2.1 `crates/wasm` export surface (verified from the generated `.d.ts`)
@@ -464,10 +465,9 @@ into §2.1 and §6.1.
 
 - **Not on crates.io.** Every LabWired crate must be used from the in-tree
   subtree; a version bump is a subtree merge, not a Cargo version change.
-- **Subtree is one minor behind upstream** (`0.26.0` at `4b5288d` vs `v0.27.0`,
-  which adds multi-MCU signals, wireless packet replay, and mixed-signal
-  tests). Update deliberately and rerun `cargo xtask circuit-check` and
-  `firmware-check`.
+- **The subtree falls behind upstream between updates.** Update deliberately,
+  with the steps in
+  [development.md](development.md#updating-the-labwired-subtree).
 - **Browser engine packaging.** `labwired-wasm` is a `cdylib` with
   `publish = false`, not in `default-members`, and has no documented stable JS
   ABI; the hosted UI source is not in the repository. The spike

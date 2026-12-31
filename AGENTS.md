@@ -142,7 +142,9 @@ Never set `:reviewed_by:` to a person's name yourself. See
 - `third_party/labwired/` — git subtree with its own Cargo workspace. Update
   only via `git subtree merge --prefix=third_party/labwired --squash` on an
   update branch as `docs/development.md` describes; keep Nixy Edge scenarios
-  and UI outside it.
+  and UI outside it. It comes from `Centameta/labwired`, whose `main` is an
+  exact copy of the original: never commit there. Our own engine changes go on
+  that repository's `centameta` branch.
 - `target/`, `apps/dashboard/dist/`, `result*` — build output.
 - `bench/*.json5` loopback ports are shared by the harness: run one bench per
   machine at a time (Zenoh router TCP `17447`/`17448`; ports
@@ -172,7 +174,7 @@ name is what shows whose work it is.
   `fix(ota-agent): keep the old package after a failed check (M4-5)`. Types:
   `feat`, `fix`, `docs`, `test`, `refactor`, `ci`, `chore`.
 - To take in a newer `main`, merge it into your branch. Never force-push.
-- Merge with squash, and only when `check` and `quality` have finished and are
+- Merge with squash (a LabWired update: with a merge commit), and only when `check` and `quality` have finished and are
   green on the last commit. A PR that changes only Markdown skips `quality`.
   Local checks do not replace them while GitHub Actions works.
 - Put what the next agent needs in the PR: why, how it was checked, what was not

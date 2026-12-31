@@ -1278,15 +1278,8 @@ impl SystemBus {
     /// mis-assigns half the board. The group is also truncated at the top: GP28
     /// is `spi1_rx` and GP29 is `spi1_ss_n`, with no sclk/tx above GP27.
     ///
-    /// SCK / MOSI / CSn ONLY. The SVD also names eight `spi*_rx` pads (GP0, 4,
-    /// 8, 12, 16, 20, 24, 28) and binding them was tempting and wrong: nothing
-    /// in the engine drives MISO — `Rp2040Spi` has no attached devices and
-    /// clocks in the idle level `0x00` — so a routed RX pad would report a
-    /// confident constant level, including while an attached flash or display
-    /// was supposedly answering. That is worse than the SIO-latch fallback it
-    /// would replace, because it looks authoritative. Same call as
-    /// [`Self::wire_rp2040_uart_pads`]'s TX-only rationale. RX joins the table
-    /// when something drives it, not before.
+    /// The RX pads are inputs: they show what a selected attached device
+    /// answered once one has, and what is outside the pad until then.
     ///
     /// CSn IS bound, because the SSP really does drive it whenever firmware
     /// hands the pad over — arduino-pico's `SPIClassRP2040::begin(true)` calls
@@ -4827,7 +4820,7 @@ impl SystemBus {
     ///
     /// Soft-SPI and bit-banged CS on AVR never touch a controller's NSS, so the
     /// parking kits only see CS through this walk, after every PORT mirror
-    /// write even with hardware SPI enabled. Returns whether any pin rose.
+    /// write even with hardware SPI enabled. Returns whether any device was released.
     pub fn sync_parking_spi_cs(&mut self) -> bool {
         let mut released = false;
         let indices: Vec<usize> = self
@@ -4843,6 +4836,7 @@ impl SystemBus {
             .map(|(i, _)| i)
             .collect();
         for idx in indices {
+            released |= self.peripherals[idx].dev.take_gpio_cs_release();
             // Levels first (immutable borrow of bus), then mutate devices.
             let levels: Vec<Option<bool>> = {
                 let Some(devs) = self.peripherals[idx].dev.spi_attached_devices() else {
@@ -4859,18 +4853,11 @@ impl SystemBus {
                     })
                     .collect()
             };
+            let watch = self.spi_cs_watch_index(idx);
+            let outputs = &mut self.spi_cs_watches[watch].parking_outputs;
             if let Some(devs) = self.peripherals[idx].dev.spi_attached_devices_mut() {
-                for (device, level) in devs.iter_mut().zip(levels) {
-                    let Some(high) = level else { continue };
-                    let selected = device.cs_selected_at(high);
-                    match (device.is_selected(), selected) {
-                        (false, true) => device.cs_select(),
-                        (true, false) => {
-                            device.cs_release();
-                            released = true;
-                        }
-                        _ => {}
-                    }
+                for (i, (device, level)) in devs.iter_mut().zip(levels).enumerate() {
+                    released |= outputs.sync(i, device.as_mut(), level);
                 }
             }
         }

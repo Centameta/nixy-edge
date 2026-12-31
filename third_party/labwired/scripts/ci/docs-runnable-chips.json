@@ -135,6 +135,10 @@
       "how": "needs-build",
       "why": "ESP32-S2 stock Arduino-ESP32 profile (genuine mask ROM, external flash through the S2 MMU) is newer than the installed CLI this gate checks. Its nine Arduino matrix sketches pass from source (validation/arduino-matrix/boards/esp32s2.yaml); they are PlatformIO builds, not committed ELFs. Switch this row after a release carries the profile."
     },
+    "esp8266": {
+      "how": "needs-build",
+      "why": "ESP8266EX (Xtensa LX106 CALL0) descriptor, peripherals and Arduino-ESP8266 boot path are newer than the installed CLI this gate checks. The PlatformIO Arduino-ESP8266 smart-blinds sketch passes 10/10 assertions in examples/esp8266-blinds-arduino (with two failing negative controls) alongside 14 Rust integration tests in crates/core/tests/esp8266_lx106.rs; switch this row after a release carries ESP8266 support."
+    },
     "stm32h723zg": {
       "how": "needs-build",
       "why": "The STM32H723ZG NUCLEO-H723ZG slice is newer than the installed CLI this gate checks. Its LD1 + USART3 smoke passes from source in examples/nucleo-h723zg; switch this row after a release carries the H723ZG descriptor."
@@ -338,6 +342,14 @@
       "expect": "MG26 OK",
       "note": "Bare-metal uart-smoke image for BRD2709A. Same ELF the example builds."
     },
+    "efr32mg24": {
+      "how": "needs-build",
+      "why": "Top-level EFR32MG24 (Series 2) descriptor is newer than the published CLI release checked by this gate and does not yet ship a committed top-level ELF fixture."
+    },
+    "sixg301": {
+      "how": "needs-build",
+      "why": "Top-level SiXG301 (Series 3) descriptor is newer than the published CLI release checked by this gate and does not yet ship a committed top-level ELF fixture."
+    },
     "nrf52832": {
       "how": "committed",
       "firmware": "tests/fixtures/tier1/nrf52832.elf",
@@ -476,6 +488,18 @@
       "how": "committed",
       "firmware": "tests/fixtures/nucleo-u545re-blinky.elf",
       "expect": "OK"
+    },
+    "atmega1284p": {
+      "how": "needs-build",
+      "why": "The dual-USART test needs the source core and its named RX injection harness. Run cargo test -p labwired-core --test avr avr_atmega1284p:: with the committed AVR-GCC images."
+    },
+    "atmega644p": {
+      "how": "needs-build",
+      "why": "The atmega644p ELF needs external input edges and UART injection from the source harness. Run cargo test -p labwired-core --test avr avr_mega_timer1::."
+    },
+    "atmega168": {
+      "how": "needs-build",
+      "why": "The atmega168 ELF needs external input edges and UART injection from the source harness. Run cargo test -p labwired-core --test avr avr_mega_timer1::."
     },
     "atmega1281": {
       "how": "example",
@@ -739,6 +763,10 @@
     "xck26-rpu": {
       "how": "needs-build",
       "why": "The Cortex-R5F core runs only in a source build with --features qemu-arm-system, which the released CLI this gate installs does not carry. The committed tests/fixtures/kv260-r5-zephyr-hello.elf prints 'Hello World! kv260_r5' on such a build (examples/kv260-r5/ci/test.sh); switch to `committed` once a release ships the model"
+    },
+    "esp32s31": {
+      "how": "needs-build",
+      "why": "ESP32-S31 boots only with the out-of-tree Espressif rev0 ROM ELF and IDF app (see examples/esp32s31-mosaico-button-led), and its descriptor is newer than the installed CLI this gate checks."
     }
   }
 }

@@ -600,21 +600,7 @@ fn run_c3_rom_boot_no_elf(
     let rtt_tx = Arc::new(Mutex::new(Vec::new()));
     let itm_enabled = itm_capture_enabled(itm_flag, assertions);
     let itm_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
-    match &console {
-        labwired_core::console::HostConsole::UsbSerialJtag => {}
-        labwired_core::console::HostConsole::Uart(name) => {
-            if !bus.attach_uart_tx_sink_named(name, uart_tx.clone(), !args.no_uart_stdout) {
-                warn!(
-                    "debug_uart '{}' did not resolve to a UART peripheral; falling back to all UARTs",
-                    name
-                );
-                bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-            }
-        }
-        labwired_core::console::HostConsole::Undeclared => {
-            bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-        }
-    }
+    // The console itself is attached once the rom-boot machine exists (below).
     bus.attach_iolink_master_log_sink(uart_tx.clone());
 
     // Resume from a captured app-entry snapshot when requested (the cache-hit
@@ -724,26 +710,16 @@ fn run_c3_rom_boot_no_elf(
     // one heard stream on purpose (undeclared = UART0 heard, CDC unheard).
     // An explicit UART `debug_uart` stays UART-only so a bridge-chip board
     // does not mix CDC into the assertion buffer.
-    let merged = matches!(console, labwired_core::console::HostConsole::Undeclared)
-        && machine.bus.attach_merged_esp_console(uart_tx.clone());
-    let tap_cdc = matches!(
-        console,
-        labwired_core::console::HostConsole::UsbSerialJtag
-            | labwired_core::console::HostConsole::Undeclared
-    );
-    if tap_cdc
-        && !merged
-        && !machine.bus.attach_usb_serial_jtag_sink(uart_tx.clone())
-        && matches!(console, labwired_core::console::HostConsole::UsbSerialJtag)
-    {
-        warn!(
-            "debug_uart '{}' was declared but this machine has no USB-Serial-JTAG block; \
-             falling back to all UARTs",
-            labwired_core::console::USB_SERIAL_JTAG
-        );
-        machine
-            .bus
-            .attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
+    //
+    // The rule is `SystemBus::attach_run_console`, shared with world nodes so a
+    // flash-image node captures what this run captures.
+    for note in machine.bus.attach_run_console(
+        &console,
+        labwired_core::console::ConsoleBootPath::RomBoot,
+        uart_tx.clone(),
+        !args.no_uart_stdout,
+    ) {
+        warn!("{note}");
     }
 
     let metrics = std::sync::Arc::new(labwired_core::metrics::PerformanceMetrics::new());
@@ -1307,7 +1283,7 @@ pub(crate) fn run_test(
         .as_ref()
         .filter(|s| {
             s.chip_with_plugins(&crate::plugin_chip_yaml(plugins))
-                .map(|c| c.is_espressif_xtensa())
+                .map(|c| c.is_espressif_xtensa() || c.is_esp8266())
                 .unwrap_or(false)
         })
         .map(|s| s.manifest.clone());
@@ -1401,7 +1377,44 @@ pub(crate) fn run_test(
                 .as_ref()
                 .is_some_and(|c| c.is_esp32s3());
 
-            let mut machine = if is_esp32s2 {
+            let mut machine = if let Some(chip) =
+                resolved_xtensa_chip.as_ref().filter(|c| c.is_esp8266())
+            {
+                let build = || -> anyhow::Result<_> {
+                    anyhow::ensure!(!args.rom_boot, "ESP8266 supports ELF fast boot only");
+                    let (mut bus, cpu) = labwired_core::boot::esp8266_arduino::boot_elf(
+                        chip,
+                        manifest,
+                        &firmware_bytes,
+                    )?;
+                    bus.attach_host_console_echo(
+                        &labwired_core::console::HostConsole::from_manifest(manifest),
+                        uart_tx.clone(),
+                        !args.no_uart_stdout,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    Ok(labwired_core::Machine::new(cpu, bus))
+                };
+                let mut machine = match build() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("ESP8266 boot: {e:#}");
+                        error!("{}", msg);
+                        write_config_error_outputs(
+                            &args,
+                            Some(&firmware_path),
+                            system_path.as_ref(),
+                            Some(&firmware_bytes),
+                            Some(&resolved_limits),
+                            msg,
+                        );
+                        return ExitCode::from(EXIT_CONFIG_ERROR);
+                    }
+                };
+                crate::log_ts::set_hz(machine.bus.cpu_hz);
+                apply_run_speed_opts(&mut machine);
+                machine
+            } else if is_esp32s2 {
                 // The S2 is a single-core LX7 with a descriptor-defined memory
                 // map. It must not fall through to the classic dual-core LX6
                 // peripheral bank below.
@@ -2295,38 +2308,23 @@ pub(crate) fn run_test(
     }
 
     let uart_tx = Arc::new(Mutex::new(Vec::new()));
-    let debug_uart = system_path
+    let console = system_path
         .as_ref()
         .and_then(|path| labwired_config::SystemManifest::from_file(path).ok())
-        .and_then(|manifest| manifest.debug_uart);
-    if let Some(debug_uart) = debug_uart.as_deref() {
-        if !bus.attach_uart_tx_sink_named(debug_uart, uart_tx.clone(), !args.no_uart_stdout) {
-            warn!(
-                "debug_uart '{}' did not resolve to a UART peripheral; falling back to all UARTs",
-                debug_uart
-            );
-            bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-        }
-    } else {
-        bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-    }
-    // ESP32-C3 / S3: Arduino USB-CDC `Serial` writes USB_SERIAL_JTAG, not UART0.
-    // Mirror those bytes into the same uart_tx buffer so uart_contains works for
-    // stock sketches (no dual Serial0 prints required). With UART0 tapped too,
-    // fold both through one `ConsoleMerge` so output the ROM mirrors onto both
-    // consoles appears once.
-    let merged = debug_uart.is_none() && bus.attach_merged_esp_console(uart_tx.clone());
-    if !merged {
-        use labwired_core::peripherals::esp32s3::usb_serial_jtag::UsbSerialJtag;
-        for p in bus.peripherals.iter_mut() {
-            if p.name == "usb_serial_jtag" {
-                if let Some(any) = p.dev.as_any_mut() {
-                    if let Some(jtag) = any.downcast_mut::<UsbSerialJtag>() {
-                        jtag.set_sink(Some(uart_tx.clone()), !args.no_uart_stdout);
-                    }
-                }
-            }
-        }
+        .map(|manifest| labwired_core::console::HostConsole::from_manifest(&manifest))
+        .unwrap_or(labwired_core::console::HostConsole::Undeclared);
+    // The declared UART (else every UART), plus ESP32-C3 / S3 Arduino USB-CDC
+    // `Serial` on USB_SERIAL_JTAG so uart_contains works for stock sketches;
+    // undeclared folds UART0 and USB-Serial-JTAG through one `ConsoleMerge` so
+    // output the ROM mirrors onto both appears once. The rule is
+    // `SystemBus::attach_run_console`, shared with world ELF nodes.
+    for note in bus.attach_run_console(
+        &console,
+        labwired_core::console::ConsoleBootPath::Elf,
+        uart_tx.clone(),
+        !args.no_uart_stdout,
+    ) {
+        warn!("{note}");
     }
     // Let any attached IO-Link master record what it received over IO-Link into
     // the same captured buffer, so `uart_contains` can assert on the MASTER
@@ -2522,7 +2520,10 @@ pub(crate) fn run_test(
     let mut xtensa_entry: Option<u32> = None;
     macro_rules! setup_and_run {
         ($cpu:expr) => {{
-            let mut machine = labwired_core::Machine::new($cpu, bus);
+            setup_and_run!(@machine labwired_core::Machine::new($cpu, bus))
+        }};
+        (@machine $machine:expr) => {{
+            let mut machine = $machine;
             crate::log_ts::set_hz(machine.bus.cpu_hz);
             // FreeRTOS on ESP32-C3 is interrupt-driven (yield + SYSTIMER tick).
             // Instruction batching freezes peripheral tick / IRQ delivery
@@ -2630,7 +2631,12 @@ pub(crate) fn run_test(
                             ;
                         if let Ok(chip) = labwired_config::ChipDescriptor::resolve_with(&manifest.chip, chip_dir, &crate::plugin_chip_yaml(plugins)) {
                             {
-                                let mut sp_top = (chip.ram.base + chip.ram.size) as u32;
+                                if chip.name.eq_ignore_ascii_case("esp32s31") {
+                                    if let Err(e) = labwired_core::boot::esp32s31_rom::map_sibling_header(&mut machine.bus, &firmware_bytes, &firmware_path) {
+                                        return handle_load_error(&args,&metrics,&resolved_limits,&firmware_bytes,&uart_tx,&rtt_tx,&itm_tx,&machine.cpu,&firmware_path,system_path.as_ref(),labwired_core::SimulationError::Other(format!("{e:#}")));
+                                    }
+                                }
+                                let mut sp_top = labwired_core::boot::esp32s31_rom::stack_or_ram_top(&chip);
                                 // ESP32-C3 boot stack placement:
                                 // - IDF `SOC_DRAM_HIGH` = 0x3FCE_0000; SP must
                                 //   be < that for `s_task_stack_is_sane_when_cache_frozen`.
@@ -3146,7 +3152,7 @@ pub(crate) fn run_test(
                     }
                     _ => {}
                 }
-                setup_and_run!(cpu)
+                setup_and_run!(@machine labwired_core::system::riscv_smp::machine_for_chip(cpu, bus, chip_name.as_deref().unwrap_or_default(), std::convert::identity))
             }
         }
         labwired_core::Arch::XtensaLx7 => {
@@ -3157,7 +3163,9 @@ pub(crate) fn run_test(
                         .ok()
                 })
                 .is_some_and(|c| {
-                    c.arch == labwired_config::Arch::Xtensa && !c.is_espressif_xtensa()
+                    c.arch == labwired_config::Arch::Xtensa
+                        && !c.is_espressif_xtensa()
+                        && !c.is_esp8266()
                 });
             if generic_xtensa {
                 // A non-Espressif Xtensa core (the Renode sample controller):
@@ -3176,18 +3184,31 @@ pub(crate) fn run_test(
             // Machine::load_firmware only walks bus memory maps, so seed the
             // interpreter with load_program_image (same as build_avr_node).
             // The chip names the part (ATmega328P by default, ATmega2560).
-            let avr_chip_name = resolved_system
-                .as_ref()
-                .and_then(|s| {
-                    s.chip_with_plugins(&|name| plugins.iter().find_map(|p| p.chip_yaml(name)))
-                        .ok()
-                })
-                .map(|c| c.name)
-                .unwrap_or_default();
-            let mut cpu = labwired_core::cpu::Avr::for_chip_name(&avr_chip_name);
+            let chip = resolved_system.as_ref().and_then(|system| {
+                system
+                    .chip_with_plugins(&crate::plugin_chip_yaml(plugins))
+                    .ok()
+            });
+            let name = chip.as_ref().map_or("", |chip| chip.name.as_str());
+            let mut cpu = labwired_core::cpu::Avr::for_chip_name(name);
             cpu.load_program_image(&program);
-            // USART TX is on the CPU, not a bus UART peripheral.
-            cpu.set_serial_sink(uart_tx.clone());
+            // A named AVR UART with cpu_console: false already captures TX on
+            // the bus. Adding the CPU sink would splice USART0 into that tap.
+            let bus_only = match (&console, &resolved_system, &chip) {
+                (labwired_core::console::HostConsole::Uart(tap), Some(system), Some(chip)) => {
+                    labwired_core::bus::merged_peripheral_configs(chip, &system.manifest)
+                        .iter()
+                        .any(|p| {
+                            p.id == *tap
+                                && p.config.get("cpu_console").and_then(|v| v.as_bool())
+                                    == Some(false)
+                        })
+                }
+                _ => false,
+            };
+            if !bus_only {
+                cpu.set_serial_sink(uart_tx.clone());
+            }
             // SPI kits stay on the bus parking controller (SPDR clocks via
             // SystemBus::clock_parking_spi) so inspect can see the panel.
             // I²C slaves still move onto the CPU TWI model.

@@ -176,6 +176,9 @@ pub struct CortexM {
     /// Currently active exception number (0 = thread mode). Used to prevent re-entry
     /// of the same or lower-priority exception while one is already being serviced.
     pub active_exception: u32,
+    /// Exceptions active now, the preempted ones included. ICSR.RETTOBASE reads
+    /// 1 while this is 1.
+    active_depth: u32,
     /// Shared with SCB peripheral: live mirror of `active_exception` so
     /// firmware reading ICSR.VECTACTIVE sees the currently-handling
     /// exception. cortex-m-rt's DefaultHandler depends on this to
@@ -390,6 +393,7 @@ impl Default for CortexM {
             vtor: Arc::new(AtomicU32::new(0)),
             it_state: 0,
             active_exception: 0,
+            active_depth: 0,
             vectactive: Arc::new(AtomicU32::new(0)),
             shpr1: Arc::new(AtomicU32::new(0)),
             shpr2: Arc::new(AtomicU32::new(0)),
@@ -1963,8 +1967,7 @@ impl CortexM {
         exc == 14 || exc == 15 || exc >= 16
     }
 
-    /// Mirror WFI sleep into `DHCSR.S_SLEEP`. Unchanged state skips the
-    /// atomic: `step_execute` clears sleep on every instruction.
+    /// Mirror WFI sleep transitions into `DHCSR.S_SLEEP`.
     #[inline(always)]
     pub(in crate::cpu::cortex_m) fn set_core_sleeping(&mut self, sleeping: bool) {
         if self.sleeping == sleeping {
@@ -1987,6 +1990,9 @@ impl CortexM {
     ) -> SimResult<()> {
         if let Some(halt) = &self.debug_halt {
             halt.begin_stepped_instruction();
+            // The debug request wakes WFI. Otherwise the step token would
+            // be consumed by an empty sleeping cycle.
+            self.set_core_sleeping(false);
         }
         let result = self.step(bus, observers, config);
         if let Some(halt) = &self.debug_halt {
@@ -2308,8 +2314,11 @@ impl CortexM {
     /// Update both the local field and the SCB.ICSR mirror in one go.
     fn set_active_exception(&mut self, exc: u32) {
         self.active_exception = exc;
-        self.vectactive
-            .store(exc & 0x1FF, std::sync::atomic::Ordering::Relaxed);
+        let ret_to_base = u32::from(exc != 0 && self.active_depth == 1) << 11;
+        self.vectactive.store(
+            (exc & 0x1FF) | ret_to_base,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if exc >= 16 {
             if let Some(nvic) = &self.nvic_state {
                 let irq = exc - 16;
@@ -2809,7 +2818,13 @@ impl CortexM {
         // When taking an exception, we saved the previous active_exception in IPSR,
         // so restoring it here correctly handles both non-nested and nested cases.
         self.clear_active_exception();
-        self.set_active_exception(self.xpsr & 0x1FF);
+        let outer = self.xpsr & 0x1FF;
+        self.active_depth = if outer == 0 {
+            0
+        } else {
+            self.active_depth.saturating_sub(1)
+        };
+        self.set_active_exception(outer);
 
         // On return to Thread mode, CONTROL.SPSEL takes EXC_RETURN[2].
         if self.active_exception == 0 {
@@ -3004,7 +3019,7 @@ impl CortexM {
                 }
                 self.step(bus, observers, config)?;
                 engine.note_interpreted();
-            } else if self.it_state != 0 || self.waiting_for_event {
+            } else if self.it_state != 0 || self.sleeping || self.waiting_for_event {
                 self.step(bus, observers, config)?;
                 engine.note_interpreted();
             } else {
@@ -3303,6 +3318,7 @@ impl Cpu for CortexM {
                 active.store(0, Ordering::SeqCst);
             }
         }
+        self.active_depth = 0;
         self.set_active_exception(0);
         self.clear_decoded_state();
         self.fault_entry = None;
@@ -4406,9 +4422,14 @@ impl CortexM {
             self.waiting_for_event = false;
             self.consume_event();
         }
-        // Leave WFI sleep before this step commits: the flag is re-armed only if
-        // this instruction is itself a WFI with no wake event pending.
-        self.set_core_sleeping(false);
+        // A short window (or disabled acceleration) must not retire the
+        // resume instruction until the same wake condition as a skip.
+        if self.sleeping {
+            if !self.wfi_wake_pending() {
+                return Ok(());
+            }
+            self.set_core_sleeping(false);
+        }
         // Check for pending exceptions before executing instruction.
         // Use real ARMv7-M priority dispatch: pick the highest-priority
         // pending exception (smallest numeric priority value), and only
@@ -4585,6 +4606,7 @@ impl CortexM {
 
                     // Update active exception (→ Handler mode) so nested exceptions
                     // see the correct level. Handler always runs on MSP.
+                    self.active_depth += 1;
                     self.set_active_exception(exception_num);
                     self.sp = self.msp;
                     self.it_state = 0;
