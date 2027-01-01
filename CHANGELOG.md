@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Fixed
 
 - A rejected update offer no longer raises the lowest version a device accepts, so one bad message cannot block later updates ([#117](https://github.com/Centameta/nixy-edge/pull/117)).
@@ -15,29 +17,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A node gets its settings back after a restart, and a node that never reports is flagged ([#122](https://github.com/Centameta/nixy-edge/pull/122)).
 - The node firmware receives settings by interrupt and keeps its boot prefix through a power cut; tested in the simulator only ([#120](https://github.com/Centameta/nixy-edge/pull/120)).
 - The local web servers refuse requests from other sites, and the phone app shows the gateway's current page ([#124](https://github.com/Centameta/nixy-edge/pull/124)).
+- A reading counts as delayed after 1.95 reporting intervals instead of 1.5, so firmware timing overhead and a busy CI machine no longer raise a false delayed fault ([#108](https://github.com/Centameta/nixy-edge/pull/108)).
+- The gateway stamps a field-link reading when it reads the frame, not after the previous one is delivered, so a busy uplink no longer makes on-time readings look delayed ([#98](https://github.com/Centameta/nixy-edge/pull/98)).
+- `cargo xtask slice` and the firmware debugger use the configured build folder when `CARGO_TARGET_DIR` is set, and the slice run log keeps a relative program path instead of a machine's full path ([#125](https://github.com/Centameta/nixy-edge/pull/125), [#128](https://github.com/Centameta/nixy-edge/pull/128)).
 
 ### Changed
 
-- LabWired is now `0.28.0` (`Centameta/labwired` commit `99de6d33f70d955c938ddfaa5326261c7945d159`), up from `0.26.0`. `docs/development.md` says how to update it and where our own engine changes go.
-- The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before.
-- Development builds keep line numbers but no other debugging data, and packages from outside the workspace build without incremental files, so `target/` is less than half the size. For a debugger, build with `--profile debugging`.
-- Older roadmaps no longer overrule the built stack (Rust, Zenoh, SQLite, Leptos); see decision 16 in `docs/decisions.md`.
+- LabWired is now `0.28.0` (`Centameta/labwired` commit `99de6d33f70d955c938ddfaa5326261c7945d159`), up from `0.26.0`. `docs/development.md` says how to update it and where our own engine changes go ([#136](https://github.com/Centameta/nixy-edge/pull/136)).
+- The workspace `license` field now says `Apache-2.0`, matching `LICENSE`; it said `MIT` before ([#116](https://github.com/Centameta/nixy-edge/pull/116)).
+- Development builds keep line numbers but no other debugging data, and packages from outside the workspace build without incremental files, so `target/` is less than half the size. For a debugger, build with `--profile debugging` ([#135](https://github.com/Centameta/nixy-edge/pull/135)).
+- Older roadmaps no longer overrule the built stack (Rust, Zenoh, SQLite, Leptos); see decision 16 in `docs/decisions.md` ([#133](https://github.com/Centameta/nixy-edge/pull/133)).
 
 ### Added
 
-- Local pre-commit hooks (`.pre-commit-config.yaml`): `cargo fmt --all --check` and the CI clippy command (`cargo clippy --workspace --locked --all-targets -- -D warnings`) run on commit and push. Install with `pre-commit install --hook-type pre-commit --hook-type pre-push` or `helpers/scripts/install_hooks.sh --repo <path>` from `agent_tracker`.
+- Local pre-commit hooks (`.pre-commit-config.yaml`): `cargo fmt --all --check` and the CI clippy command (`cargo clippy --workspace --locked --all-targets -- -D warnings`) run on commit and push. Install with `pre-commit install --hook-type pre-commit --hook-type pre-push` ([#132](https://github.com/Centameta/nixy-edge/pull/132)).
 - A paused rollout can be resumed or cancelled ([#123](https://github.com/Centameta/nixy-edge/pull/123)), and the update agent can restart the gateway after an update ([#126](https://github.com/Centameta/nixy-edge/pull/126)).
-- M5, in progress: advisory store and row caps, `crates/features`, `crates/inference`, the `model-trainer` commands, signed model packages and dataset replay ([#109](https://github.com/Centameta/nixy-edge/pull/109) to [#114](https://github.com/Centameta/nixy-edge/pull/114), [#119](https://github.com/Centameta/nixy-edge/pull/119)).
-- M4, signed updates: `crates/ota`, `apps/ota-agent`, canary rollouts, delivery through the phone and the `stm32-bootloader` evaluation ([#77](https://github.com/Centameta/nixy-edge/pull/77) to [#107](https://github.com/Centameta/nixy-edge/pull/107)). Checked in containers and the simulator only.
-- M3, phone gateway: `apps/mobile-gateway` and `apps/mobile-ui` with offline readings, upload, deduplication and settings ([#57](https://github.com/Centameta/nixy-edge/pull/57) to [#76](https://github.com/Centameta/nixy-edge/pull/76)). Checked on an Android emulator, not on a phone.
-- Simulated slice S1: `cargo xtask slice --clean` runs the node firmware through to the dashboard, injects faults and checks that they are detected; with device descriptions, a sensor swap, a circuit part swap, an MCP server and firmware debugging ([#40](https://github.com/Centameta/nixy-edge/pull/40) to [#93](https://github.com/Centameta/nixy-edge/pull/93)).
+- M5, scale and analytics: a readings cap and an advisory store with migration `0005`, `crates/features`, `crates/inference`, the `model-trainer` export, train and eval commands, signed model packages (`cargo xtask model-package`), fleet-server scoring with `GET /advisories`, the dashboard advisory alerts panel, `node-sim --replay`, and the `check-advisory.sh` and `check-scale.sh` bench checks ([#109](https://github.com/Centameta/nixy-edge/pull/109) to [#115](https://github.com/Centameta/nixy-edge/pull/115), [#119](https://github.com/Centameta/nixy-edge/pull/119), [#127](https://github.com/Centameta/nixy-edge/pull/127), [#129](https://github.com/Centameta/nixy-edge/pull/129) to [#131](https://github.com/Centameta/nixy-edge/pull/131)). Checked in containers and the simulator only; Pi inference measurement, field telemetry capture and a real fleet canary rollout remain hardware-gated.
+- M4, signed updates: `crates/ota`, `apps/ota-agent`, canary rollouts, delivery through the phone and the `stm32-bootloader` evaluation ([#77](https://github.com/Centameta/nixy-edge/pull/77) to [#81](https://github.com/Centameta/nixy-edge/pull/81), [#90](https://github.com/Centameta/nixy-edge/pull/90), [#91](https://github.com/Centameta/nixy-edge/pull/91), [#94](https://github.com/Centameta/nixy-edge/pull/94), [#99](https://github.com/Centameta/nixy-edge/pull/99) to [#102](https://github.com/Centameta/nixy-edge/pull/102), [#104](https://github.com/Centameta/nixy-edge/pull/104) to [#107](https://github.com/Centameta/nixy-edge/pull/107)). Checked in containers and the simulator only.
+- M3, phone gateway: `apps/mobile-gateway` and `apps/mobile-ui` with offline readings, upload, deduplication and settings ([#57](https://github.com/Centameta/nixy-edge/pull/57) to [#59](https://github.com/Centameta/nixy-edge/pull/59), [#61](https://github.com/Centameta/nixy-edge/pull/61) to [#62](https://github.com/Centameta/nixy-edge/pull/62), [#67](https://github.com/Centameta/nixy-edge/pull/67) to [#76](https://github.com/Centameta/nixy-edge/pull/76), [#82](https://github.com/Centameta/nixy-edge/pull/82), [#84](https://github.com/Centameta/nixy-edge/pull/84) to [#87](https://github.com/Centameta/nixy-edge/pull/87)). Checked on an Android emulator, not on a phone.
+- M2, hardware and offline recovery: UART field-link framing and the gateway's field-link adapter, periodic telemetry and settings over UART in the `stm32-node` firmware with a boot-prefix flash identity, a spool byte cap with eviction and compaction, batching up to 16 records per acknowledgment, and the `check-field-link.sh`, `check-capacity.sh`, `check-batch.sh` and `check-restart.sh` bench checks ([#27](https://github.com/Centameta/nixy-edge/pull/27) to [#38](https://github.com/Centameta/nixy-edge/pull/38)). Checked in the simulator and containers only; the Pi and sensor-board checks remain hardware-gated.
+- M1, durable storage: an SQLite reading store with versioned migrations, the fleet server acknowledges a reading only after committing it, the gateway spools telemetry in Turso and deletes a record only after the version 2 ack, and `bench/check-replay.sh` covers an outage, a gateway restart and a lost-ack retry ([#20](https://github.com/Centameta/nixy-edge/pull/20) to [#24](https://github.com/Centameta/nixy-edge/pull/24)). Checked in containers only.
+- Simulated slice S1: `cargo xtask slice --clean` runs the node firmware through to the dashboard, injects faults and checks that they are detected; with device descriptions, a sensor swap, a circuit part swap, an MCP server and firmware debugging ([#40](https://github.com/Centameta/nixy-edge/pull/40) to [#56](https://github.com/Centameta/nixy-edge/pull/56), [#63](https://github.com/Centameta/nixy-edge/pull/63) to [#66](https://github.com/Centameta/nixy-edge/pull/66), [#88](https://github.com/Centameta/nixy-edge/pull/88), [#89](https://github.com/Centameta/nixy-edge/pull/89), [#93](https://github.com/Centameta/nixy-edge/pull/93)).
 - Quality checks with a scorecard, and an evidence pack for `wire-protocol` ([#60](https://github.com/Centameta/nixy-edge/pull/60), [#83](https://github.com/Centameta/nixy-edge/pull/83)).
-- `Dockerfile` and `scripts/try.sh`: try nixy-edge in one container (a sensor swap, a circuit part swap and the S1 slice with its eight checks), built from the flake's new `try` shell.
-- `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback.
+- `Dockerfile` and `scripts/try.sh`: try nixy-edge in one container (a sensor swap, a circuit part swap and the S1 slice with its eight checks), built from the flake's new `try` shell ([#96](https://github.com/Centameta/nixy-edge/pull/96)).
+- `docs/playground-engine-spike.md`: build spike that settles the in-browser engine path on `labwired-wasm`'s `WasmSimulator`, exercised against the RC reference (401 samples, max diff 1.11e-7 V vs native), with the Circuit Lab pattern as fallback ([#13](https://github.com/Centameta/nixy-edge/pull/13)).
+- `docs/playground-session.md` and a reference `session.jsonl` fixture freeze the recorded-session format, and `examples/live-preview/` holds deterministic LabWired demo inputs for the browser Live Preview ([#15](https://github.com/Centameta/nixy-edge/pull/15), [#17](https://github.com/Centameta/nixy-edge/pull/17)).
 
 ### Removed
 
-- `crates/sim-core` and `crates/playground-wasm` retired: their DC/RC solver and JSON/WASM facade duplicated LabWired's in-core analog engine and `labwired-wasm`; `crates/circuit-core` stays narrowed to the Circuit Netlist 1.0 JSON contract ([`docs/decisions.md`](docs/decisions.md) §9, [`docs/playground.md`](docs/playground.md) §4).
+- `crates/sim-core` and `crates/playground-wasm` retired: their DC/RC solver and JSON/WASM facade duplicated LabWired's in-core analog engine and `labwired-wasm`; `crates/circuit-core` stays narrowed to the Circuit Netlist 1.0 JSON contract ([#10](https://github.com/Centameta/nixy-edge/pull/10), [#14](https://github.com/Centameta/nixy-edge/pull/14); [`docs/decisions.md`](docs/decisions.md) §9, [`docs/playground.md`](docs/playground.md) §4).
 
 ## [0.2.0] - 2026-12-20
 
@@ -55,5 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Workspace version bumped to `0.2.0`.
 
-[Unreleased]: https://github.com/Centameta/nixy-edge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Centameta/nixy-edge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Centameta/nixy-edge/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Centameta/nixy-edge/releases/tag/v0.2.0
