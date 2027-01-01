@@ -106,13 +106,13 @@ cargo test --locked -p <crate>
   internal documents need none.
 - A release is due 7 days after the last one if `[Unreleased]` holds anything,
   and at once for a security fix. At most one ordinary release a week.
-- Next number while at 0.x: only `Fixed` and `Security` entries make a patch,
-  anything else a minor. Start an entry with `**Breaking:**` when a wire message,
+- Next number while at 0.x: a patch if every entry is `Fixed` or `Security` and
+  none is `**Breaking:**`, a minor otherwise. Start an entry with `**Breaking:**` when a wire message,
   the netlist schema, an HTTP API or a configuration key changes in a way that
   needs a step from the user, and give that step. 1.0.0 is the owner's decision.
 - A release pull request `chore(release): vX.Y.Z` changes only the version,
   `Cargo.lock` and the changelog with its compare links. After the merge, the annotated tag `vX.Y.Z`
-  goes on that commit, with a GitHub release whose text is the changelog
+  goes on that commit and is pushed, with a GitHub release whose text is the changelog
   section. Never move or reuse a tag.
 - The release text says what was checked only in a simulator, an emulator or
   containers. Anything about hardware needs a hardware result.
