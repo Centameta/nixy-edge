@@ -111,7 +111,7 @@ cargo test --locked -p <crate>
   the netlist schema, an HTTP API or a configuration key changes in a way that
   needs a step from the user, and give that step. 1.0.0 is the owner's decision.
 - A release pull request `chore(release): vX.Y.Z` changes only the version,
-  `Cargo.lock` and the changelog. After the merge, the annotated tag `vX.Y.Z`
+  `Cargo.lock` and the changelog with its compare links. After the merge, the annotated tag `vX.Y.Z`
   goes on that commit, with a GitHub release whose text is the changelog
   section. Never move or reuse a tag.
 - The release text says what was checked only in a simulator, an emulator or
