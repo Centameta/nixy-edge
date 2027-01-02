@@ -793,6 +793,7 @@ mod tests {
 
     #[test]
     fn one_run_at_a_time_holds_the_lock() {
+        let _serial = process_spawn_guard();
         let root = std::env::temp_dir().join(format!("nixy-slice-lock-{}", std::process::id()));
         fs::create_dir_all(root.join(RUNS).join("1-1")).expect("temporary directory");
         fs::create_dir(root.join(RUNS).join("2-1")).expect("temporary directory");
@@ -808,5 +809,535 @@ mod tests {
         assert!(!holds_lock(&root, "1-1").expect("lock is readable"));
         lock(&root, "2-1").expect("the first run ended");
         fs::remove_dir_all(root).expect("temporary directory");
+    }
+
+    use std::sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    /// Serializes tests that start child processes with the lock test.
+    ///
+    /// `fork` copies the lock test's open lock file into the child, which keeps
+    /// the `flock` alive until `exec` closes the inherited descriptor. A spawn
+    /// running beside the lock test can therefore make a released lock look
+    /// held for a moment.
+    static PROCESS_SPAWN: Mutex<()> = Mutex::new(());
+
+    fn process_spawn_guard() -> MutexGuard<'static, ()> {
+        PROCESS_SPAWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A unique temporary directory that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "nixy-slice-{name}-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("temporary directory");
+            Self(path.canonicalize().unwrap_or(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_runner<'a>(root: &'a Path, dir: &Path) -> Runner<'a> {
+        fs::create_dir_all(dir).expect("run directory");
+        Runner {
+            root,
+            dir: dir.to_path_buf(),
+            run_id: "1-1".into(),
+            actor: Actor {
+                agent: "hermes-dev".into(),
+                task: "t".into(),
+            },
+            log: File::create(dir.join("run.jsonl")).expect("run log"),
+            finished: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn runner_records_steps_and_skips_the_rest_after_a_failure() {
+        let temp = TempDir::new("runner-step");
+        let dir = temp.path().join("run");
+        let mut runner = test_runner(temp.path(), &dir);
+
+        runner
+            .step("one", "echo one".into(), |output| {
+                fs::write(output, "ok")?;
+                Ok(())
+            })
+            .expect("a passing step is recorded");
+        assert_eq!(runner.finished.len(), 1);
+        assert_eq!(runner.finished[0].name, "one");
+        assert_eq!(runner.finished[0].command, "echo one");
+        assert_eq!(runner.finished[0].result, Outcome::Pass);
+        assert!(!runner.failed());
+        assert_eq!(
+            fs::read_to_string(dir.join("1-one.log")).expect("step output"),
+            "ok"
+        );
+
+        runner
+            .step("two", "false".into(), |_| Err("boom".into()))
+            .expect("a failing step is recorded");
+        assert_eq!(runner.finished.len(), 2);
+        assert_eq!(runner.finished[1].result, Outcome::Fail);
+        assert!(runner.failed());
+
+        runner
+            .step("three", "never".into(), |_| {
+                panic!("a step after a failure must not run")
+            })
+            .expect("a step after a failure is skipped");
+        assert_eq!(runner.finished.len(), 2);
+
+        let log = fs::read_to_string(dir.join("run.jsonl")).expect("run log");
+        let steps: Vec<Step> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("run log line"))
+            .collect();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].step, 1);
+        assert_eq!(steps[0].run_id, "1-1");
+        assert_eq!(steps[0].actor.agent, "hermes-dev");
+        assert_eq!(steps[0].result, Outcome::Pass);
+        assert_eq!(steps[1].step, 2);
+        assert_eq!(steps[1].result, Outcome::Fail);
+    }
+
+    #[test]
+    fn runner_runs_programs_and_writes_their_output_to_step_logs() {
+        let _serial = process_spawn_guard();
+        let temp = TempDir::new("runner-program");
+        fs::create_dir_all(temp.path().join("apps/demo")).expect("program directory");
+        let dir = temp.path().join("run");
+        let mut runner = test_runner(temp.path(), &dir);
+
+        runner
+            .program("hello", ".", "sh", &["-c", "echo hello"])
+            .expect("program runs");
+        assert_eq!(runner.finished[0].command, "sh -c echo hello");
+        assert_eq!(runner.finished[0].result, Outcome::Pass);
+        assert_eq!(
+            fs::read_to_string(dir.join("1-hello.log")).expect("step log"),
+            "hello\n"
+        );
+
+        runner
+            .program("where", "apps/demo", "sh", &["-c", "pwd"])
+            .expect("program runs in its directory");
+        assert_eq!(runner.finished[1].command, "cd apps/demo && sh -c pwd");
+        let where_log = fs::read_to_string(dir.join("2-where.log")).expect("step log");
+        assert!(where_log.trim_end().ends_with("apps/demo"), "{where_log}");
+
+        runner
+            .program("bad", ".", "sh", &["-c", "echo out; exit 3"])
+            .expect("a failing program is recorded");
+        assert_eq!(runner.finished[2].result, Outcome::Fail);
+        assert!(runner.failed());
+        assert_eq!(
+            fs::read_to_string(dir.join("3-bad.log")).expect("step log"),
+            "out\n"
+        );
+
+        runner
+            .program("skipped", ".", "sh", &["-c", "touch should-not-exist"])
+            .expect("a program after a failure is skipped");
+        assert_eq!(runner.finished.len(), 3);
+        assert!(!dir.join("4-skipped.log").exists());
+        assert!(!temp.path().join("should-not-exist").exists());
+    }
+
+    #[test]
+    fn runner_records_a_missing_program_as_a_failed_step() {
+        let _serial = process_spawn_guard();
+        let temp = TempDir::new("runner-missing");
+        let dir = temp.path().join("run");
+        let mut runner = test_runner(temp.path(), &dir);
+
+        runner
+            .program("missing", ".", "nixy-slice-no-such-program", &[])
+            .expect("a missing program is recorded");
+        assert_eq!(runner.finished.len(), 1);
+        assert_eq!(runner.finished[0].name, "missing");
+        assert_eq!(runner.finished[0].result, Outcome::Fail);
+        assert!(runner.failed());
+        assert!(dir.join("1-missing.log").exists());
+    }
+
+    #[test]
+    fn run_steps_stops_at_the_first_failing_command() {
+        let _serial = process_spawn_guard();
+        let temp = TempDir::new("run-steps");
+        let dir = temp.path().join("run");
+        let mut runner = test_runner(temp.path(), &dir);
+        let options = Options {
+            device: "d.yaml".into(),
+            clean: false,
+            run_id: Some("1-1".into()),
+        };
+
+        run_steps(&mut runner, &options, "d.yaml").expect("step failures are recorded");
+        assert_eq!(runner.finished.len(), 1);
+        assert_eq!(runner.finished[0].name, "device-check");
+        assert_eq!(
+            runner.finished[0].command,
+            "cargo xtask device-check d.yaml"
+        );
+        assert_eq!(runner.finished[0].result, Outcome::Fail);
+        assert!(runner.failed());
+        assert!(dir.join("1-device-check.log").exists());
+    }
+
+    #[test]
+    fn a_clean_run_cleans_host_firmware_and_dashboard_packages_first() {
+        let _serial = process_spawn_guard();
+        let temp = TempDir::new("run-steps-clean");
+        let dir = temp.path().join("run");
+        let mut runner = test_runner(temp.path(), &dir);
+        let options = Options {
+            device: "d.yaml".into(),
+            clean: true,
+            run_id: Some("1-1".into()),
+        };
+
+        run_steps(&mut runner, &options, "d.yaml").expect("step failures are recorded");
+        assert_eq!(runner.finished.len(), 1);
+        assert_eq!(runner.finished[0].name, "clean");
+        assert_eq!(runner.finished[0].result, Outcome::Fail);
+        let command = &runner.finished[0].command;
+        assert!(command.starts_with("cargo clean --locked"), "{command}");
+        for package in HOST_PACKAGES {
+            assert!(command.contains(&format!("-p {package}")), "{command}");
+        }
+        assert!(dir.join("1-clean.log").exists());
+    }
+
+    #[test]
+    fn new_run_ids_are_digits_with_the_process_id() {
+        let first = new_run_id().expect("run id");
+        let second = new_run_id().expect("run id");
+        for id in [&first, &second] {
+            assert!(is_run_id(id), "{id}");
+            assert!(id.ends_with(&format!("-{}", std::process::id())), "{id}");
+        }
+        assert!(second >= first, "{first} then {second}");
+    }
+
+    #[test]
+    fn run_ids_are_ascii_digits_and_dashes_only() {
+        for good in ["0", "17-4", "1-2-3", "999"] {
+            assert!(is_run_id(good), "{good}");
+        }
+        for bad in [
+            "", "-", "-1", "1/2", "../1", "lock", "1a", "1 2", " 1", "1_2", "١-٢",
+        ] {
+            assert!(!is_run_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn existing_run_requires_a_started_run() {
+        let temp = TempDir::new("existing");
+        let dir = temp.path().join(RUNS).join("3-4");
+        assert!(existing_run(temp.path(), "3-4").is_err());
+        fs::create_dir_all(&dir).expect("run directory");
+        assert_eq!(existing_run(temp.path(), "3-4").expect("run exists"), dir);
+        let error = existing_run(temp.path(), "5-6")
+            .expect_err("missing run")
+            .to_string();
+        assert!(error.contains("no run") && error.contains("5-6"), "{error}");
+        assert!(existing_run(temp.path(), "../3-4").is_err());
+    }
+
+    #[test]
+    fn latest_run_ignores_other_entries_and_missing_directories() {
+        let temp = TempDir::new("latest");
+        assert_eq!(latest_run(temp.path()).expect("no runs directory"), None);
+        let runs = temp.path().join(RUNS);
+        fs::create_dir_all(&runs).expect("runs directory");
+        assert_eq!(latest_run(temp.path()).expect("empty runs"), None);
+        fs::write(runs.join("lock"), "1-1").expect("lock file");
+        fs::create_dir(runs.join("not-a-run")).expect("other directory");
+        fs::create_dir(runs.join("7-1")).expect("run directory");
+        fs::create_dir(runs.join("10-1")).expect("run directory");
+        assert_eq!(latest_run(temp.path()).expect("runs"), Some("7-1".into()));
+    }
+
+    #[test]
+    fn evaluate_reports_evidence_and_a_broken_run_log() {
+        let finished = vec![
+            Finished {
+                name: "device-check",
+                command: "cargo xtask device-check d.yaml".into(),
+                result: Outcome::Pass,
+            },
+            Finished {
+                name: "device-build",
+                command: "cargo xtask device-build d.yaml --out run/device".into(),
+                result: Outcome::Pass,
+            },
+        ];
+        let actor = Actor {
+            agent: "hermes-dev".into(),
+            task: "t".into(),
+        };
+        let checks = evaluate(
+            &finished,
+            true,
+            "d.yaml",
+            &Err("run.jsonl: line 1: bad".into()),
+            &actor,
+        );
+        assert_eq!(checks.len(), 8);
+        assert_eq!(checks[0].check, 1);
+        assert_eq!(checks[0].status, Status::Pass);
+        assert_eq!(
+            checks[0].evidence,
+            "cargo xtask device-check d.yaml; cargo xtask device-build d.yaml --out run/device"
+        );
+        assert!(
+            checks[1..6]
+                .iter()
+                .all(|check| check.status == Status::NotRun)
+        );
+        assert_eq!(checks[6].status, Status::Pass);
+        assert_eq!(
+            checks[6].evidence,
+            "cargo xtask slice --clean --device d.yaml"
+        );
+        assert_eq!(checks[7].status, Status::Fail);
+        assert_eq!(checks[7].evidence, "run.jsonl: line 1: bad");
+
+        let failed = vec![Finished {
+            name: "device-check",
+            command: "cargo xtask device-check d.yaml".into(),
+            result: Outcome::Fail,
+        }];
+        let checks = evaluate(&failed, false, "d.yaml", &Ok(Vec::new()), &actor);
+        assert_eq!(checks[0].status, Status::Fail);
+        assert_eq!(checks[6].status, Status::Fail);
+        assert_eq!(checks[6].evidence, "a step failed");
+        assert_eq!(checks[7].status, Status::Pass);
+        assert_eq!(checks[7].evidence, "run.jsonl: 0 steps by hermes-dev for t");
+
+        let unnamed_task = Actor {
+            agent: "hermes-dev".into(),
+            task: DEFAULT_ACTOR[1].into(),
+        };
+        let checks = evaluate(&[], false, "d.yaml", &Ok(Vec::new()), &unnamed_task);
+        assert_eq!(checks[7].status, Status::NotRun);
+        assert_eq!(checks[7].evidence, "needs NIXY_AGENT and NIXY_TASK");
+    }
+
+    #[test]
+    fn xml_escapes_markup_and_control_characters() {
+        assert_eq!(
+            xml("a & b < c > d \"e\" 'f'"),
+            "a &amp; b &lt; c &gt; d &quot;e&quot; 'f'"
+        );
+        assert_eq!(xml("line\nbreak\ttab\u{1}"), "line break tab ");
+        assert_eq!(xml("&lt;"), "&amp;lt;");
+    }
+
+    #[test]
+    fn junit_escapes_the_device_and_counts_every_status() {
+        let checks = vec![
+            CheckResult {
+                check: 1,
+                name: "A & B",
+                status: Status::Pass,
+                evidence: "ok <1>".into(),
+            },
+            CheckResult {
+                check: 2,
+                name: "C",
+                status: Status::Fail,
+                evidence: "bad \"2\" & <x>".into(),
+            },
+            CheckResult {
+                check: 3,
+                name: "D",
+                status: Status::Fail,
+                evidence: "bad".into(),
+            },
+            CheckResult {
+                check: 4,
+                name: "E",
+                status: Status::NotRun,
+                evidence: "skipped > 0".into(),
+            },
+        ];
+        let text = junit(&Report {
+            run_id: "1-1",
+            device: "dev & <x>.yaml",
+            commit: "c".into(),
+            passed: false,
+            checks,
+        });
+        assert!(text.starts_with(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n  \
+             <testsuite name=\"dev &amp; &lt;x&gt;.yaml\" tests=\"4\" failures=\"2\" skipped=\"1\">\n"
+        ));
+        assert!(text.ends_with("  </testsuite>\n</testsuites>\n"));
+        for wanted in [
+            "    <testcase classname=\"slice\" name=\"1 A &amp; B\"><system-out>ok &lt;1&gt;</system-out></testcase>\n",
+            "    <testcase classname=\"slice\" name=\"2 C\"><failure message=\"bad &quot;2&quot; &amp; &lt;x&gt;\"/></testcase>\n",
+            "    <testcase classname=\"slice\" name=\"4 E\"><skipped message=\"skipped &gt; 0\"/></testcase>\n",
+        ] {
+            assert!(text.contains(wanted), "{wanted} is missing from:\n{text}");
+        }
+    }
+
+    #[test]
+    fn slice_arguments_reject_missing_values_and_keep_the_last_value() {
+        assert_eq!(
+            Options::parse(&["--device"], "r.yaml"),
+            Err("--device requires a path".to_string())
+        );
+        assert_eq!(
+            Options::parse(&["--run-id"], "r.yaml"),
+            Err("--run-id requires an ID".to_string())
+        );
+        let error = Options::parse(&["--clean=1"], "r.yaml").expect_err("unknown argument");
+        assert_eq!(error, "unknown slice argument \"--clean=1\"");
+
+        let repeated = Options::parse(
+            &[
+                "--device", "a.yaml", "--clean", "--device", "b.yaml", "--run-id", "1-2",
+                "--run-id", "3-4", "--clean",
+            ],
+            "r.yaml",
+        )
+        .expect("repeated flags are valid");
+        assert_eq!(
+            repeated,
+            Options {
+                device: "b.yaml".into(),
+                clean: true,
+                run_id: Some("3-4".into()),
+            }
+        );
+
+        let empty = Options::parse(&["--run-id", ""], "r.yaml").expect("empty ID parses");
+        assert_eq!(empty.run_id.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn run_rejects_a_missing_device_or_a_bad_run_id_before_starting_anything() {
+        let temp = TempDir::new("run-errors");
+        let missing = temp.path().join("missing.yaml");
+        let options = Options {
+            device: missing,
+            clean: false,
+            run_id: Some("1-1".into()),
+        };
+        let error = run(temp.path(), &options)
+            .expect_err("missing device")
+            .to_string();
+        assert!(error.contains("missing.yaml"), "{error}");
+        assert!(!temp.path().join(RUNS).exists());
+
+        let device = temp.path().join("device.yaml");
+        fs::write(&device, "name: test\n").expect("device file");
+        let options = Options {
+            device: device.clone(),
+            clean: false,
+            run_id: Some("bad".into()),
+        };
+        let error = run(temp.path(), &options)
+            .expect_err("bad run id")
+            .to_string();
+        assert!(error.contains("run ID") && error.contains("bad"), "{error}");
+        assert!(!temp.path().join(RUNS).exists());
+
+        let blocker = temp.path().join("not-a-directory");
+        fs::write(&blocker, "x").expect("blocker file");
+        let options = Options {
+            device,
+            clean: false,
+            run_id: None,
+        };
+        assert!(run(&blocker, &options).is_err());
+    }
+
+    #[test]
+    fn debug_binary_follows_the_target_directory() {
+        let expected = match env::var_os("CARGO_TARGET_DIR") {
+            Some(target) => Path::new(&target).join("debug").join("labwired-node"),
+            None => PathBuf::from("target/debug/labwired-node"),
+        };
+        assert_eq!(debug_binary("labwired-node"), expected);
+    }
+
+    #[test]
+    fn commit_is_unknown_outside_git_and_marks_a_dirty_tree() {
+        let _serial = process_spawn_guard();
+        let plain = TempDir::new("commit-plain");
+        assert_eq!(commit(plain.path()), "unknown");
+
+        let repo = TempDir::new("commit-repo");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.path().join("file.txt"), "one\n").expect("file");
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        let clean = commit(repo.path());
+        assert_eq!(clean.len(), 40, "{clean}");
+        assert!(clean.chars().all(|c| c.is_ascii_hexdigit()), "{clean}");
+        fs::write(repo.path().join("file.txt"), "two\n").expect("file");
+        assert_eq!(commit(repo.path()), format!("{clean}-dirty"));
+    }
+
+    #[test]
+    fn env_or_falls_back_when_a_variable_is_missing() {
+        let missing = "NIXY_SLICE_TEST_VARIABLE_THAT_IS_NOT_SET";
+        assert_eq!(env_or(missing, "fallback"), "fallback");
+        let path = env::var("PATH").expect("PATH is set");
+        assert_eq!(env_or("PATH", "fallback"), path);
+    }
+
+    #[test]
+    fn unix_time_is_after_2026() {
+        let now = unix_time().expect("the system clock is after the Unix epoch");
+        assert!(now.as_secs() > 1_767_225_600, "{now:?}");
     }
 }
