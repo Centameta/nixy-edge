@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ERC checks in `crates/circuit-core` and edge-gateway argument parsing are split into helpers with no behavior change; complexity sites drop from 5 to 2 ([#142](https://github.com/Centameta/nixy-edge/pull/142)).
 - Unit tests cover the `cargo xtask slice` runner, milestone checks, JUnit output and run-id helpers; line coverage baseline moves from 83.2% to 90.6% (measured 90.0% -> 90.6%) and `xtask/src/slice.rs` from 48.3% to 92.8% ([#141](https://github.com/Centameta/nixy-edge/pull/141)).
 
 ### Fixed

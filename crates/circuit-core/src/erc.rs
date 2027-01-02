@@ -10,7 +10,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::canonical::format_finite_number;
-use crate::schema::{Component, Net, NetKind, Netlist, Probe, Switch};
+use crate::schema::{Component, Net, NetKind, Netlist, Probe, Switch, VoltageSource};
 
 /// Severity of an ERC diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -487,47 +487,36 @@ struct SourceRef<'a> {
     neg: &'a str,
 }
 
-/// Runs schema validation and electrical rules checks.
-pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+type NetPins<'a> = HashMap<&'a str, Vec<(&'a str, &'static str)>>;
 
-    // Duplicate ids across all id-bearing collections.
+/// Reports ids that appear more than once across components, nets, and probes.
+fn check_duplicate_ids(netlist: &Netlist, diagnostics: &mut Vec<Diagnostic>) {
     let mut seen: HashMap<&str, &'static str> = HashMap::new();
     for component in &netlist.components {
         register_id(
             &mut seen,
-            &mut diagnostics,
+            diagnostics,
             component.id().as_str(),
             "component",
             false,
         );
     }
     for net in &netlist.nets {
-        register_id(&mut seen, &mut diagnostics, net.id.as_str(), "net", true);
+        register_id(&mut seen, diagnostics, net.id.as_str(), "net", true);
     }
     for probe in &netlist.probes {
-        register_id(
-            &mut seen,
-            &mut diagnostics,
-            probe.id().as_str(),
-            "probe",
-            false,
-        );
+        register_id(&mut seen, diagnostics, probe.id().as_str(), "probe", false);
     }
+}
 
-    let mut net_by_id: HashMap<&str, &Net> = HashMap::new();
-    for net in &netlist.nets {
-        net_by_id.entry(net.id.as_str()).or_insert(net);
-    }
-    let mut component_by_id: HashMap<&str, &Component> = HashMap::new();
-    for component in &netlist.components {
-        component_by_id
-            .entry(component.id().as_str())
-            .or_insert(component);
-    }
-
-    // Connectivity: net id -> [(component id, pin)].
-    let mut net_pins: HashMap<&str, Vec<(&str, &'static str)>> = HashMap::new();
+/// Builds the net id -> connected `(component id, pin)` map and reports pin
+/// references to undeclared nets.
+fn collect_net_pins<'a>(
+    netlist: &'a Netlist,
+    net_by_id: &HashMap<&'a str, &'a Net>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> NetPins<'a> {
+    let mut net_pins: NetPins<'a> = HashMap::new();
     for net in net_by_id.values() {
         net_pins.insert(net.id.as_str(), Vec::new());
     }
@@ -548,7 +537,15 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             }
         }
     }
+    net_pins
+}
 
+/// Reports empty nets and signal nets with fewer than two connected pins.
+fn check_net_connections(
+    netlist: &Netlist,
+    net_pins: &NetPins<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let mut checked_nets: HashSet<&str> = HashSet::new();
     for net in &netlist.nets {
         if !checked_nets.insert(net.id.as_str()) {
@@ -574,7 +571,10 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             );
         }
     }
+}
 
+/// Reports a missing ground net or one that no component pin connects to.
+fn check_ground_net(netlist: &Netlist, net_pins: &NetPins<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let ground_nets: Vec<&Net> = netlist
         .nets
         .iter()
@@ -597,7 +597,10 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             .with_net(ground_nets[0].id.as_str()),
         );
     }
+}
 
+/// Reports MCU GPIO components that reference an unknown or absent MCU.
+fn check_unknown_mcus(netlist: &Netlist, diagnostics: &mut Vec<Diagnostic>) {
     for component in &netlist.components {
         if let Component::McuGpio(gpio) = component {
             let known = netlist
@@ -619,10 +622,15 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             }
         }
     }
+}
 
-    diagnostics.extend(validate(netlist));
-
-    // Probe targets and duplicate probes.
+/// Reports unknown probe targets and duplicate probes on the same target.
+fn check_probes(
+    netlist: &Netlist,
+    net_by_id: &HashMap<&str, &Net>,
+    component_by_id: &HashMap<&str, &Component>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let mut probe_targets: HashMap<(&'static str, &str), &str> = HashMap::new();
     for probe in &netlist.probes {
         let kind = probe.kind();
@@ -711,8 +719,63 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             probe_targets.insert(key, probe_id);
         }
     }
+}
 
-    // Voltage source conflicts.
+/// Reports a voltage source that disagrees with the power rail it connects to.
+fn check_source_rail(
+    source: &VoltageSource,
+    value: f64,
+    pos: &str,
+    neg: &str,
+    net_by_id: &HashMap<&str, &Net>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let pos_net = net_by_id.get(pos).copied();
+    let neg_net = net_by_id.get(neg).copied();
+    let (rail, other) = if pos_net.is_some_and(|net| net.kind == NetKind::Power) {
+        (pos_net, neg_net)
+    } else if neg_net.is_some_and(|net| net.kind == NetKind::Power) {
+        (neg_net, pos_net)
+    } else {
+        (None, None)
+    };
+    if let (Some(rail), Some(other)) = (rail, other)
+        && other.kind == NetKind::Ground
+        && let Some(rail_voltage) = rail.voltage
+        && value.is_finite()
+        && rail_voltage.value.is_finite()
+    {
+        let rail_is_pos = pos_net.is_some_and(|net| net.id == rail.id);
+        let expected = if rail_is_pos {
+            rail_voltage.value
+        } else {
+            -rail_voltage.value
+        };
+        if (value - expected).abs() > 1e-9 {
+            diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticCode::VoltageSourceConflict,
+                    format!(
+                        "{} ({} V) disagrees with power rail \"{}\" ({} V)",
+                        source.id.as_str(),
+                        format_finite_number(value),
+                        rail.id.as_str(),
+                        format_finite_number(rail_voltage.value)
+                    ),
+                )
+                .with_element(source.id.as_str())
+                .with_net(rail.id.as_str()),
+            );
+        }
+    }
+}
+
+/// Reports conflicting voltage sources and sources that disagree with rails.
+fn check_voltage_sources(
+    netlist: &Netlist,
+    net_by_id: &HashMap<&str, &Net>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let mut source_by_pair: HashMap<(&str, &str), SourceRef<'_>> = HashMap::new();
     for component in &netlist.components {
         let Component::VoltageSource(source) = component else {
@@ -749,48 +812,12 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
                 },
             );
         }
-
-        let pos_net = net_by_id.get(pos).copied();
-        let neg_net = net_by_id.get(neg).copied();
-        let (rail, other) = if pos_net.is_some_and(|net| net.kind == NetKind::Power) {
-            (pos_net, neg_net)
-        } else if neg_net.is_some_and(|net| net.kind == NetKind::Power) {
-            (neg_net, pos_net)
-        } else {
-            (None, None)
-        };
-        if let (Some(rail), Some(other)) = (rail, other)
-            && other.kind == NetKind::Ground
-            && let Some(rail_voltage) = rail.voltage
-            && value.is_finite()
-            && rail_voltage.value.is_finite()
-        {
-            let rail_is_pos = pos_net.is_some_and(|net| net.id == rail.id);
-            let expected = if rail_is_pos {
-                rail_voltage.value
-            } else {
-                -rail_voltage.value
-            };
-            if (value - expected).abs() > 1e-9 {
-                diagnostics.push(
-                    Diagnostic::error(
-                        DiagnosticCode::VoltageSourceConflict,
-                        format!(
-                            "{} ({} V) disagrees with power rail \"{}\" ({} V)",
-                            source.id.as_str(),
-                            format_finite_number(value),
-                            rail.id.as_str(),
-                            format_finite_number(rail_voltage.value)
-                        ),
-                    )
-                    .with_element(source.id.as_str())
-                    .with_net(rail.id.as_str()),
-                );
-            }
-        }
+        check_source_rail(source, value, pos, neg, net_by_id, diagnostics);
     }
+}
 
-    // Power-to-ground shorts through zero-resistance elements.
+/// Reports zero-resistance paths between a power net and a ground net.
+fn check_power_ground_shorts(netlist: &Netlist, diagnostics: &mut Vec<Diagnostic>) {
     let power_ids: HashSet<&str> = netlist
         .nets
         .iter()
@@ -834,8 +861,14 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             );
         }
     }
+}
 
-    // Advisory: component not connected to any signal net.
+/// Warns about components that connect to no signal net.
+fn check_unused_components(
+    netlist: &Netlist,
+    net_by_id: &HashMap<&str, &Net>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for component in &netlist.components {
         if matches!(component, Component::McuGpio(_)) {
             continue;
@@ -858,6 +891,34 @@ pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
             );
         }
     }
+}
+
+/// Runs schema validation and electrical rules checks.
+pub(crate) fn run(netlist: &Netlist) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+
+    check_duplicate_ids(netlist, &mut diagnostics);
+
+    let mut net_by_id: HashMap<&str, &Net> = HashMap::new();
+    for net in &netlist.nets {
+        net_by_id.entry(net.id.as_str()).or_insert(net);
+    }
+    let mut component_by_id: HashMap<&str, &Component> = HashMap::new();
+    for component in &netlist.components {
+        component_by_id
+            .entry(component.id().as_str())
+            .or_insert(component);
+    }
+
+    let net_pins = collect_net_pins(netlist, &net_by_id, &mut diagnostics);
+    check_net_connections(netlist, &net_pins, &mut diagnostics);
+    check_ground_net(netlist, &net_pins, &mut diagnostics);
+    check_unknown_mcus(netlist, &mut diagnostics);
+    diagnostics.extend(validate(netlist));
+    check_probes(netlist, &net_by_id, &component_by_id, &mut diagnostics);
+    check_voltage_sources(netlist, &net_by_id, &mut diagnostics);
+    check_power_ground_shorts(netlist, &mut diagnostics);
+    check_unused_components(netlist, &net_by_id, &mut diagnostics);
 
     diagnostics
 }

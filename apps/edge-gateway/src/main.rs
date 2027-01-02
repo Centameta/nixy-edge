@@ -108,6 +108,16 @@ struct Config {
     field_link: Option<FieldLinkPaths>,
 }
 
+#[derive(Default)]
+struct ParsedArgs {
+    spool_path: Option<PathBuf>,
+    spool_max_rows: Option<usize>,
+    spool_max_bytes: Option<usize>,
+    spool_batch_max: Option<usize>,
+    field_link: Option<PathBuf>,
+    field_link_out: Option<PathBuf>,
+}
+
 fn parse_config(
     args: impl IntoIterator<Item = String>,
     env_spool_path: Option<String>,
@@ -117,140 +127,38 @@ fn parse_config(
     env_field_link_out: Option<String>,
     env_spool_batch_max: Option<String>,
 ) -> Result<Config, String> {
-    let mut spool_path = None;
-    let mut spool_max_rows = None;
-    let mut spool_max_bytes = None;
-    let mut spool_batch_max = None;
-    let mut field_link = None;
-    let mut field_link_out = None;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == SPOOL_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{SPOOL_FLAG} requires a spool path"))?;
-            if value.is_empty() {
-                return Err(format!("{SPOOL_FLAG} requires a non-empty spool path"));
-            }
-            spool_path = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix(SPOOL_INLINE_FLAG) {
-            if value.is_empty() {
-                return Err(format!("{SPOOL_FLAG} requires a non-empty spool path"));
-            }
-            spool_path = Some(PathBuf::from(value));
-        } else if arg == SPOOL_MAX_ROWS_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{SPOOL_MAX_ROWS_FLAG} requires a row count"))?;
-            spool_max_rows = Some(parse_max_rows(&value, SPOOL_MAX_ROWS_FLAG)?);
-        } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_ROWS_INLINE_FLAG) {
-            spool_max_rows = Some(parse_max_rows(value, SPOOL_MAX_ROWS_FLAG)?);
-        } else if arg == SPOOL_MAX_BYTES_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{SPOOL_MAX_BYTES_FLAG} requires a byte count"))?;
-            spool_max_bytes = Some(parse_max_bytes(&value, SPOOL_MAX_BYTES_FLAG)?);
-        } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_BYTES_INLINE_FLAG) {
-            spool_max_bytes = Some(parse_max_bytes(value, SPOOL_MAX_BYTES_FLAG)?);
-        } else if arg == SPOOL_BATCH_MAX_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{SPOOL_BATCH_MAX_FLAG} requires a batch size"))?;
-            spool_batch_max = Some(parse_batch_max(&value, SPOOL_BATCH_MAX_FLAG)?);
-        } else if let Some(value) = arg.strip_prefix(SPOOL_BATCH_MAX_INLINE_FLAG) {
-            spool_batch_max = Some(parse_batch_max(value, SPOOL_BATCH_MAX_FLAG)?);
-        } else if arg == FIELD_LINK_FLAG {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{FIELD_LINK_FLAG} requires a field-link path"))?;
-            if value.is_empty() {
-                return Err(format!(
-                    "{FIELD_LINK_FLAG} requires a non-empty field-link path"
-                ));
-            }
-            field_link = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix(FIELD_LINK_INLINE_FLAG) {
-            if value.is_empty() {
-                return Err(format!(
-                    "{FIELD_LINK_FLAG} requires a non-empty field-link path"
-                ));
-            }
-            field_link = Some(PathBuf::from(value));
-        } else if arg == FIELD_LINK_OUT_FLAG {
-            let value = args.next().ok_or_else(|| {
-                format!("{FIELD_LINK_OUT_FLAG} requires a field-link output path")
-            })?;
-            if value.is_empty() {
-                return Err(format!(
-                    "{FIELD_LINK_OUT_FLAG} requires a non-empty field-link output path"
-                ));
-            }
-            field_link_out = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix(FIELD_LINK_OUT_INLINE_FLAG) {
-            if value.is_empty() {
-                return Err(format!(
-                    "{FIELD_LINK_OUT_FLAG} requires a non-empty field-link output path"
-                ));
-            }
-            field_link_out = Some(PathBuf::from(value));
-        } else if arg.starts_with('-') {
-            return Err(format!("unknown edge-gateway option: {arg}"));
-        } else {
-            return Err(format!("unexpected edge-gateway argument: {arg}"));
-        }
-    }
-    let spool_path = spool_path
-        .or_else(|| {
-            env_spool_path
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        })
+    let parsed = parse_args(args)?;
+    let spool_path = parsed
+        .spool_path
+        .or_else(|| non_empty_env_path(env_spool_path))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SPOOL_PATH));
-    let spool_max_rows = match spool_max_rows {
-        Some(rows) => rows,
-        None => match env_spool_max_rows.filter(|value| !value.is_empty()) {
-            Some(value) => parse_max_rows(&value, SPOOL_MAX_ROWS_ENV)?,
-            None => DEFAULT_SPOOL_MAX_ROWS,
-        },
-    };
-    let spool_max_bytes = match spool_max_bytes {
-        Some(bytes) => bytes,
-        None => match env_spool_max_bytes.filter(|value| !value.is_empty()) {
-            Some(value) => parse_max_bytes(&value, SPOOL_MAX_BYTES_ENV)?,
-            None => DEFAULT_SPOOL_MAX_BYTES,
-        },
-    };
-    let spool_batch_max = match spool_batch_max {
-        Some(batch) => batch,
-        None => match env_spool_batch_max.filter(|value| !value.is_empty()) {
-            Some(value) => parse_batch_max(&value, SPOOL_BATCH_MAX_ENV)?,
-            None => DEFAULT_SPOOL_BATCH_MAX,
-        },
-    };
-    let field_link = field_link.or_else(|| {
-        env_field_link
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
-    let field_link_out = field_link_out.or_else(|| {
-        env_field_link_out
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
-    let field_link = match field_link {
-        Some(input) => Some(FieldLinkPaths {
-            output: field_link_out.unwrap_or_else(|| input.clone()),
-            input,
-        }),
-        None => {
-            if field_link_out.is_some() {
-                return Err(format!(
-                    "{FIELD_LINK_OUT_FLAG} requires {FIELD_LINK_FLAG} (or {FIELD_LINK_ENV})"
-                ));
-            }
-            None
-        }
-    };
+    let spool_max_rows = resolve_limit(
+        parsed.spool_max_rows,
+        env_spool_max_rows,
+        SPOOL_MAX_ROWS_ENV,
+        parse_max_rows,
+        DEFAULT_SPOOL_MAX_ROWS,
+    )?;
+    let spool_max_bytes = resolve_limit(
+        parsed.spool_max_bytes,
+        env_spool_max_bytes,
+        SPOOL_MAX_BYTES_ENV,
+        parse_max_bytes,
+        DEFAULT_SPOOL_MAX_BYTES,
+    )?;
+    let spool_batch_max = resolve_limit(
+        parsed.spool_batch_max,
+        env_spool_batch_max,
+        SPOOL_BATCH_MAX_ENV,
+        parse_batch_max,
+        DEFAULT_SPOOL_BATCH_MAX,
+    )?;
+    let field_link = resolve_field_link(
+        parsed.field_link,
+        parsed.field_link_out,
+        env_field_link,
+        env_field_link_out,
+    )?;
     Ok(Config {
         spool_path,
         spool_max_rows,
@@ -258,6 +166,126 @@ fn parse_config(
         spool_batch_max,
         field_link,
     })
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        parse_arg(&arg, &mut args, &mut parsed)?;
+    }
+    Ok(parsed)
+}
+
+fn parse_arg(
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+    parsed: &mut ParsedArgs,
+) -> Result<(), String> {
+    if arg == SPOOL_FLAG {
+        let value = next_value(args, SPOOL_FLAG, "a spool path")?;
+        parsed.spool_path = Some(non_empty_path(&value, SPOOL_FLAG, "spool path")?);
+    } else if let Some(value) = arg.strip_prefix(SPOOL_INLINE_FLAG) {
+        parsed.spool_path = Some(non_empty_path(value, SPOOL_FLAG, "spool path")?);
+    } else if arg == SPOOL_MAX_ROWS_FLAG {
+        let value = next_value(args, SPOOL_MAX_ROWS_FLAG, "a row count")?;
+        parsed.spool_max_rows = Some(parse_max_rows(&value, SPOOL_MAX_ROWS_FLAG)?);
+    } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_ROWS_INLINE_FLAG) {
+        parsed.spool_max_rows = Some(parse_max_rows(value, SPOOL_MAX_ROWS_FLAG)?);
+    } else if arg == SPOOL_MAX_BYTES_FLAG {
+        let value = next_value(args, SPOOL_MAX_BYTES_FLAG, "a byte count")?;
+        parsed.spool_max_bytes = Some(parse_max_bytes(&value, SPOOL_MAX_BYTES_FLAG)?);
+    } else if let Some(value) = arg.strip_prefix(SPOOL_MAX_BYTES_INLINE_FLAG) {
+        parsed.spool_max_bytes = Some(parse_max_bytes(value, SPOOL_MAX_BYTES_FLAG)?);
+    } else if arg == SPOOL_BATCH_MAX_FLAG {
+        let value = next_value(args, SPOOL_BATCH_MAX_FLAG, "a batch size")?;
+        parsed.spool_batch_max = Some(parse_batch_max(&value, SPOOL_BATCH_MAX_FLAG)?);
+    } else if let Some(value) = arg.strip_prefix(SPOOL_BATCH_MAX_INLINE_FLAG) {
+        parsed.spool_batch_max = Some(parse_batch_max(value, SPOOL_BATCH_MAX_FLAG)?);
+    } else if arg == FIELD_LINK_FLAG {
+        let value = next_value(args, FIELD_LINK_FLAG, "a field-link path")?;
+        parsed.field_link = Some(non_empty_path(&value, FIELD_LINK_FLAG, "field-link path")?);
+    } else if let Some(value) = arg.strip_prefix(FIELD_LINK_INLINE_FLAG) {
+        parsed.field_link = Some(non_empty_path(value, FIELD_LINK_FLAG, "field-link path")?);
+    } else if arg == FIELD_LINK_OUT_FLAG {
+        let value = next_value(args, FIELD_LINK_OUT_FLAG, "a field-link output path")?;
+        parsed.field_link_out = Some(non_empty_path(
+            &value,
+            FIELD_LINK_OUT_FLAG,
+            "field-link output path",
+        )?);
+    } else if let Some(value) = arg.strip_prefix(FIELD_LINK_OUT_INLINE_FLAG) {
+        parsed.field_link_out = Some(non_empty_path(
+            value,
+            FIELD_LINK_OUT_FLAG,
+            "field-link output path",
+        )?);
+    } else if arg.starts_with('-') {
+        return Err(format!("unknown edge-gateway option: {arg}"));
+    } else {
+        return Err(format!("unexpected edge-gateway argument: {arg}"));
+    }
+    Ok(())
+}
+
+fn next_value(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    description: &str,
+) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{flag} requires {description}"))
+}
+
+fn non_empty_path(value: &str, flag: &str, description: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err(format!("{flag} requires a non-empty {description}"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn non_empty_env_path(value: Option<String>) -> Option<PathBuf> {
+    value.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_limit<T: Copy>(
+    value: Option<T>,
+    env: Option<String>,
+    source: &str,
+    parse: fn(&str, &str) -> Result<T, String>,
+    default: T,
+) -> Result<T, String> {
+    match value {
+        Some(value) => Ok(value),
+        None => match env.filter(|value| !value.is_empty()) {
+            Some(value) => parse(&value, source),
+            None => Ok(default),
+        },
+    }
+}
+
+fn resolve_field_link(
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    env_input: Option<String>,
+    env_output: Option<String>,
+) -> Result<Option<FieldLinkPaths>, String> {
+    let input = input.or_else(|| non_empty_env_path(env_input));
+    let output = output.or_else(|| non_empty_env_path(env_output));
+    match input {
+        Some(input) => Ok(Some(FieldLinkPaths {
+            output: output.unwrap_or_else(|| input.clone()),
+            input,
+        })),
+        None => {
+            if output.is_some() {
+                return Err(format!(
+                    "{FIELD_LINK_OUT_FLAG} requires {FIELD_LINK_FLAG} (or {FIELD_LINK_ENV})"
+                ));
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn parse_max_rows(value: &str, source: &str) -> Result<usize, String> {
