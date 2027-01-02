@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `fleet-server` recovers from a poisoned storage or freshness lock and reports an invalid default bind address as a configuration error instead of panicking; panic sites in non-test code drop from 28 to 17.
+- `fleet-server` recovers from a poisoned storage or freshness lock and reports an invalid default bind address as a configuration error instead of panicking; panic sites in non-test code drop from 28 to 17 ([#139](https://github.com/Centameta/nixy-edge/pull/139)).
+- `fleet-server` reports a failed blocking storage task and an unencodable acknowledgment as errors instead of panicking; panic sites in non-test code drop from 17 to 7 ([#140](https://github.com/Centameta/nixy-edge/pull/140)).
 
 ## [0.3.0] - 2027-01-01
 
