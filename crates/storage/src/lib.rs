@@ -724,7 +724,8 @@ pub struct AdvisoryRecord {
 
 /// Error returned by [`Storage`] operations.
 ///
-/// Every variant's [`fmt::Display`] output names the database path.
+/// Every variant's [`fmt::Display`] output names the database path, except
+/// [`StorageError::TaskFailed`], which reports a failed blocking task.
 #[derive(Debug)]
 pub enum StorageError {
     /// SQLite could not open or create the database file.
@@ -773,6 +774,11 @@ pub enum StorageError {
         /// What was invalid.
         detail: String,
     },
+    /// A blocking task running a storage operation panicked or was cancelled.
+    TaskFailed {
+        /// Description of the task join error.
+        detail: String,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -817,6 +823,7 @@ impl fmt::Display for StorageError {
                 "invalid OTA request for storage at {}: {detail}",
                 path.display()
             ),
+            Self::TaskFailed { detail } => write!(f, "storage task failed: {detail}"),
         }
     }
 }
@@ -829,7 +836,8 @@ impl Error for StorageError {
             | Self::Sqlite { source, .. } => Some(source),
             Self::MissingParent { .. }
             | Self::UnsupportedSchema { .. }
-            | Self::InvalidOta { .. } => None,
+            | Self::InvalidOta { .. }
+            | Self::TaskFailed { .. } => None,
         }
     }
 }

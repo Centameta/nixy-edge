@@ -479,14 +479,13 @@ impl FleetState {
                 Backend::Memory(history) => history.lock().await.insert_fault(&fault),
                 Backend::Sqlite(storage) => {
                     let storage = Arc::clone(storage);
-                    tokio::task::spawn_blocking(move || {
+                    join_storage(tokio::task::spawn_blocking(move || {
                         storage
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_fault(&fault)
-                    })
-                    .await
-                    .expect("storage task panicked")?
+                    }))
+                    .await?
                 }
             };
             if new {
@@ -523,14 +522,13 @@ impl FleetState {
             Backend::Memory(history) => Ok(history.lock().await.faults.iter().cloned().collect()),
             Backend::Sqlite(storage) => {
                 let storage = Arc::clone(storage);
-                tokio::task::spawn_blocking(move || {
+                join_storage(tokio::task::spawn_blocking(move || {
                     storage
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .recent_faults(HISTORY_LIMIT)
-                })
+                }))
                 .await
-                .expect("storage task panicked")
             }
         }
     }
@@ -569,7 +567,7 @@ impl FleetState {
                 let counts = Arc::clone(&self.row_counts);
                 let max_rows = self.readings_max_rows;
                 let received_at_ms = now_unix_ms();
-                let (outcome, evicted) = tokio::task::spawn_blocking(
+                let (outcome, evicted) = join_storage(tokio::task::spawn_blocking(
                     move || -> Result<(IngestOutcome, u64), StorageError> {
                         let mut guard = storage
                             .lock()
@@ -594,9 +592,8 @@ impl FleetState {
                         };
                         Ok((outcome, evicted))
                     },
-                )
-                .await
-                .expect("storage task panicked")?;
+                ))
+                .await?;
                 if evicted > 0 {
                     log(&format!(
                         "Evicted readings count={evicted} (readings max_rows={max_rows})"
@@ -787,14 +784,13 @@ impl FleetState {
             Backend::Memory(history) => Ok(history.lock().await.readings.iter().copied().collect()),
             Backend::Sqlite(storage) => {
                 let storage = Arc::clone(storage);
-                tokio::task::spawn_blocking(move || {
+                join_storage(tokio::task::spawn_blocking(move || {
                     storage
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .recent(HISTORY_LIMIT)
-                })
+                }))
                 .await
-                .expect("storage task panicked")
             }
         }
     }
@@ -823,6 +819,16 @@ impl FleetState {
     fn take_drop_first_ack(&self) -> bool {
         self.drop_first_ack && !self.first_ack_dropped.swap(true, Ordering::SeqCst)
     }
+}
+
+/// Awaits a blocking storage task, turning a panicked or cancelled task into
+/// an error instead of aborting the server.
+async fn join_storage<T>(
+    task: tokio::task::JoinHandle<Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    task.await.map_err(|error| StorageError::TaskFailed {
+        detail: error.to_string(),
+    })?
 }
 
 /// Settings are plain records, so they stay usable if a holder panicked.
@@ -864,32 +870,33 @@ fn outcome_label(outcome: IngestOutcome) -> &'static str {
 }
 
 /// Encodes one version-2 acknowledgment frame carrying every committed record.
-fn encode_ack(readings: &[Reading]) -> Vec<u8> {
+///
+/// Fails for an empty batch, more than [`MAX_ACK_RECORDS`] records, or a
+/// frame that does not fit the buffer; [`decode_telemetry_batch`] already
+/// rules out the first two for the query handler.
+fn encode_ack(readings: &[Reading]) -> Result<Vec<u8>, String> {
     let node = readings
         .first()
-        .expect("a telemetry batch carries at least one reading")
+        .ok_or("a telemetry batch carries at least one reading")?
         .node;
     let mut records = AckRecords::new();
     for reading in readings {
         records
             .push(reading.record)
-            .expect("a telemetry batch carries at most MAX_ACK_RECORDS readings");
+            .map_err(|error| error.to_string())?;
     }
     let mut buffer = [0u8; ACK_FRAME_MAX_LEN];
     encode(&Message::Ack(Ack { node, records }), &mut buffer)
-        .expect("the ack buffer holds MAX_ACK_RECORDS record ids")
-        .to_vec()
+        .map(|bytes| bytes.to_vec())
+        .map_err(|error| error.to_string())
 }
 
 /// Formats the `--drop-first-ack` fault line for a dropped batch reply.
 fn dropped_ack_line(readings: &[Reading]) -> String {
-    let node = encode_hex(
-        &readings
-            .first()
-            .expect("a telemetry batch carries at least one reading")
-            .node
-            .0,
-    );
+    let Some(first) = readings.first() else {
+        return "Bench fault: dropped ack for an empty batch".to_string();
+    };
+    let node = encode_hex(&first.node.0);
     match readings {
         [reading] => format!(
             "Bench fault: dropped ack node={node} record={}",
@@ -913,6 +920,8 @@ enum QueryReply {
     InvalidTelemetry,
     /// A durable commit failed; the query is never acknowledged.
     StorageError,
+    /// The committed batch could not be encoded as an acknowledgment.
+    EncodingError,
 }
 
 /// Commits `reading` with the faults it reveals, and logs the outcome required
@@ -1016,7 +1025,13 @@ async fn handle_telemetry_query(
         log(&dropped_ack_line(&readings));
         return QueryReply::DropAck;
     }
-    QueryReply::Ack(encode_ack(&readings))
+    match encode_ack(&readings) {
+        Ok(bytes) => QueryReply::Ack(bytes),
+        Err(error) => {
+            log(&format!("Encoding ack failed: {error}"));
+            QueryReply::EncodingError
+        }
+    }
 }
 
 /// Publishes one encoded `DesiredConfig` message on `bench/nodes/config`.
@@ -1192,14 +1207,13 @@ impl ConfigState {
                 now_ms,
             ));
         };
-        let result = tokio::task::spawn_blocking(move || {
+        let result = join_storage(tokio::task::spawn_blocking(move || {
             storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .request_desired(node, base_revision, revision, interval_ms, now_ms)
-        })
-        .await
-        .expect("storage task panicked")?;
+        }))
+        .await?;
         if let DesiredResult::Accepted { desired, .. } = &result {
             self.desired.insert(node.0, desired.clone());
         }
@@ -1273,14 +1287,13 @@ impl ConfigState {
             }
             return Ok(newer);
         };
-        let new = tokio::task::spawn_blocking(move || {
+        let new = join_storage(tokio::task::spawn_blocking(move || {
             storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .record_applied(node, revision, interval_ms, now_ms)
-        })
-        .await
-        .expect("storage task panicked")?;
+        }))
+        .await?;
         if new {
             self.applied.insert(
                 node.0,
@@ -1901,6 +1914,11 @@ async fn serve_queries(
             QueryReply::StorageError => {
                 if let Err(error) = query.reply_err(b"storage error").await {
                     log(&format!("Failed to send storage error reply: {error}"));
+                }
+            }
+            QueryReply::EncodingError => {
+                if let Err(error) = query.reply_err(b"ack encoding failed").await {
+                    log(&format!("Failed to send ack encoding error reply: {error}"));
                 }
             }
         }
@@ -3877,7 +3895,7 @@ mod tests {
     #[test]
     fn ack_encoding_is_v2_single_record_35_bytes() {
         let reading = sample(2, 2000);
-        let encoded = encode_ack(&[reading]);
+        let encoded = encode_ack(&[reading]).expect("a single reading encodes");
         assert_eq!(encoded.len(), 35);
         assert_eq!(encoded[0], VERSION_V2);
         assert_eq!(decode_v2(&encoded).unwrap(), expected_ack(&[reading]));
@@ -3885,6 +3903,31 @@ mod tests {
             decode(&encoded),
             Err(WireError::UnsupportedVersion(VERSION_V2))
         );
+    }
+
+    #[test]
+    fn ack_encoding_reports_invalid_batches_instead_of_panicking() {
+        assert!(encode_ack(&[]).is_err());
+        let too_many: Vec<Reading> = (0..=u8::try_from(MAX_ACK_RECORDS).unwrap())
+            .map(|byte| sample(byte, 2000))
+            .collect();
+        assert!(encode_ack(&too_many).is_err());
+        assert_eq!(
+            dropped_ack_line(&[]),
+            "Bench fault: dropped ack for an empty batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_storage_turns_a_panicked_task_into_a_storage_error() {
+        let task = tokio::task::spawn_blocking(|| -> Result<(), StorageError> {
+            panic!("simulated storage task panic");
+        });
+        let error = join_storage(task)
+            .await
+            .expect_err("a panicked task is reported as an error");
+        assert!(matches!(error, StorageError::TaskFailed { .. }));
+        assert!(error.to_string().starts_with("storage task failed: "));
     }
 
     #[tokio::test]
@@ -3949,7 +3992,7 @@ mod tests {
             handle_telemetry_query(&state, &frame_bytes[..frame_bytes.len() - 1], None, &log).await,
             QueryReply::InvalidTelemetry
         );
-        let ack_frame = encode_ack(&[reading]);
+        let ack_frame = encode_ack(&[reading]).expect("a single reading encodes");
         assert_eq!(
             handle_telemetry_query(&state, &ack_frame, None, &log).await,
             QueryReply::InvalidTelemetry
