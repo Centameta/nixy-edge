@@ -31,17 +31,17 @@ modelled scenarios, not hardware measurements.
 
 ## Scorecard
 
-Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`). `main` then gained M3-2 (#59), which added 5 panic sites and some tests, so the baselines were re-set from `c87becc` plus this PR: panics 28, coverage 83.2%.
+Starting scores measured on Dec 28, 2026 at commit `257ee3d` (`main`). `main` then gained M3-2 (#59), which added 5 panic sites and some tests, so the baselines were re-set from `c87becc` plus this PR: panics 28, coverage 83.2%. The January passes lowered the baselines further: panics 28 -> 17 (#139) -> 7 (#140), coverage 83.2% -> 90.6% (#141) and complexity 5 -> 2 (#142). `Current` is `main` at `accd6e35` (Jan 2, 2027); its `Quality` run passed all eight checks.
 
 | # | Check | Kind | Start | Current | Target | Why this target |
 |---|---|---|---|---|---|---|
-| 1 | `tests`: fmt, clippy `-D warnings`, all workspace tests | gate | 257 pass, 0 fail, 0 warnings | 267 pass (includes 3 new decoder robustness tests) | 100% pass, 0 warnings | Already clean; keep it that way |
-| 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 83.2% | Never below baseline - 0.5; aim for 85% | Weakest file is `xtask/src/slice.rs` (34%); raise it when slice code changes |
+| 1 | `tests`: fmt, clippy `-D warnings`, all workspace tests | gate | 257 pass, 0 fail, 0 warnings | 723 pass, 0 fail (Quality run on `accd6e35`) | 100% pass, 0 warnings | Already clean; keep it that way |
+| 2 | `coverage`: line coverage of own code (`cargo llvm-cov`, `third_party/` excluded) | ratchet, 0.5 slack | 82.2% | 90.6% | Never below baseline - 0.5; aim for 85% | `xtask/src/slice.rs` is 92.8% (was 48.3% before #141); weakest file is `apps/labwired-node/src/simulation.rs` (0%, 0/81 lines; exercised by the slice bench, not unit tests) |
 | 3 | `dependencies`: `cargo deny` advisories, licenses, bans, sources | gate | 3 known advisories, licenses and sources clean | 0 new; 4 accepted with reasons in `deny.toml` | 0 accepted | All come through zenoh, vendored LabWired, or crates/ota; see below |
 | 4 | `secrets`: `gitleaks` on history and files | gate | 0 (5 false positives in LabWired fixtures allowlisted) | 0 | 0 | Any real key is a stop-and-rotate problem |
 | 5 | `unsafe`: unsafe sites in own code, each with `// SAFETY:` | ratchet + gate on comments | 2 (firmware flash reads/writes) | 3 (M4-13 added the Embassy Boot boot jump) | Stay at 3 | Workspace forbids unsafe; the firmware needs volatile flash access and `BootLoader::load` needs one boot-jump call |
-| 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 28 (M3-2 added 5 in `fleet-server`) | 15 | Network-facing services should return errors, not abort |
-| 7 | `complexity`: functions over clippy's cognitive complexity 25 or 100 lines | ratchet | 5 | 5 | 3 | Split `erc.rs` checks and the gateway's main loop when they next change |
+| 6 | `panics`: `unwrap`/`expect`/`panic!`/`todo!` in non-test code | ratchet | 23 (16 in `fleet-server`) | 7 (28 -> 17 in #139, 17 -> 7 in #140; target 15 met) | 15 | Network-facing services should return errors, not abort |
+| 7 | `complexity`: functions over clippy's cognitive complexity 25 or 100 lines | ratchet | 5 | 2 (5 -> 2 in #142; target 3 met) | 3 | Met by splitting `erc.rs` checks and the gateway's main loop (#142) |
 | 8 | `simulator`: two `cargo xtask circuit-check` runs give byte-identical `waveform.csv` and `uart.log`; RC time constant vs `tau = R*C = 1 ms` | gate | identical; tau 1005.2 us, error 0.52% | same | identical, error <= 2% | 4x headroom over today; LabWired's own assertion only checks +-20% |
 
 Also measured, not gated (run by hand):
