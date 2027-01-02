@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Unit tests cover the `cargo xtask slice` runner, milestone checks, JUnit output and run-id helpers; line coverage baseline moves from 83.2% to 90.6% (measured 90.0% -> 90.6%) and `xtask/src/slice.rs` from 48.3% to 92.8% ([#141](https://github.com/Centameta/nixy-edge/pull/141)).
+
 ### Fixed
 
 - `fleet-server` recovers from a poisoned storage or freshness lock and reports an invalid default bind address as a configuration error instead of panicking; panic sites in non-test code drop from 28 to 17 ([#139](https://github.com/Centameta/nixy-edge/pull/139)).
