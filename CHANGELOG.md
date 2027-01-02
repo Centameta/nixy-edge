@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `fleet-server` recovers from a poisoned storage or freshness lock and reports an invalid default bind address as a configuration error instead of panicking; panic sites in non-test code drop from 28 to 17.
+
 ## [0.3.0] - 2027-01-01
 
 ### Fixed

@@ -454,7 +454,9 @@ impl FleetState {
     /// Watches `nodes` for faults, continuing from their stored readings.
     fn watch(mut self, mut nodes: Vec<Watch>, now_ms: i64) -> Result<Self, StorageError> {
         if let Backend::Sqlite(storage) = &self.backend {
-            let storage = storage.lock().expect("storage mutex poisoned");
+            let storage = storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let applied = storage.applied_configs()?;
             for watch in &mut nodes {
                 if let Some(config) = applied.iter().find(|config| config.node == watch.node()) {
@@ -480,7 +482,7 @@ impl FleetState {
                     tokio::task::spawn_blocking(move || {
                         storage
                             .lock()
-                            .expect("storage mutex poisoned")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_fault(&fault)
                     })
                     .await
@@ -524,7 +526,7 @@ impl FleetState {
                 tokio::task::spawn_blocking(move || {
                     storage
                         .lock()
-                        .expect("storage mutex poisoned")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .recent_faults(HISTORY_LIMIT)
                 })
                 .await
@@ -569,7 +571,9 @@ impl FleetState {
                 let received_at_ms = now_unix_ms();
                 let (outcome, evicted) = tokio::task::spawn_blocking(
                     move || -> Result<(IngestOutcome, u64), StorageError> {
-                        let mut guard = storage.lock().expect("storage mutex poisoned");
+                        let mut guard = storage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let mut counts = counts
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -786,7 +790,7 @@ impl FleetState {
                 tokio::task::spawn_blocking(move || {
                     storage
                         .lock()
-                        .expect("storage mutex poisoned")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .recent(HISTORY_LIMIT)
                 })
                 .await
@@ -795,12 +799,18 @@ impl FleetState {
         }
     }
 
+    fn lock_last_received(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.last_received
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn note_received(&self, received_at: Instant) {
-        *self.last_received.lock().expect("freshness mutex poisoned") = Some(received_at);
+        *self.lock_last_received() = Some(received_at);
     }
 
     fn telemetry_status(&self, now: Instant) -> &'static str {
-        match *self.last_received.lock().expect("freshness mutex poisoned") {
+        match *self.lock_last_received() {
             None => "waiting",
             Some(received_at) if now.saturating_duration_since(received_at) >= STALE_AFTER => {
                 "stale"
@@ -1070,7 +1080,9 @@ impl ConfigState {
     ) -> Result<Self, StorageError> {
         let (desired, applied) = match &storage {
             Some(storage) => {
-                let storage = storage.lock().expect("storage mutex poisoned");
+                let storage = storage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (storage.desired_configs()?, storage.applied_configs()?)
             }
             None => (Vec::new(), Vec::new()),
@@ -1183,7 +1195,7 @@ impl ConfigState {
         let result = tokio::task::spawn_blocking(move || {
             storage
                 .lock()
-                .expect("storage mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .request_desired(node, base_revision, revision, interval_ms, now_ms)
         })
         .await
@@ -1264,7 +1276,7 @@ impl ConfigState {
         let new = tokio::task::spawn_blocking(move || {
             storage
                 .lock()
-                .expect("storage mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .record_applied(node, revision, interval_ms, now_ms)
         })
         .await
@@ -3467,10 +3479,14 @@ fn parse_config_with_env(
             DEFAULT_ADVISORIES_MAX_ROWS,
         )?,
     };
+    let addr = match builder.addr {
+        Some(addr) => addr,
+        None => DEFAULT_ADDR
+            .parse()
+            .map_err(|error| format!("invalid default bind address {DEFAULT_ADDR:?}: {error}"))?,
+    };
     Ok(Config {
-        addr: builder
-            .addr
-            .unwrap_or_else(|| DEFAULT_ADDR.parse().expect("default bind address is valid")),
+        addr,
         db_path,
         drop_first_ack: builder.drop_first_ack,
         devices: builder.devices,
